@@ -27,7 +27,7 @@ use crate::var32;
 use crate::writer_v2::{read_u32_array, Osa2Metadata};
 use anyhow::{Context, Result};
 use fastvep_cache::annotation::{AnnotationProvider, AnnotationValue, SaMetadata};
-use fastvep_core::chrom_alias_map;
+use fastvep_core::{chrom_alias_map, resolve_contig};
 use flate2::read::DeflateDecoder;
 use lru::LruCache;
 use memmap2::Mmap;
@@ -408,7 +408,7 @@ impl Osa2Reader {
     /// only ever produce an empty chunk, and looking it up anyway would pollute
     /// the shared chunk cache with a key that never hits.
     fn resolve_chrom(&self, chrom: &str) -> Option<&str> {
-        self.chrom_lookup.get(chrom).map(String::as_str)
+        resolve_contig(&self.chrom_lookup, chrom)
     }
 
     /// Read and decompress one ZIP entry straight from the mmap, with no lock.

@@ -5,7 +5,7 @@
 
 use crate::common::{MAX_INDEX_PAYLOAD, OSA_MAGIC, SCHEMA_VERSION};
 use anyhow::Result;
-use fastvep_core::chrom_alias_map;
+use fastvep_core::{chrom_alias_map, resolve_contig};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -98,7 +98,7 @@ impl SaIndex {
     /// logic, and a preload that resolved differently from the query silently
     /// warmed nothing (issue #37).
     pub fn blocks_for_chrom(&self, chrom: &str) -> Option<&Vec<BlockRef>> {
-        let key = self.chrom_lookup.get(chrom)?;
+        let key = resolve_contig(&self.chrom_lookup, chrom)?;
         self.chromosomes.get(key)
     }
 
@@ -346,6 +346,34 @@ mod tests {
         expected.extend_from_slice(&payload);
 
         assert_eq!(actual, expected);
+    }
+
+    /// #198: a database that holds an unplaced or alternate contig under one spelling answers a
+    /// query in the other, whichever of UCSC's name and Ensembl's accession it was built with.
+    #[test]
+    fn a_contig_named_by_its_accession_or_by_ucsc_is_found_by_either_spelling() {
+        let block = || BlockRef {
+            start_pos: 1,
+            end_pos: 100,
+            file_offset: 0,
+            compressed_len: 4,
+        };
+        let mut by_ucsc = SaIndex::new(test_header());
+        by_ucsc.add_block("chr16_KI270728v1_random", block());
+        let mut by_accession = SaIndex::new(test_header());
+        by_accession.add_block("KI270728.1", block());
+        for index in [&by_ucsc, &by_accession] {
+            for spelling in ["chr16_KI270728v1_random", "KI270728.1", "chrUn_KI270728v1"] {
+                assert!(
+                    index.blocks_for_chrom(spelling).is_some(),
+                    "{spelling} should resolve"
+                );
+                assert_eq!(index.find_blocks(spelling, 50).len(), 1, "{spelling}");
+            }
+            // another accession is another contig
+            assert!(index.blocks_for_chrom("chr16_KI270729v1_random").is_none());
+            assert!(index.blocks_for_chrom("KI270728.2").is_none());
+        }
     }
 
     #[test]

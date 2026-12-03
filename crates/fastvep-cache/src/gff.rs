@@ -160,13 +160,16 @@ fn read_region_lines(
     use noodles_core::region::Interval;
     use noodles_core::Position;
 
-    // The reference ID by the name as it was asked for, and then by its aliases (with or without
-    // `chr`, and the mitochondrial spellings), as the plain path matches them: a mate of a
+    // The reference ID by the name as it was asked for, and then by any other spelling of the
+    // contig (with or without `chr`, the mitochondrial spellings, and an unplaced or alternate contig
+    // by its UCSC name or its accession), as the plain path matches them: a mate of a
     // structural variant is looked up here by the name its ALT gives it, and `MT` is not `chrM` to a
     // toggle of the prefix.
-    let ref_id = fastvep_core::chrom_aliases(chrom)
-        .iter()
-        .find_map(|name| ref_names.iter().position(|n| n == name));
+    let ref_id = ref_names.iter().position(|n| n == chrom).or_else(|| {
+        ref_names
+            .iter()
+            .position(|n| fastvep_core::same_contig(n, chrom))
+    });
     let Some(ref_id) = ref_id else {
         return Ok(None);
     };

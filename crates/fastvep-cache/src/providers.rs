@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use fastvep_core::chrom_aliases;
+use fastvep_core::LazyContigMap;
 use fastvep_genome::{is_mitochondrial, wrap_position_for, Transcript, MT_LENGTH};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -100,6 +100,11 @@ pub struct IndexedTranscriptProvider {
     /// `by_chrom` and never mutated after, so it is always the same length as
     /// the list it indexes.
     prefix_max_end: HashMap<Arc<str>, Vec<u64>>,
+    /// Every spelling of every contig of the gene model → the name the gene model has it by,
+    /// made on the first query that is not in the gene model's own names: so that a VCF in UCSC's
+    /// names reaches a GFF3 in Ensembl's, and the other way round, for the unplaced and alternate
+    /// contigs as for `chr1` and `1` (#198).
+    contigs: LazyContigMap,
 }
 
 /// The order [`IndexedTranscriptProvider`] keeps transcripts in: by contig, then by start, and
@@ -143,6 +148,7 @@ impl IndexedTranscriptProvider {
         Self {
             by_chrom,
             prefix_max_end,
+            contigs: LazyContigMap::new(),
         }
     }
 
@@ -163,17 +169,17 @@ impl IndexedTranscriptProvider {
     }
 
     /// Resolve a query chromosome to the stored key, falling back to chr↔bare
-    /// and mitochondrial aliases. Lets a `chr17` VCF match a cache built with
+    /// and mitochondrial aliases and to the other spelling of an unplaced or alternate
+    /// contig. Lets a `chr17` VCF match a cache built with
     /// `17` (and vice versa) instead of silently returning no transcripts.
     fn resolve_key(&self, chrom: &str) -> Option<&str> {
         if let Some((k, _)) = self.by_chrom.get_key_value(chrom) {
             return Some(k.as_ref());
         }
-        chrom_aliases(chrom).into_iter().find_map(|alias| {
-            self.by_chrom
-                .get_key_value(alias.as_str())
-                .map(|(k, _)| k.as_ref())
-        })
+        let name = self
+            .contigs
+            .resolve(|| self.by_chrom.keys().map(|k| k.as_ref()).collect(), chrom)?;
+        self.by_chrom.get_key_value(name).map(|(k, _)| k.as_ref())
     }
 
     /// The half-open `[lo, hi)` slice of `by_chrom[key]` that can contain a

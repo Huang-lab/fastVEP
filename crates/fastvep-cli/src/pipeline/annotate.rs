@@ -1350,6 +1350,10 @@ const CONTIGS_SAID: usize = 10;
 
 struct ContigCheck {
     known: std::collections::HashSet<String>,
+    /// Every spelling of every contig in `known` ([`fastvep_core::resolve_contig`]), so that a
+    /// record on `chr16_KI270728v1_random` is on the contig of a gene model that calls it
+    /// `KI270728.1`, and the other way round.
+    spellings: std::collections::HashMap<String, String>,
     /// The contig of the last record and whether it is known: a VCF is mostly runs of one contig,
     /// and the aliases of a name are not worth building for each record.
     last: Option<(String, bool)>,
@@ -1389,8 +1393,12 @@ impl ContigCheck {
         if let Some(names) = seq_provider.and_then(|sp| sp.sequence_names()) {
             known.extend(names);
         }
+        let mut sorted: Vec<&str> = known.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        let spellings = fastvep_core::chrom_alias_map(&sorted);
         Self {
             known,
+            spellings,
             last: None,
             unknown: Default::default(),
             on_known: 0,
@@ -1398,9 +1406,7 @@ impl ContigCheck {
     }
 
     fn is_known(&self, chrom: &str) -> bool {
-        fastvep_core::chrom_aliases(chrom)
-            .iter()
-            .any(|alias| self.known.contains(alias))
+        fastvep_core::resolve_contig(&self.spellings, chrom).is_some()
     }
 
     /// Note a record on `chrom`, and say so, once for the contig and for the first few, if the run
@@ -1465,8 +1471,9 @@ impl ContigCheck {
             let known = list(known.into_iter().map(|n| (n, String::new())).collect());
             return Err(anyhow::anyhow!(
                 "none of the {skipped} records of the VCF is on a contig of the gene models or the reference: \
-                 the VCF has {unknown}, and they have {known}. `chr1` and `1`, and `chrM` and `MT`, are \
-                 matched; case is not. Rename the contigs of one of them."
+                 the VCF has {unknown}, and they have {known}. `chr1` and `1`, `chrM` and `MT`, and the UCSC \
+                 and Ensembl names of an unplaced or alternate contig (`chr16_KI270728v1_random` and \
+                 `KI270728.1`), are matched; case is not. Rename the contigs of one of them."
             ));
         }
         eprintln!(

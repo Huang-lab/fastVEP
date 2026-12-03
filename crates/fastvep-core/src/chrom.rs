@@ -3,12 +3,21 @@
 //! Genome resources disagree about how to name contigs: Ensembl uses bare
 //! names (`1`, `X`, `MT`), UCSC prefixes `chr` (`chr1`, `chrX`, `chrM`), and
 //! NCBI RefSeq uses accessions (`NC_000001.11`). The first two differ by a
-//! mechanical rule and are handled by [`chrom_aliases`]; the RefSeq accessions
+//! mechanical rule and are handled by [`chrom_aliases`], and so are the
+//! unplaced, unlocalised and alternate contigs, which UCSC names by their
+//! accession and the chromosome they are on (`chr16_KI270728v1_random`) and Ensembl by
+//! the accession alone (`KI270728.1`): [`ucsc_contig_accession`]. The RefSeq accessions
 //! have no algorithmic relationship to the others and can only be reconciled
 //! with a mapping table — a VEP-style `chr_synonyms.txt`, parsed by
 //! [`ChromSynonyms`].
+//!
+//! Which spelling a source uses is the source's, so every lookup has to work in both
+//! directions: a query in UCSC names against Ensembl's, and the other way. A list of
+//! the aliases of a query ([`chrom_aliases`]) answers the first; the second needs the names the
+//! source holds, which is what [`chrom_alias_map`] and [`resolve_contig`] are for.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// Equivalent on-disk names for a chromosome, derived by mechanical rules.
 ///
@@ -19,7 +28,8 @@ use std::collections::HashMap;
 /// `chr1` query against an index built with `1`, or vice versa, without
 /// requiring users to rebuild databases. See issue #37.
 ///
-/// The returned `Vec` is small (1–3 entries) so caller-side iteration is
+/// The returned `Vec` is small (at most five entries: the mitochondrion's four names and the
+/// query) so caller-side iteration is
 /// cheap. The first element is always the input name unchanged.
 pub fn chrom_aliases(chrom: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(3);
@@ -42,6 +52,11 @@ pub fn chrom_aliases(chrom: &str) -> Vec<String> {
         out.push(format!("chr{}", chrom));
     }
 
+    // chr16_KI270728v1_random <-> KI270728.1 (issue #198)
+    if let Some(accession) = ucsc_contig_accession(chrom) {
+        out.push(accession);
+    }
+
     // Mitochondrial special case: chrM / M / MT / chrMT all refer to the
     // same contig but UCSC uses chrM, NCBI uses MT.
     let mito_set = ["chrM", "M", "MT", "chrMT"];
@@ -56,8 +71,72 @@ pub fn chrom_aliases(chrom: &str) -> Vec<String> {
     out
 }
 
+/// The accession a UCSC name of an unplaced, unlocalised or alternate contig spells, in the form
+/// Ensembl names the contig by: the accession and its version, and nothing of the chromosome the
+/// contig is placed on or of what kind of contig it is.
+///
+/// UCSC writes `chr<parent>_<accession>v<version>` and one of `_random` (unlocalised), `_alt`,
+/// `_decoy` or `_fix`, or nothing for an unplaced contig, whose parent is `Un`; Ensembl's GFF3 and
+/// FASTA call the same contig `<accession>.<version>`:
+///
+/// | UCSC | Ensembl |
+/// |---|---|
+/// | `chr16_KI270728v1_random` | `KI270728.1` |
+/// | `chrUn_KI270742v1` | `KI270742.1` |
+/// | `chr1_KI270762v1_alt` | `KI270762.1` |
+/// | `chrUn_JTFH01000001v1_decoy` | `JTFH01000001.1` |
+///
+/// The rule goes one way: the accession does not say which chromosome a contig is on, so it cannot
+/// be turned back into a UCSC name. [`resolve_contig`] finds the pair from the names a source holds.
+///
+/// Checked against UCSC's own tables of names (`<assembly>.chromAlias.txt`, whose columns after the
+/// name are its aliases, among them the INSDC accession; `tests/ucsc_contigs.rs` holds them and the
+/// counts). For GRCh38 (454 contigs) the 429 that carry an accession (261 `_alt`, 42 `_random` and 126
+/// unplaced) all have what this returns among their aliases, and the 25 that do not (`chr1` to
+/// `chrM`) have no accession in the name and return `None`; the patch release hg38.p14 adds `_fix`
+/// contigs, and all 686 of its contigs that carry an accession agree. The same holds for mouse
+/// GRCm39 (39 of 39), zebrafish danRer11 (1,897 of 1,897), fly dm6 (1,862 of 1,862) and rat rn6
+/// (929 of 930: for `chrUn_AABR07022993v1` UCSC's table lists `AABR07023006.1`). `_decoy` is in
+/// none of them: it is the shape of the names the issue reports for the analysis set
+/// (`chrUn_JTFH01000001v1_decoy`), whose accession is the one in the name.
+///
+/// It is silent for an assembly whose scaffolds UCSC names by a RefSeq accession
+/// (`chrUn_NW_020190115v1` of cow, chimp, rhesus, pig, chicken: the accession has an underscore in
+/// it), and for the spellings that carry no version (mm10's `chr1_GL456210_random`, hg19's
+/// `chrUn_gl000211`), where it would have to guess. The 8 haplotype contigs of hg19
+/// (`chr6_cox_hap2`) have no accession in the name either, and a name that is not of this shape
+/// returns `None`.
+pub fn ucsc_contig_accession(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("chr")?;
+    let (parent, tail) = rest.split_once('_')?;
+    if parent.is_empty() {
+        return None;
+    }
+    let tail = ["_random", "_alt", "_decoy", "_fix"]
+        .iter()
+        .find_map(|kind| tail.strip_suffix(kind))
+        .unwrap_or(tail);
+    let (accession, version) = tail.rsplit_once('v')?;
+    // Capital letters and then digits (`KI270728`, `GL000195`, `JTFH01000001`), and a version.
+    let letters = accession
+        .bytes()
+        .take_while(|b| b.is_ascii_uppercase())
+        .count();
+    let digits_only = accession[letters..].bytes().all(|b| b.is_ascii_digit());
+    if letters == 0
+        || letters == accession.len()
+        || !digits_only
+        || version.is_empty()
+        || !version.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("{accession}.{version}"))
+}
+
 /// Whether two names spell one contig under the mechanical rules of [`chrom_aliases`]: the same name,
-/// the same with or without `chr`, or two of the mitochondrial spellings.
+/// the same with or without `chr`, two of the mitochondrial spellings, or a UCSC name of an unplaced
+/// or alternate contig and the accession it is the other spelling of ([`ucsc_contig_accession`]).
 ///
 /// For names that both come from the user's own files (the contig of a record and the one of its
 /// mate), where nothing has to be allocated to ask. A name in an annotation source is not compared
@@ -72,8 +151,62 @@ pub fn same_contig(a: &str, b: &str) -> bool {
     fn is_mito(name: &str) -> bool {
         matches!(name, "M" | "MT")
     }
-    let (a, b) = (bare(a), bare(b));
-    a == b || (is_mito(a) && is_mito(b))
+    let (bare_a, bare_b) = (bare(a), bare(b));
+    if bare_a == bare_b || (is_mito(bare_a) && is_mito(bare_b)) {
+        return true;
+    }
+    // A UCSC name against the accession, or against another UCSC name that has the same one.
+    let (accession_a, accession_b) = (ucsc_contig_accession(a), ucsc_contig_accession(b));
+    accession_a
+        .as_deref()
+        .is_some_and(|x| x == bare_b || Some(x) == accession_b.as_deref())
+        || accession_b.as_deref().is_some_and(|x| x == bare_a)
+}
+
+/// The name a source holds for the contig that `query` spells, from the map that
+/// [`chrom_alias_map`] (or [`ChromSynonyms::alias_map`]) made of the names the source holds.
+///
+/// The map is made of the aliases of every name in the source, so a query in the source's own
+/// spelling or in any alias of it is one probe. A query that is the other spelling of an
+/// accession-named contig (`chr16_KI270728v1_random` against a source that holds `KI270728.1`) is
+/// not an alias of anything the source holds, because the accession cannot be turned back into a
+/// UCSC name, so a miss is probed once more by the accession the query spells. That costs an
+/// allocation only for a name of an unplaced or alternate contig.
+pub fn resolve_contig<'a>(map: &'a HashMap<String, String>, query: &str) -> Option<&'a str> {
+    map.get(query)
+        .or_else(|| map.get(&ucsc_contig_accession(query)?))
+        .map(String::as_str)
+}
+
+/// [`resolve_contig`] over the names a source holds, with the map of their spellings made when the
+/// first name that is not exactly one of them is asked for, and not when the source is opened.
+///
+/// A source is almost always asked in its own names, so most runs would never use the map, and a
+/// draft assembly of a hundred thousand scaffolds would still pay for building it. The names are
+/// sorted before the map is made, so that a spelling two of them share (which a well-formed source
+/// does not have) resolves to the same one on every run.
+#[derive(Debug, Default)]
+pub struct LazyContigMap(OnceLock<HashMap<String, String>>);
+
+impl LazyContigMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The name the source holds for the contig that `query` spells. `names` lists the contigs of
+    /// the source, and is called once, by the first query that needs it.
+    pub fn resolve<'a, N: AsRef<str>>(
+        &'a self,
+        names: impl FnOnce() -> Vec<N>,
+        query: &str,
+    ) -> Option<&'a str> {
+        let map = self.0.get_or_init(|| {
+            let mut names = names();
+            names.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
+            chrom_alias_map(names)
+        });
+        resolve_contig(map, query)
+    }
 }
 
 /// Invert [`chrom_aliases`] over a known set of contig names: every accepted
@@ -380,6 +513,164 @@ mod chrom_alias_tests {
         assert_eq!(aliases.len(), 2, "unexpected aliases: {:?}", aliases);
         assert_eq!(aliases[0], "HLA-A*01:01");
         assert_eq!(aliases[1], "chrHLA-A*01:01");
+    }
+
+    /// #198: the four spellings the report gives, and the other shapes of UCSC's names.
+    #[test]
+    fn a_ucsc_contig_is_the_accession_ensembl_names_it_by() {
+        use super::ucsc_contig_accession;
+        for (ucsc, ensembl) in [
+            ("chr16_KI270728v1_random", "KI270728.1"),
+            ("chrUn_KI270742v1", "KI270742.1"),
+            ("chr1_KI270762v1_alt", "KI270762.1"),
+            ("chrUn_JTFH01000001v1_decoy", "JTFH01000001.1"),
+            ("chr22_KI270738v1_alt", "KI270738.1"),
+            ("chrX_KI270880v1_alt", "KI270880.1"),
+            ("chr1_GL383518v1_alt", "GL383518.1"),
+            ("chrUn_GL000195v1", "GL000195.1"),
+            ("chr14_GL000009v2_random", "GL000009.2"),
+            ("chr3_KN196475v1_fix", "KN196475.1"),
+            // a version with two digits
+            ("chrUn_KI270302v12", "KI270302.12"),
+        ] {
+            assert_eq!(
+                ucsc_contig_accession(ucsc).as_deref(),
+                Some(ensembl),
+                "{ucsc}"
+            );
+            assert!(
+                chrom_aliases(ucsc).iter().any(|n| n == ensembl),
+                "{ucsc} should list {ensembl}"
+            );
+        }
+    }
+
+    /// What is not a contig named by its accession is left alone.
+    #[test]
+    fn a_name_that_is_not_an_accession_contig_has_no_accession() {
+        use super::ucsc_contig_accession;
+        for name in [
+            "",
+            "chr",
+            "chr1",
+            "chrX",
+            "chrM",
+            "chrUn",
+            "chrEBV",
+            "1",
+            "KI270728.1",
+            "HLA-A*01:01:01:01",
+            "chr6_cox_hap2",           // hg19 haplotype: no accession in the name
+            "chr1_gl000191_random",    // hg19 spelling: no version, lower case
+            "chr16_KI270728_random",   // no version
+            "chr16_KI270728v_random",  // a `v` and no digits
+            "chr16_ki270728v1_random", // lower case
+            "chr16_270728v1_random",   // no letters
+            "chr16_KIv1_random",       // no digits
+            "chr16_KI270728v1_other",  // not a kind UCSC has
+            "chr_KI270728v1",          // no parent
+            "chr16_KI27a0728v1",       // a letter among the digits
+            "KI270728v1_random",       // no `chr`
+        ] {
+            assert_eq!(ucsc_contig_accession(name), None, "{name:?}");
+        }
+    }
+
+    /// `same_contig` was once `chr`-blind only, and a rewrite of it dropped that for an alternate
+    /// contig: `chr16_KI270728v1_random` is `16_KI270728v1_random` to `chrom_aliases`, which lists it, and
+    /// has to be to `same_contig`, which a tabix index of the stripped names is asked through.
+    #[test]
+    fn same_contig_agrees_with_chrom_aliases_on_every_alias_it_lists() {
+        for name in [
+            "chr1",
+            "1",
+            "chrM",
+            "MT",
+            "M",
+            "chrMT",
+            "chr16_KI270728v1_random",
+            "chrUn_KI270742v1",
+            "chr1_KI270762v1_alt",
+            "KI270728.1",
+            "16_KI270728v1_random",
+            "HLA-A*01:01",
+            "chrX",
+        ] {
+            for alias in chrom_aliases(name) {
+                assert!(same_contig(name, &alias), "{name} and its alias {alias}");
+                assert!(same_contig(&alias, name), "{alias} and {name}");
+            }
+        }
+        assert!(same_contig(
+            "chr16_KI270728v1_random",
+            "16_KI270728v1_random"
+        ));
+        assert!(!same_contig(
+            "chr16_KI270728v1_random",
+            "16_KI270729v1_random"
+        ));
+    }
+
+    #[test]
+    fn same_contig_knows_the_two_spellings_of_an_accession_contig() {
+        assert!(same_contig("chr16_KI270728v1_random", "KI270728.1"));
+        assert!(same_contig("KI270728.1", "chr16_KI270728v1_random"));
+        assert!(same_contig("chrUn_KI270742v1", "KI270742.1"));
+        // two UCSC spellings that carry one accession are one contig
+        assert!(same_contig("chr1_KI270762v1_alt", "chrUn_KI270762v1"));
+        assert!(!same_contig("chr16_KI270728v1_random", "KI270729.1"));
+        assert!(!same_contig("chr16_KI270728v1_random", "KI270728.2"));
+        // and what it knew before
+        assert!(same_contig("chr1", "1"));
+        assert!(same_contig("chrM", "MT"));
+        assert!(!same_contig("chr1", "2"));
+    }
+
+    /// The query is in one spelling and the source holds the other, either way round.
+    #[test]
+    fn a_contig_is_resolved_against_the_other_spelling_of_it_in_both_directions() {
+        use super::{chrom_alias_map, resolve_contig};
+
+        // A source named by Ensembl's accessions, asked in UCSC's
+        let ensembl = chrom_alias_map(["1", "KI270728.1", "KI270742.1", "MT"]);
+        assert_eq!(
+            resolve_contig(&ensembl, "chr16_KI270728v1_random"),
+            Some("KI270728.1")
+        );
+        assert_eq!(
+            resolve_contig(&ensembl, "chrUn_KI270742v1"),
+            Some("KI270742.1")
+        );
+        assert_eq!(resolve_contig(&ensembl, "KI270728.1"), Some("KI270728.1"));
+        assert_eq!(resolve_contig(&ensembl, "chr1"), Some("1"));
+        assert_eq!(resolve_contig(&ensembl, "chrM"), Some("MT"));
+        assert_eq!(resolve_contig(&ensembl, "chrUn_KI270729v1"), None);
+        assert_eq!(resolve_contig(&ensembl, "chr2"), None);
+
+        // A source named by UCSC's, asked in Ensembl's
+        let ucsc = chrom_alias_map([
+            "chr1",
+            "chr16_KI270728v1_random",
+            "chrUn_KI270742v1",
+            "chrM",
+        ]);
+        assert_eq!(
+            resolve_contig(&ucsc, "KI270728.1"),
+            Some("chr16_KI270728v1_random")
+        );
+        assert_eq!(
+            resolve_contig(&ucsc, "KI270742.1"),
+            Some("chrUn_KI270742v1")
+        );
+        assert_eq!(resolve_contig(&ucsc, "1"), Some("chr1"));
+        assert_eq!(resolve_contig(&ucsc, "MT"), Some("chrM"));
+        assert_eq!(resolve_contig(&ucsc, "KI270729.1"), None);
+
+        // and the one a source holds under a different UCSC kind than the query has
+        assert_eq!(
+            resolve_contig(&ucsc, "chrUn_KI270728v1"),
+            Some("chr16_KI270728v1_random")
+        );
     }
 
     #[test]

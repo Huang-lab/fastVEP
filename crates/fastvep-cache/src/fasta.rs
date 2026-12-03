@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use fastvep_core::{chrom_aliases, looks_like_refseq_accession};
+use fastvep_core::{looks_like_refseq_accession, same_contig, LazyContigMap};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
@@ -24,6 +24,11 @@ fn not_found_error(chrom: &str, location: &str) -> anyhow::Error {
 /// Supports .fai index for random access to specific regions.
 pub struct FastaReader {
     sequences: HashMap<String, Vec<u8>>,
+    /// Every spelling of every contig of the FASTA, and the name the FASTA has it by: `chr1` and
+    /// `1`, the mitochondrion's four, and an unplaced or alternate contig under UCSC's name and
+    /// under the accession Ensembl names it by. Made on the first query that is not in the
+    /// FASTA's own names, so a query in the other spelling is one probe.
+    contigs: LazyContigMap,
 }
 
 impl FastaReader {
@@ -69,7 +74,20 @@ impl FastaReader {
             sequences.insert(name, current_seq);
         }
 
-        Ok(Self { sequences })
+        Ok(Self {
+            sequences,
+            contigs: LazyContigMap::new(),
+        })
+    }
+
+    /// The sequence of a contig by any spelling of its name: the exact name is the fast path, and
+    /// the aliases of the FASTA's own names are the other.
+    fn sequence(&self, chrom: &str) -> Option<&Vec<u8>> {
+        self.sequences.get(chrom).or_else(|| {
+            self.contigs
+                .resolve(|| self.sequences.keys().collect(), chrom)
+                .and_then(|name| self.sequences.get(name))
+        })
     }
 
     /// Get the list of sequence names.
@@ -82,15 +100,14 @@ impl FastaReader {
     pub fn fetch_slice(&self, chrom: &str, start: u64, end: u64) -> Result<&[u8]> {
         // Exact match is the fast path; fall back to chr↔bare / mitochondrial
         // aliases so a `chr1` query hits a FASTA built with `1` (and vice
-        // versa) without a synonyms file. RefSeq accessions are reconciled
-        // upstream at cache-build time, so they reach here already canonical.
-        let seq = match self.sequences.get(chrom) {
-            Some(seq) => seq,
-            None => chrom_aliases(chrom)
-                .iter()
-                .find_map(|alias| self.sequences.get(alias))
-                .ok_or_else(|| not_found_error(chrom, "FASTA"))?,
-        };
+        // versa) without a synonyms file, and to the other spelling of an
+        // unplaced or alternate contig (`KI270728.1` against a FASTA that has
+        // `chr16_KI270728v1_random`, and the other way round; #198). RefSeq
+        // accessions are reconciled upstream at cache-build time, so they reach
+        // here already canonical.
+        let seq = self
+            .sequence(chrom)
+            .ok_or_else(|| not_found_error(chrom, "FASTA"))?;
 
         // An insertion's span is `start..start - 1`: no bases, which is not an error and not a
         // slice that runs backwards.
@@ -120,15 +137,7 @@ impl FastaReader {
 
     /// Get the length of a chromosome (with chr↔bare / mito alias fallback).
     pub fn sequence_length(&self, chrom: &str) -> Option<u64> {
-        // The exact name first, as `fetch_slice` does: the aliases are a `Vec` of `String`s, made for
-        // every fetch of a run
-        if let Some(seq) = self.sequences.get(chrom) {
-            return Some(seq.len() as u64);
-        }
-        chrom_aliases(chrom)
-            .iter()
-            .find_map(|alias| self.sequences.get(alias))
-            .map(|s| s.len() as u64)
+        self.sequence(chrom).map(|seq| seq.len() as u64)
     }
 }
 
@@ -169,6 +178,9 @@ pub struct MmapFastaReader {
     index: Vec<FaiEntry>,
     /// O(1) chromosome name → index position lookup.
     name_to_idx: HashMap<String, usize>,
+    /// Every spelling of every contig of the FASTA → the name it has it by, made on the first
+    /// query that is not in the FASTA's own names.
+    contigs: LazyContigMap,
 }
 
 impl MmapFastaReader {
@@ -193,17 +205,24 @@ impl MmapFastaReader {
             mmap,
             index,
             name_to_idx,
+            contigs: LazyContigMap::new(),
         })
     }
 
     #[inline]
     fn get_entry(&self, chrom: &str) -> Result<&FaiEntry> {
-        // Exact match first; fall back to chr↔bare / mitochondrial aliases.
+        // Exact match first; fall back to chr↔bare / mitochondrial aliases and the other spelling
+        // of an unplaced or alternate contig (#198).
         let idx = match self.name_to_idx.get(chrom) {
             Some(idx) => *idx,
-            None => *chrom_aliases(chrom)
-                .iter()
-                .find_map(|alias| self.name_to_idx.get(alias))
+            None => self
+                .contigs
+                .resolve(
+                    || self.index.iter().map(|e| e.name.as_str()).collect(),
+                    chrom,
+                )
+                .and_then(|name| self.name_to_idx.get(name))
+                .copied()
                 .ok_or_else(|| not_found_error(chrom, "FASTA index"))?,
         };
         Ok(&self.index[idx])
@@ -314,9 +333,10 @@ pub fn fetch_with_index<RS: Read + Seek>(
     start: u64,
     end: u64,
 ) -> Result<Vec<u8>> {
-    let entry = chrom_aliases(chrom)
+    let entry = fai_entries
         .iter()
-        .find_map(|alias| fai_entries.iter().find(|e| &e.name == alias))
+        .find(|e| e.name == chrom)
+        .or_else(|| fai_entries.iter().find(|e| same_contig(&e.name, chrom)))
         .ok_or_else(|| not_found_error(chrom, "FASTA index"))?;
 
     let start_0 = start.saturating_sub(1);

@@ -425,6 +425,24 @@ reconciled or sequence-building fails with
 
 - **`chr` ↔ bare and mitochondrial (`M`/`MT`/`chrM`/`chrMT`) forms resolve
   automatically** — no configuration needed.
+- **UCSC's unplaced, unlocalised and alternate contigs resolve
+  automatically.** UCSC names them by the chromosome they are on and their
+  accession, Ensembl by the accession alone, and the one is the other
+  without a table: `chr16_KI270728v1_random` is `KI270728.1`,
+  `chrUn_KI270742v1` is `KI270742.1`, `chr1_KI270762v1_alt` is
+  `KI270762.1`, `chrUn_JTFH01000001v1_decoy` is `JTFH01000001.1`. A GRCh38
+  analysis-set FASTA with an Ensembl GFF3, and the VCF in either, are
+  matched: for the gene models, the reference, a tabix-indexed GFF3 and the
+  supplementary annotation databases. (The rule was checked against UCSC's
+  own tables, which are in `crates/fastvep-core/tests/fixtures`: all 429
+  contigs of GRCh38 that carry an accession agree, and so do the 686 of its
+  patch release p14, which has `_fix` contigs, and the contigs of mouse
+  GRCm39, zebrafish danRer11 and fly dm6; of rat rn6's 930, one differs,
+  where UCSC lists another accession. It does
+  not guess where the name has none to turn into one: the older mm10 and
+  hg19 spellings (`chr1_GL456210_random`, `chrUn_gl000211`), the
+  haplotype contigs of hg19 (`chr6_cox_hap2`), and the scaffolds that UCSC
+  names by a RefSeq accession, need a synonyms file.)
 - **RefSeq accessions need a mapping table.** Pass a VEP-style synonyms
   file with `--synonyms` (only takes effect together with `--fasta`):
 
@@ -579,7 +597,7 @@ for the parsing rules and the escaping table.
 | `--buffer-size` | Accepted for VEP compatibility and ignored: records are annotated in batches of 1,024 | ignored |
 | `--sa-dir` | Directory containing `.osa` / `.osa2` / `.osi` / `.oga` supplementary annotations | -- |
 | `--sa-only` | Skip the default CSQ annotation and emit only supplementary annotations from `--sa-dir` (requires `--sa-dir`) | off |
-| `--cache-dir` | VEP's tabix variation cache, for `Existing_variation`: a directory of `{chr}/all_vars.gz` files, each with a `.csi` or `.tbi` index (what `convert_cache.pl` and the indexed-cache download provide). Only known variants come from it: gene models come from `--gff3`, and VEP's `{start}-{end}.gz` transcript slices are never read. Naming a cache is VEP's `--check_existing`: `Existing_variation`, `CLIN_SIG`, `SOMATIC` and `PHENO`; the frequencies and the PubMed ids need `--af*`, `--max-af` and `--pubmed`, as in VEP. Matching follows VEP's (anchored and minimal indels match, as in `--check_existing`). A directory with no variation file, or a file with no index, stops the run. Contigs are matched through a `chr_synonyms.txt` in the directory and the `chr`/`MT` naming rules | -- |
+| `--cache-dir` | VEP's tabix variation cache, for `Existing_variation`: a directory of `{chr}/all_vars.gz` files, each with a `.csi` or `.tbi` index (what `convert_cache.pl` and the indexed-cache download provide). Only known variants come from it: gene models come from `--gff3`, and VEP's `{start}-{end}.gz` transcript slices are never read. Naming a cache is VEP's `--check_existing`: `Existing_variation`, `CLIN_SIG`, `SOMATIC` and `PHENO`; the frequencies and the PubMed ids need `--af*`, `--max-af` and `--pubmed`, as in VEP. Matching follows VEP's (anchored and minimal indels match, as in `--check_existing`). A directory with no variation file, or a file with no index, stops the run. Contigs are matched through a `chr_synonyms.txt` in the directory and the `chr`, `MT` and unplaced or alternate contig (`chr16_KI270728v1_random`, `KI270728.1`) naming rules | -- |
 | `--transcript-cache` | Path to binary transcript cache file (overrides the auto-managed `<gff3>.fastvep.cache` sidecar) | -- |
 | `--acmg` | Run ACMG-AMP classification (Richards 2015 + ClinGen SVI); adds `ACMG` + `ACMG_CRITERIA` to CSQ, and a last `ACMG_DISORDERS` column with the call against each mode of inheritance of a gene that has more than one; a structural variant (a symbolic ALT or a breakend) is not classified | off |
 | `--acmg-config` | TOML file with custom ACMG thresholds | built-in defaults |
