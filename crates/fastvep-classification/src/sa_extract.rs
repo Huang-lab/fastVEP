@@ -675,6 +675,14 @@ pub struct CompanionVariant {
     pub proband_het: bool,
     /// HGVSc of the companion variant for reporting
     pub hgvsc: Option<String>,
+    /// Whether the companion itself meets the PM2 frequency threshold: `Some(true)` when the
+    /// test was made and the variant is rare enough, `Some(false)` when it was made and the variant
+    /// is too frequent, `None` when it could not be made. PM3 counts a companion only for
+    /// `Some(true)`: ClinGen SVI PM3 v1.0 wants "the variant presumably on the other allele"
+    /// sufficiently rare as well as the assessed one (see `evaluate_pm3`).
+    /// Read it with [`companion_rarity_in_result`](crate::companion_rarity_in_result) from the
+    /// companion's own classification.
+    pub meets_pm2: Option<bool>,
 }
 
 /// All data needed for ACMG-AMP classification, extracted from pipeline annotations.

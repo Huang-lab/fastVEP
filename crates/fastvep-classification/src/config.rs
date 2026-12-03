@@ -890,7 +890,7 @@ impl AcmgConfig {
         criterion_code: &str,
     ) -> Option<EvidenceStrength> {
         let overrides = &self.gene_overrides.get(gene?)?.strength_overrides;
-        let base = criterion_code.split('_').next().unwrap_or(criterion_code);
+        let base = crate::criteria::base_code(criterion_code);
         overrides
             .get(criterion_code)
             .or_else(|| overrides.get(base))

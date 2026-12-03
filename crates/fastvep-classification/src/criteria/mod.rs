@@ -9,6 +9,13 @@ pub mod pathogenic_strong;
 pub mod pathogenic_supporting;
 pub mod pvs1;
 
+/// A criterion's code without its graded suffix: `PM3` for `PM3_Supporting` and `PS4` for
+/// `PS4_Moderate`. Graded codes are built by joining the base to the strength with `_`, which is
+/// also what a gene override does when it restrengthens a criterion (`push_with_overrides`).
+pub(crate) fn base_code(code: &str) -> &str {
+    code.split('_').next().unwrap_or(code)
+}
+
 use crate::config::AcmgConfig;
 use crate::sa_extract::ClassificationInput;
 use crate::types::{EvidenceCriterion, EvidenceStrength};
@@ -117,7 +124,7 @@ fn push_with_overrides(
     // gene declined, which is noise rather than information.
     if let Some(strength) = config.criterion_strength_override(gene, &c.code) {
         if c.met && strength != c.strength {
-            let base = c.code.split('_').next().unwrap_or(&c.code).to_string();
+            let base = base_code(&c.code).to_string();
             c.summary = format!(
                 "{} [strength set to {} by the {} gene override, was {}]",
                 c.summary,
