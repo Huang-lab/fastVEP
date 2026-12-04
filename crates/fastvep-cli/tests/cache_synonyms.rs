@@ -2,7 +2,7 @@
 //! schemes (issue #47): Ensembl bare names (`17`) + RefSeq accessions
 //! (`NC_000017.11`) reconciled against a single FASTA via `--synonyms`.
 
-use fastvep_cli::pipeline::run_cache_build;
+use fastvep_cli::pipeline::{run_cache_build, CacheBuildOptions};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -52,7 +52,7 @@ fn merged_cache_with_synonyms_canonicalizes_to_fasta_names() {
         Some(fa.to_str().unwrap()),
         Some(syn.to_str().unwrap()),
         out.to_str().unwrap(),
-        false,
+        CacheBuildOptions::default(),
     )
     .expect("merged cache build should succeed with a synonyms file");
 
@@ -101,7 +101,7 @@ fn refseq_unresolved_without_synonyms_but_build_still_succeeds() {
         Some(fa.to_str().unwrap()),
         None,
         out.to_str().unwrap(),
-        false,
+        CacheBuildOptions::default(),
     )
     .expect("build should not fail just because one contig is unresolved");
 
