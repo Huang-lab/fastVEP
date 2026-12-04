@@ -1040,8 +1040,11 @@ fn load_transcript_models(
     gff3_specs: &[Gff3Spec],
     single_gff3: Option<&Gff3Spec>,
     cache_path: Option<&Path>,
-) -> Result<(Vec<Transcript>, bool)> {
+) -> Result<(Vec<Transcript>, bool, bool)> {
     let mut region_restricted = false;
+    // Whether the transcripts are what a cache file holds: what is in memory is then what is on
+    // disk until something is added to it (see `attach_transcript_sequences`).
+    let mut from_cache = false;
     let transcripts = 'load: {
         // Cache-load gating:
         //
@@ -1102,6 +1105,7 @@ fn load_transcript_models(
                                 trs.len(),
                                 cp.display()
                             );
+                            from_cache = true;
                             break 'load trs;
                         }
                         Err(e) => {
@@ -1235,7 +1239,7 @@ fn load_transcript_models(
             all
         }
     };
-    Ok((transcripts, region_restricted))
+    Ok((transcripts, region_restricted, from_cache))
 }
 
 /// Open the reference FASTA named by `--fasta`. A `.fai` is used only when
@@ -1283,15 +1287,16 @@ fn open_sequence_provider(config: &AnnotateConfig) -> Result<Option<Box<dyn Sequ
 /// transcript roughly doubles this step, so `for_hgvs` keeps that cost on the
 /// runs that spend it.
 ///
-/// Returns whether any transcript needed the work, which is what tells the
-/// caller the sidecar cache on disk no longer matches what is in memory.
+/// Returns what the work was, which is what tells the caller whether the cache on disk still
+/// matches what is in memory.
 fn attach_transcript_sequences(
     transcripts: &mut [Transcript],
     seq_provider: Option<&dyn SequenceProvider>,
     for_hgvs: bool,
-) -> bool {
+) -> SequenceWork {
     let wanted = |t: &Transcript| (for_hgvs || t.is_coding()) && t.spliced_seq.is_none();
     let needs_seq_build = transcripts.iter().any(&wanted);
+    let mut built_total = 0;
     if needs_seq_build {
         if let Some(sp) = seq_provider {
             let built = AtomicUsize::new(0);
@@ -1310,10 +1315,10 @@ fn attach_transcript_sequences(
                     }
                 }
             });
-            eprintln!(
-                "Built sequences for {} coding transcripts",
-                built.load(Ordering::Relaxed)
-            );
+            built_total = built.load(Ordering::Relaxed);
+            // Not "coding": with `--hgvs` it counts the non-coding ones too, and the library's loop says
+            // "transcripts".
+            eprintln!("Built sequences for {built_total} transcripts");
         } else {
             // Without the CDS there is no way to tell a missense change from a
             // synonymous one, so `terms_for_window` reports the honest
@@ -1328,7 +1333,19 @@ fn attach_transcript_sequences(
             );
         }
     }
-    needs_seq_build
+    SequenceWork {
+        needed: needs_seq_build,
+        built: built_total,
+    }
+}
+
+/// What [`attach_transcript_sequences`] found to do and did.
+struct SequenceWork {
+    /// Some transcript the run needs the sequence of had none.
+    needed: bool,
+    /// How many it built one for. Fewer than `needed` implies: a transcript on a contig the FASTA
+    /// does not have never gets one, and neither does one on a run with no FASTA.
+    built: usize,
 }
 
 /// The contigs a run's gene models and reference are about, so that a record on any other is
@@ -1591,8 +1608,8 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
             })
     };
 
-    let (mut transcripts, region_restricted) = if sa_only {
-        (Vec::new(), false)
+    let (mut transcripts, region_restricted, from_cache) = if sa_only {
+        (Vec::new(), false, false)
     } else {
         load_transcript_models(&config, &gff3_specs, single_gff3, cache_path.as_deref())?
     };
@@ -1605,11 +1622,19 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
         open_sequence_provider(&config)?
     };
 
-    let needs_seq_build =
+    let sequence_work =
         attach_transcript_sequences(&mut transcripts, seq_provider.as_deref(), config.hgvs);
 
-    // Save cache after sequence build (only if sequences were built or
-    // cache doesn't exist). Sidecar-cache writes are gated to the
+    // Save cache after sequence build, only if that left what is in memory different from what is
+    // on disk: the transcripts were read from the GFF3 (and some of them need sequences), or they
+    // were read from a cache and a sequence was built that it did not hold. It used to be
+    // whether any transcript lacked a sequence, which is also true of a transcript that never
+    // gets one: one on a contig the FASTA does not have, and every one of a run with no `--fasta`.
+    // A cache that holds one is then rewritten, with nothing new in it, by every run that reads
+    // it, which for a cache that a pipeline's tasks share is the whole file written to a reference
+    // directory by each of them, and a warning from each that cannot write there (#200). The
+    // library's loop, which the web server runs, has always saved only if it built a sequence.
+    // Sidecar-cache writes are gated to the
     // single-GFF3 case - multi-source caches need to round-trip through
     // an explicit `--transcript-cache` path so the on-disk filename
     // isn't tied to one of N inputs.
@@ -1623,14 +1648,27 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
     // Measured before this gate: 171 of 173 variants in
     // validation/human/vep_example_GRCh38.vcf came back wrong that way,
     // including a missense call reduced to `intergenic_variant`.
-    if needs_seq_build && !region_restricted {
+    let cache_differs_from_memory = if from_cache {
+        sequence_work.built > 0
+    } else {
+        sequence_work.needed
+    };
+    if cache_differs_from_memory && !region_restricted {
         if let Some(ref cp) = cache_path {
             if single_gff3.is_some() || config.transcript_cache.is_some() {
                 // In the order the provider keeps them in, so that a run that loads this cache has
                 // nothing to sort: that was a tenth of the start of a run on the human GFF3
                 fastvep_cache::providers::sort_for_provider(&mut transcripts);
                 if let Err(e) = fastvep_cache::transcript_cache::save_cache(&transcripts, cp) {
-                    eprintln!("Warning: could not save cache: {}", e);
+                    // A cache named on the command line may be a shared, read-only reference, which
+                    // this run only wanted to read: say how to have it hold what it just built.
+                    let hint = if config.transcript_cache.is_some() {
+                        " (the sequences it built are used for this run only; \
+                         `fastvep cache --fasta ... --hgvs` writes a cache that already holds them)"
+                    } else {
+                        ""
+                    };
+                    eprintln!("Warning: could not save cache: {}{hint}", e);
                 } else {
                     eprintln!("Saved transcript cache to {}", cp.display());
                 }
