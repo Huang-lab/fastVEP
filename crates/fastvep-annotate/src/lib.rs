@@ -1629,45 +1629,12 @@ fn enrich_compound_het(
             };
 
             for (aa_idx, aa) in tv.allele_annotations.iter().enumerate() {
-                let is_clinvar_pathogenic = aa
-                    .acmg_classification
-                    .as_ref()
-                    .and_then(|v| v.get("criteria"))
-                    .and_then(|c| c.as_array())
-                    .is_some_and(|criteria| {
-                        // Check if this variant has ClinVar pathogenic data
-                        criteria.iter().any(|c| {
-                            c.get("code")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|code| code == "PP5" || code == "PS4")
-                                && c.get("met").and_then(|v| v.as_bool()).unwrap_or(false)
-                        })
-                    });
-
-                // Classify ClinVar supplementary as Pathogenic / Likely pathogenic
-                // separately so PM3 v1.0 can score them at their proper point
-                // values. A bare substring match on "pathogenic" matches both
-                // "Pathogenic" and "Likely pathogenic" — this would over-score
-                // LP companions as P. Strip "Likely pathogenic" first, then
-                // see if any "pathogenic" remains: that residual signals true P.
-                let (clinvar_p_from_sa, clinvar_lp_from_sa) = aa
-                    .supplementary
-                    .iter()
-                    .filter(|(key, json)| {
-                        key == "clinvar"
-                            && !json.contains("Conflicting")
-                            && !json.contains("conflicting")
-                    })
-                    .map(|(_, json)| {
-                        let lower = json.to_lowercase();
-                        let has_lp = lower.contains("likely pathogenic");
-                        let stripped = lower.replace("likely pathogenic", "");
-                        let has_p = stripped.contains("pathogenic");
-                        (has_p, has_lp && !has_p)
-                    })
-                    .fold((false, false), |(p_acc, lp_acc), (p, lp)| {
-                        (p_acc || p, lp_acc || lp)
-                    });
+                // The class PM3 scores the partner by, read by the one rule both loops share. It is
+                // read from the ClinVar record and not from a met PP5 or PS4: those are off by
+                // default, a met PP5 does not say Pathogenic from Likely pathogenic, and the CLI's
+                // loop never read them, so a run with PP5 on scored a partner differently here.
+                let (clinvar_p_from_sa, clinvar_lp_from_sa) =
+                    fastvep_classification::clinvar_partner_class(&aa.supplementary);
 
                 // Whether it is rare enough to count as another variant's companion for PM3: the
                 // verdict its own classification recorded (see `CompanionVariant::meets_pm2`).
@@ -1711,7 +1678,7 @@ fn enrich_compound_het(
                         vf_idx,
                         tv_idx,
                         aa_idx,
-                        is_clinvar_pathogenic: is_clinvar_pathogenic || clinvar_p_from_sa,
+                        is_clinvar_pathogenic: clinvar_p_from_sa,
                         is_clinvar_likely_pathogenic: clinvar_lp_from_sa,
                         meets_pm2,
                         proband_het,

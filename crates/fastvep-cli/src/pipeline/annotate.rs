@@ -3104,29 +3104,9 @@ fn enrich_compound_het_batch(
                     aa.acmg_classification.as_deref(),
                 );
 
-                // Classify ClinVar supplementary as Pathogenic / Likely pathogenic
-                // separately so PM3 v1.0 scores them at their proper point values.
-                // Strip "Likely pathogenic" before checking for "pathogenic"
-                // residual to avoid the substring-match bug that double-counts
-                // LP as P.
-                let (clinvar_p_from_sa, clinvar_lp_from_sa) = aa
-                    .supplementary
-                    .iter()
-                    .filter(|(key, json)| {
-                        key == "clinvar"
-                            && !json.contains("Conflicting")
-                            && !json.contains("conflicting")
-                    })
-                    .map(|(_, json)| {
-                        let lower = json.to_lowercase();
-                        let has_lp = lower.contains("likely pathogenic");
-                        let stripped = lower.replace("likely pathogenic", "");
-                        let has_p = stripped.contains("pathogenic");
-                        (has_p, has_lp && !has_p)
-                    })
-                    .fold((false, false), |(p_acc, lp_acc), (p, lp)| {
-                        (p_acc || p, lp_acc || lp)
-                    });
+                // The class PM3 scores the partner by, read by the one rule both loops share.
+                let (clinvar_p_from_sa, clinvar_lp_from_sa) =
+                    fastvep_classification::clinvar_partner_class(&aa.supplementary);
 
                 let proband_het = proband_gt.as_ref().is_some_and(|g| g.is_het);
                 let is_phased = proband_gt.as_ref().is_some_and(|g| g.is_phased);

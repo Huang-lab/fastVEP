@@ -1114,6 +1114,11 @@ Every row needs the variant and the companion to meet PM2, as set out below.
 | ≥ 4.0 | `PM3_Very_Strong` |
 
 In-cis companions are excluded (they count toward BP2 instead).
+A companion is Pathogenic or Likely pathogenic by its own ClinVar record, and the CLI and the web server read the record by one rule.
+`Likely_pathogenic` (ClinVar's spelling) is Likely pathogenic, a record that names both (`Pathogenic/Likely_pathogenic`) is read as Pathogenic, and a conflicting record is neither.
+A met PP5 or PS4 is not read, because PP5 does not say Pathogenic from Likely pathogenic and both are off by default.
+BP2 counts a companion of either class.
+Both loops once read `Likely_pathogenic` as Pathogenic, so a Likely pathogenic companion of unknown phase scored 0.5 points and not 0.25.
 Requires recessive inheritance in the gene's disease annotation: ClinGen's curated `AR` or `SD` on an established curation, or the words of an OMIM phenotype.
 
 The ClinGen SVI recommendation (v1.0, "Allele Frequency") makes PM3 "contingent on the allele frequency of the variant being assessed and the variant presumably on the other allele both being sufficiently rare (meets PM2 threshold)", to avoid applying it to "high frequency variants that are likely to occur in trans with P/LP variants based on frequency".

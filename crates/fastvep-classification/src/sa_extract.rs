@@ -218,6 +218,28 @@ impl ClinvarData {
         })
     }
 
+    /// Which of the two classes a partner variant is scored by, as `(pathogenic, likely_pathogenic)`.
+    ///
+    /// PM3 scores a Pathogenic partner and a Likely pathogenic one differently when the phase is
+    /// unknown (ClinGen SVI PM3 v1.0, Table 1), so `has_pathogenic`, which is true for both, is not
+    /// enough. ClinVar's VCF writes the term with an underscore, `Likely_pathogenic`, and that is
+    /// what the database stores; the comparison here is on the words, so the spelling does not
+    /// matter. A conflicting-classifications record is neither. A term that names both classes
+    /// (`Pathogenic/Likely_pathogenic`) is read as Pathogenic, which is the term's upper bound; the
+    /// two scores are equal once the phase is confirmed.
+    pub fn partner_class(&self) -> (bool, bool) {
+        let (mut pathogenic, mut likely) = (false, false);
+        for term in self.significance.iter().flatten() {
+            let term = term.to_lowercase().replace('_', " ");
+            if term.contains("conflicting") {
+                continue;
+            }
+            likely |= term.contains("likely pathogenic");
+            pathogenic |= term.replace("likely pathogenic", "").contains("pathogenic");
+        }
+        (pathogenic, likely && !pathogenic)
+    }
+
     /// Maximum of the ClinVar-distributed population allele frequencies
     /// (ExAC / 1000G / ESP). `None` when none are present (e.g. caches built
     /// before these fields were emitted). Used as a PM2 frequency backstop
@@ -665,9 +687,8 @@ impl GenotypeInfo {
 pub struct CompanionVariant {
     /// Whether the companion variant is ClinVar pathogenic
     pub is_clinvar_pathogenic: bool,
-    /// Whether the companion variant is ClinVar likely pathogenic.
-    /// Used by PM3 v1.0 points scoring (PR7) — LP companions earn fewer
-    /// points than P companions. Defaults to false to preserve back-compat.
+    /// Whether the companion variant is ClinVar likely pathogenic (and not also pathogenic).
+    /// PM3 v1.0 scores an LP companion below a P one when the phase is unknown.
     pub is_clinvar_likely_pathogenic: bool,
     /// Whether variants are in trans (different haplotypes). None = unphased.
     pub is_in_trans: Option<bool>,
@@ -683,6 +704,15 @@ pub struct CompanionVariant {
     /// Read it with [`companion_rarity_in_result`](crate::companion_rarity_in_result) from the
     /// companion's own classification.
     pub meets_pm2: Option<bool>,
+}
+
+impl CompanionVariant {
+    /// Whether ClinVar calls the companion Pathogenic or Likely pathogenic. BP2 counts either, as
+    /// PM3's Table 1 does ("Pathogenic or Likely pathogenic variant"); PM3 scores the two apart
+    /// when the phase is unknown.
+    pub fn is_clinvar_pathogenic_or_likely(&self) -> bool {
+        self.is_clinvar_pathogenic || self.is_clinvar_likely_pathogenic
+    }
 }
 
 /// All data needed for ACMG-AMP classification, extracted from pipeline annotations.
@@ -920,6 +950,22 @@ pub fn reads_exon_edge(consequences: &[Consequence]) -> bool {
 /// ending in AG).
 pub fn is_pure_insertion(ref_allele: &fastvep_core::Allele) -> Option<bool> {
     Some(*ref_allele == fastvep_core::Allele::Deletion)
+}
+
+/// The class a variant's ClinVar records give it as another variant's partner for PM3 and BP2, as
+/// `(pathogenic, likely_pathogenic)` (see [`ClinvarData::partner_class`]).
+///
+/// Both annotation loops call this with the allele's supplementary annotations, so that the CLI and
+/// the library read a partner's class by one rule. They once had a copy each, which matched
+/// `Likely pathogenic` with a space against a database that stores `Likely_pathogenic`: a Likely
+/// pathogenic partner scored as Pathogenic in both, and nothing failed.
+pub fn clinvar_partner_class(allele_supplementary: &[(String, String)]) -> (bool, bool) {
+    allele_supplementary
+        .iter()
+        .filter(|(key, _)| key == "clinvar")
+        .filter_map(|(_, json)| serde_json::from_str::<ClinvarData>(json).ok())
+        .map(|clinvar| clinvar.partner_class())
+        .fold((false, false), |(p, lp), (cp, clp)| (p || cp, lp || clp))
 }
 
 /// Extract classification input from pipeline annotation data.
@@ -1188,6 +1234,80 @@ mod tests {
             ..Default::default()
         };
         assert!(c.has_pathogenic());
+    }
+
+    fn class_of(terms: &[&str]) -> (bool, bool) {
+        ClinvarData {
+            significance: Some(terms.iter().map(|t| t.to_string()).collect()),
+            ..Default::default()
+        }
+        .partner_class()
+    }
+
+    /// PM3 scores a Likely pathogenic partner below a Pathogenic one when the phase is unknown. The
+    /// database stores ClinVar's own spelling, `Likely_pathogenic`; a match on `likely pathogenic`
+    /// with a space let that fall through as Pathogenic.
+    #[test]
+    fn test_partner_class_reads_the_spelling_the_database_stores() {
+        assert_eq!(class_of(&["Pathogenic"]), (true, false));
+        assert_eq!(class_of(&["Likely_pathogenic"]), (false, true));
+        assert_eq!(
+            class_of(&["Likely pathogenic"]),
+            (false, true),
+            "with a space too"
+        );
+        assert_eq!(
+            class_of(&["Likely_pathogenic,_low_penetrance"]),
+            (false, true)
+        );
+        assert_eq!(class_of(&["Pathogenic,_low_penetrance"]), (true, false));
+    }
+
+    #[test]
+    fn test_partner_class_of_several_terms_and_of_none() {
+        // one record per condition: a Pathogenic one makes the variant Pathogenic
+        assert_eq!(
+            class_of(&["Likely_pathogenic", "Pathogenic"]),
+            (true, false)
+        );
+        // the two-class term is read at its upper bound
+        assert_eq!(class_of(&["Pathogenic/Likely_pathogenic"]), (true, false));
+        assert_eq!(
+            class_of(&["Likely_pathogenic", "Uncertain_significance"]),
+            (false, true)
+        );
+        for terms in [
+            &["Conflicting_classifications_of_pathogenicity"][..],
+            &["Conflicting_interpretations_of_pathogenicity"],
+            &["Uncertain_significance"],
+            &["Likely_benign"],
+            &["Benign"],
+            &[],
+        ] {
+            assert_eq!(class_of(terms), (false, false), "{terms:?}");
+        }
+        assert_eq!(ClinvarData::default().partner_class(), (false, false));
+    }
+
+    #[test]
+    fn test_clinvar_partner_class_reads_the_clinvar_record_only() {
+        let supplementary = |key: &str, json: &str| vec![(key.to_string(), json.to_string())];
+        let lp = r#"{"significance":["Likely_pathogenic"],"reviewStatus":"criteria_provided,_single_submitter"}"#;
+        assert_eq!(
+            clinvar_partner_class(&supplementary("clinvar", lp)),
+            (false, true)
+        );
+        // another source's JSON, however it is worded, is not ClinVar's verdict
+        assert_eq!(
+            clinvar_partner_class(&supplementary("other", lp)),
+            (false, false)
+        );
+        // a record that does not parse says nothing, and is not an error
+        assert_eq!(
+            clinvar_partner_class(&supplementary("clinvar", "{")),
+            (false, false)
+        );
+        assert_eq!(clinvar_partner_class(&[]), (false, false));
     }
 
     #[test]

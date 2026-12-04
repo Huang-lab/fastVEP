@@ -143,14 +143,14 @@ fn evaluate_bp1(input: &ClassificationInput, config: &AcmgConfig) -> EvidenceCri
 /// gene/disorder or observed in cis with a pathogenic variant in any inheritance pattern.
 ///
 /// Two triggers:
-/// 1. Dominant disorders: variant is in trans with a ClinVar pathogenic variant (phased).
+/// 1. Dominant disorders: variant is in trans with a ClinVar pathogenic or likely pathogenic variant (phased).
 ///    The gene's established diseases must be dominant and none of them recessive: a gene
 ///    that also has a recessive disease (an AD and an AR curation, or a semidominant one)
 ///    explains the same observation as the evidence PM3 counts for that disease, and BP2
 ///    would count the companion against it. This is the reading of BS2's carrier arm, and
 ///    not the "any recessive disease" that PM3 asks: PM3 is evidence about the variant, and
 ///    BP2 is an exclusion that holds only if nothing else explains what was seen.
-/// 2. Any inheritance: variant is in cis with a ClinVar pathogenic variant (phased).
+/// 2. Any inheritance: variant is in cis with a ClinVar pathogenic or likely pathogenic variant (phased).
 fn evaluate_bp2(input: &ClassificationInput, _config: &AcmgConfig) -> EvidenceCriterion {
     let mut details = serde_json::Map::new();
 
@@ -179,14 +179,14 @@ fn evaluate_bp2(input: &ClassificationInput, _config: &AcmgConfig) -> EvidenceCr
     let in_cis_pathogenic: Vec<&crate::sa_extract::CompanionVariant> = input
         .companion_variants
         .iter()
-        .filter(|cv| cv.is_clinvar_pathogenic && cv.is_in_trans == Some(false))
+        .filter(|cv| cv.is_clinvar_pathogenic_or_likely() && cv.is_in_trans == Some(false))
         .collect();
 
     // Check for in-trans with pathogenic in dominant gene
     let in_trans_pathogenic: Vec<&crate::sa_extract::CompanionVariant> = input
         .companion_variants
         .iter()
-        .filter(|cv| cv.is_clinvar_pathogenic && cv.is_in_trans == Some(true))
+        .filter(|cv| cv.is_clinvar_pathogenic_or_likely() && cv.is_in_trans == Some(true))
         .collect();
 
     details.insert(
@@ -1616,6 +1616,28 @@ mod tests {
     const AR_LIMITED: &str = "a doubtful recessive disease (ClinGen Limited/AR, MONDO:0000003)";
     const SD: &str = "a semidominant disease (ClinGen Moderate/SD, MONDO:0000004)";
     const XL: &str = "an X-linked disease (ClinGen Definitive/XL, MONDO:0000005)";
+
+    fn likely_pathogenic_companion(in_trans: Option<bool>) -> CompanionVariant {
+        CompanionVariant {
+            is_clinvar_pathogenic: false,
+            is_clinvar_likely_pathogenic: true,
+            ..pathogenic_companion(in_trans)
+        }
+    }
+
+    /// BP2 counts a Likely pathogenic partner as it does a Pathogenic one, as PM3's Table 1 does
+    /// ("Pathogenic or Likely pathogenic variant"). Reading a partner's class right for PM3 must
+    /// not take it away from BP2.
+    #[test]
+    fn test_bp2_counts_a_likely_pathogenic_companion() {
+        let cis = bp2_input(&[AR], vec![likely_pathogenic_companion(Some(false))]);
+        let r = evaluate_bp2(&cis, &AcmgConfig::default());
+        assert!(r.met, "in cis, in any gene: {}", r.summary);
+
+        let trans = bp2_input(&[AD], vec![likely_pathogenic_companion(Some(true))]);
+        let r = evaluate_bp2(&trans, &AcmgConfig::default());
+        assert!(r.met, "in trans, in a dominant gene: {}", r.summary);
+    }
 
     #[test]
     fn test_bp2_trans_arm_applies_to_a_gene_whose_diseases_are_dominant_only() {
