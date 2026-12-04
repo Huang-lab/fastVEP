@@ -191,3 +191,40 @@ fn v2_reader_misses_absent_chromosomes_without_touching_the_chunk_cache() {
         .is_some());
     assert_eq!(reader.chunk_load_count(), 1);
 }
+
+/// #198: an archive that holds an unplaced or alternate contig under UCSC's name or under the
+/// accession Ensembl names it by answers a query in either, and another accession is another
+/// contig.
+#[test]
+fn v2_reader_resolves_both_spellings_of_an_unplaced_contig() {
+    for stored in ["chr16_KI270728v1_random", "KI270728.1"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2_contig.osa2");
+        let records: Vec<Osa2Record> = (0..4)
+            .map(|i| Osa2Record {
+                chrom: stored.into(),
+                position: 10_000 + i * 100,
+                ref_allele: b"A".to_vec(),
+                alt_allele: b"G".to_vec(),
+                values: vec![i + 1],
+                json_blob: None,
+            })
+            .collect();
+        Osa2Writer::new(metadata(), one_int_field())
+            .write_all(std::fs::File::create(&path).unwrap(), &records)
+            .unwrap();
+        let reader = Osa2Reader::open(&path).unwrap();
+
+        for query in ["chr16_KI270728v1_random", "KI270728.1", "chrUn_KI270728v1"] {
+            let hit = reader.annotate_position(query, 10_100, "A", "G").unwrap();
+            assert!(hit.is_some(), "stored as {stored}, queried as {query}");
+        }
+        for other in ["chr16_KI270729v1_random", "KI270728.2"] {
+            let miss = reader.annotate_position(other, 10_100, "A", "G").unwrap();
+            assert!(
+                miss.is_none(),
+                "stored as {stored}, {other} is another contig"
+            );
+        }
+    }
+}

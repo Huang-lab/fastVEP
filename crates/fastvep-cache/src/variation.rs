@@ -10,7 +10,7 @@
 //! The Perl that defines each rule is named next to it.
 
 use anyhow::{anyhow, bail, Context, Result};
-use fastvep_core::ChromSynonyms;
+use fastvep_core::{resolve_contig, ChromSynonyms};
 use noodles_bgzf as bgzf;
 use noodles_core::region::Interval;
 use noodles_core::Position;
@@ -686,7 +686,7 @@ impl VariationTabixReader {
     /// The directory a contig name from the input resolves to, if the cache
     /// knows the contig at all.
     pub fn normalize_chrom(&self, chrom: &str) -> Option<&str> {
-        self.contigs.get(chrom).map(String::as_str)
+        resolve_contig(&self.contigs, chrom)
     }
 
     /// The chromosome directories of the cache, sorted.

@@ -16,8 +16,13 @@ use fastvep_classification::{LoadedSources, Source};
 use std::collections::HashSet;
 
 /// A chromosome name as it is compared: without a `chr` prefix, upper-case, and the mitochondrial
-/// genome as `MT`, so that `chr1`, `Chr1` and `1` are one chromosome and `M` and `MT` are one.
+/// genome as `MT`, so that `chr1`, `Chr1` and `1` are one chromosome and `M` and `MT` are one, and
+/// an unplaced or alternate contig by its accession, so that UCSC's `chr16_KI270728v1_random` and
+/// Ensembl's `KI270728.1` are one (the same rule the sources match their contigs by).
 pub fn normalize_chromosome(name: &str) -> String {
+    if let Some(accession) = fastvep_core::ucsc_contig_accession(name) {
+        return accession.to_ascii_uppercase();
+    }
     let bare = name
         .strip_prefix("chr")
         .or_else(|| name.strip_prefix("Chr"))
@@ -166,6 +171,28 @@ mod tests {
             assert_eq!(normalize_chromosome(a), normalize_chromosome(b), "{a} {b}");
         }
         assert_ne!(normalize_chromosome("chr1"), normalize_chromosome("chr11"));
+    }
+
+    /// A database that holds an unplaced contig under one spelling covers a variant on it in the
+    /// other, as the source's own lookup finds it.
+    #[test]
+    fn an_unplaced_contig_is_one_chromosome_under_either_spelling() {
+        assert_eq!(
+            normalize_chromosome("chr16_KI270728v1_random"),
+            normalize_chromosome("KI270728.1")
+        );
+        assert_eq!(
+            normalize_chromosome("chrUn_KI270742v1"),
+            normalize_chromosome("ki270742.1")
+        );
+        assert_ne!(
+            normalize_chromosome("chr16_KI270728v1_random"),
+            normalize_chromosome("KI270729.1")
+        );
+        // and it is not a chromosome a genome has to be covered for
+        assert!(!is_expected_chromosome(&normalize_chromosome(
+            "chr16_KI270728v1_random"
+        )));
     }
 
     #[test]

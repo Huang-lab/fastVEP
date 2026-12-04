@@ -6,7 +6,7 @@
 use crate::common::{IntervalRecord, MAX_INDEX_PAYLOAD, OSI_MAGIC, SCHEMA_VERSION};
 use anyhow::Result;
 use fastvep_cache::annotation::{AnnotationProvider, AnnotationValue, SaMetadata};
-use fastvep_core::chrom_alias_map;
+use fastvep_core::{chrom_alias_map, resolve_contig};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -116,7 +116,7 @@ impl IntervalIndex {
     /// `chr*` vs bare naming and mitochondrial aliases. `None` means the index
     /// has no contig by any accepted spelling of that name.
     pub fn resolve_chrom(&self, chrom: &str) -> Option<&str> {
-        self.chrom_lookup.get(chrom).map(String::as_str)
+        resolve_contig(&self.chrom_lookup, chrom)
     }
 
     /// Recompute the per-chromosome prefix maxima of `end` from `intervals`.
@@ -773,6 +773,31 @@ mod tests {
         assert_eq!(loaded.candidate_window("chr1", 350, 350), (1, 2));
         assert_eq!(loaded.find_overlapping("chr1", 350, 350).len(), 1);
         assert_eq!(loaded.find_overlapping("1", 350, 350).len(), 1);
+    }
+
+    /// #198, as for `SaIndex`: the other spelling of an unplaced or alternate contig is found,
+    /// from a BED of UCSC's names and from one of Ensembl's.
+    #[test]
+    fn an_interval_on_a_contig_named_by_its_accession_or_by_ucsc_is_found_by_either_spelling() {
+        for stored in ["chr16_KI270728v1_random", "KI270728.1"] {
+            let mut index = IntervalIndex::new(test_header());
+            index.add(IntervalRecord {
+                chrom: stored.into(),
+                start: 100,
+                end: 200,
+                json: "{}".into(),
+            });
+            index.sort();
+            for spelling in ["chr16_KI270728v1_random", "KI270728.1"] {
+                assert_eq!(
+                    index.find_overlapping(spelling, 150, 150).len(),
+                    1,
+                    "stored as {stored}, queried as {spelling}"
+                );
+                assert_eq!(index.resolve_chrom(spelling), Some(stored));
+            }
+            assert!(index.find_overlapping("KI270729.1", 150, 150).is_empty());
+        }
     }
 
     #[test]

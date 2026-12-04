@@ -112,6 +112,14 @@ pub fn run_cache_build(
             .into_iter()
             .map(|s| s.to_string())
             .collect();
+        // The FASTA's own contigs by every spelling, sorted so that a spelling two of them share
+        // (which a well-formed FASTA does not have) is the same contig on every run. A GFF3 in
+        // Ensembl's names and a FASTA in UCSC's reach each other by it for the unplaced and
+        // alternate contigs (`KI270728.1` and `chr16_KI270728v1_random`, #198), which the
+        // synonyms below cannot do: the accession does not say which chromosome a contig is on.
+        let mut sorted_contigs: Vec<&str> = contigs.iter().map(String::as_str).collect();
+        sorted_contigs.sort_unstable();
+        let by_spelling = fastvep_core::chrom_alias_map(&sorted_contigs);
         let mut resolved: HashMap<String, Option<std::sync::Arc<str>>> = HashMap::new();
         let mut unresolved: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for tr in &mut transcripts {
@@ -126,6 +134,9 @@ pub fn run_cache_build(
                         .aliases(orig)
                         .into_iter()
                         .find(|a| contigs.contains(a))
+                        .or_else(|| {
+                            fastvep_core::resolve_contig(&by_spelling, orig).map(str::to_string)
+                        })
                         .map(|a| std::sync::Arc::from(a.as_str()))
                 })
                 .clone();

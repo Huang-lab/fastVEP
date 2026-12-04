@@ -31,7 +31,7 @@ fastvep annotate -i in.vcf --transcript-cache genes.cache ...
 
 `--cache-dir` takes the VEP variation cache as it is.
 VEP's converter indexes it with `tabix -C`, so the index is a `.csi`; fastVEP reads that and the older `.tbi`.
-The contig names of the input are matched through the `chr_synonyms.txt` in the directory, if it has one, and the `chr`/`MT` rules.
+The contig names of the input are matched through the `chr_synonyms.txt` in the directory, if it has one, and the `chr`/`MT` rules and the one for unplaced and alternate contigs (`chr16_KI270728v1_random` is `KI270728.1`).
 A contig the cache does not hold is counted, and the run ends with a warning that names it.
 
 ## Flags
