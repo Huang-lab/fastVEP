@@ -3073,6 +3073,8 @@ fn enrich_compound_het_batch(
         aa_idx: usize,
         is_clinvar_pathogenic: bool,
         is_clinvar_likely_pathogenic: bool,
+        /// Whether the variant meets PM2's frequency threshold (`CompanionVariant::meets_pm2`)
+        meets_pm2: Option<bool>,
         proband_het: bool,
         is_phased: bool,
         proband_alleles: Vec<Option<u32>>,
@@ -3096,6 +3098,12 @@ fn enrich_compound_het_batch(
             };
 
             for (aa_idx, aa) in tv.allele_annotations.iter().enumerate() {
+                // Whether it is rare enough to count as another variant's companion for PM3: the
+                // verdict its own classification recorded (see `CompanionVariant::meets_pm2`).
+                let meets_pm2 = fastvep_classification::companion_rarity_in_result(
+                    aa.acmg_classification.as_deref(),
+                );
+
                 // Classify ClinVar supplementary as Pathogenic / Likely pathogenic
                 // separately so PM3 v1.0 scores them at their proper point values.
                 // Strip "Likely pathogenic" before checking for "pathogenic"
@@ -3158,6 +3166,7 @@ fn enrich_compound_het_batch(
                         aa_idx,
                         is_clinvar_pathogenic: clinvar_p_from_sa,
                         is_clinvar_likely_pathogenic: clinvar_lp_from_sa,
+                        meets_pm2,
                         proband_het,
                         is_phased,
                         proband_alleles,
@@ -3207,6 +3216,7 @@ fn enrich_compound_het_batch(
                         is_in_trans,
                         proband_het: other.proband_het,
                         hgvsc: other.hgvsc.clone(),
+                        meets_pm2: other.meets_pm2,
                     }
                 })
                 .collect();

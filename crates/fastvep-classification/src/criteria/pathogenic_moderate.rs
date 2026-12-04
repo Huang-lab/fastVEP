@@ -322,7 +322,7 @@ fn evaluate_pm2(input: &ClassificationInput, config: &AcmgConfig) -> EvidenceCri
     // Order of precedence:
     //   1. Per-gene override (config.gene_overrides[GENE].pm2_af_threshold)
     //   2. AR inheritance (curated by ClinGen, or from an OMIM phenotype) → config.pm2_ar_af_threshold
-    //   3. AD or unknown → config.pm2_ad_af_threshold (default 0.0 = strict absence)
+    //   3. AD or unknown → config.pm2_ad_af_threshold (default 4e-5; 0.0 is strict absence)
     //
     // The legacy single-threshold field `config.pm2_af_threshold` is kept as a
     // fallback when neither AD nor AR-specific knobs are configured (back-compat).
@@ -494,6 +494,38 @@ fn evaluate_pm2(input: &ClassificationInput, config: &AcmgConfig) -> EvidenceCri
     }
 }
 
+/// Where PM3's `details` record the verdict of the frequency test it asked of the variant
+/// (PM2's verdict on it, which `evaluate_all` passes in): an object with `met`, `evaluated`, `summary` and the test's own details.
+const PM3_RARITY_KEY: &str = "pm2_rarity";
+
+/// Whether a stored classification (`AcmgResult` as JSON, as the annotation carries it) found the
+/// variant rare enough to meet PM2's threshold, as PM3 asked: `Some(true)` or `Some(false)` when
+/// the test was made, `None` when it was not (no classification, no PM3 in it because the gene is
+/// not recessive or the proband does not carry the variant, or a frequency that could not be read).
+/// It is the value of `CompanionVariant::meets_pm2`.
+///
+/// Read from PM3 and not from PM2 because PM3 holds the verdict of the same test whatever becomes
+/// of PM2: a gene override that disables PM2 drops it from the result, and one that restrengthens
+/// it renames it (`PM2_Strong`), and the variant that PM3 is assessing is held to the test either
+/// way. PM3 is found by its base code, because it is graded too.
+pub fn companion_rarity_in_result(result: Option<&serde_json::Value>) -> Option<bool> {
+    let rarity = result?
+        .get("criteria")?
+        .as_array()?
+        .iter()
+        .find(|c| {
+            c.get("code")
+                .and_then(|v| v.as_str())
+                .is_some_and(|code| super::base_code(code) == "PM3")
+        })?
+        .get("details")?
+        .get(PM3_RARITY_KEY)?;
+    if rarity.get("evaluated").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    rarity.get("met").and_then(|v| v.as_bool())
+}
+
 /// PM3: For recessive disorders, detected in trans with a pathogenic variant.
 ///
 /// Implements the **ClinGen SVI PM3 v1.0** points-based scoring framework.
@@ -526,6 +558,16 @@ fn evaluate_pm2(input: &ClassificationInput, config: &AcmgConfig) -> EvidenceCri
 /// "Allele Frequency"). Without it a homozygous proband earned 0.5 points on a common
 /// allele that BA1 was calling benign (#195). The raw PM2 result is used, so turning PM2
 /// off as evidence does not turn the rarity test off.
+///
+/// The recommendation asks the same of "the variant presumably on the other allele" ("contingent
+/// on the allele frequency of the variant being assessed and the variant presumably on the other
+/// allele both being sufficiently rare (meets PM2 threshold)", and Table 1: "All variants should be
+/// sufficiently rare (meet PM2 specification)"), so a companion scores only if its own PM2 was met
+/// (`CompanionVariant::meets_pm2`): a common pathogenic allele is in trans with something in many
+/// carriers by chance, which is what the contingency guards. A companion whose frequency could not
+/// be read is withheld too, because neither its rarity nor the lack of it is evidence. The verdict on
+/// the assessed allele is recorded in `details` ([`PM3_RARITY_KEY`]) for the companions of the other
+/// variants of the gene to be judged by.
 fn evaluate_pm3(input: &ClassificationInput, pm2: &EvidenceCriterion) -> EvidenceCriterion {
     let mut details = serde_json::Map::new();
 
@@ -573,6 +615,14 @@ fn evaluate_pm3(input: &ClassificationInput, pm2: &EvidenceCriterion) -> Evidenc
 
     // SVI's rarity requirement also applies to homozygotes. Use the raw PM2
     // result so disabling PM2 as evidence does not disable the rarity test.
+    details.insert(
+        PM3_RARITY_KEY.into(),
+        serde_json::json!({
+            "met": pm2.met,
+            "evaluated": pm2.evaluated,
+            "summary": pm2.summary,
+        }),
+    );
     if !pm2.met {
         return mk_pm3(
             "PM3".to_string(),
@@ -623,6 +673,20 @@ fn evaluate_pm3(input: &ClassificationInput, pm2: &EvidenceCriterion) -> Evidenc
             _ => 0.0,
         };
         if pts == 0.0 {
+            continue;
+        }
+        // The variant on the other allele has to be sufficiently rare too. A companion whose
+        // frequency is not known to meet PM2 does not score: a common pathogenic allele is in
+        // trans with something in many carriers by chance, which is what the contingency guards.
+        if cv.meets_pm2 != Some(true) {
+            let why = match cv.meets_pm2 {
+                Some(false) => "too frequent (does not meet PM2)",
+                _ => "frequency not assessable",
+            };
+            breakdown.push(match cv.hgvsc {
+                Some(ref hgvs) => format!("skipped({hgvs}): {why}"),
+                None => format!("skipped: {why}"),
+            });
             continue;
         }
         let label = match (
@@ -1503,11 +1567,16 @@ mod tests {
             is_in_trans: in_trans,
             proband_het: het,
             hgvsc: None,
+            meets_pm2: Some(true),
         }
     }
 
     fn pm3(input: &ClassificationInput) -> EvidenceCriterion {
-        evaluate_all(input, &AcmgConfig::default())
+        pm3_with(input, &AcmgConfig::default())
+    }
+
+    fn pm3_with(input: &ClassificationInput, config: &AcmgConfig) -> EvidenceCriterion {
+        evaluate_all(input, config)
             .into_iter()
             .find(|c| c.code.starts_with("PM3"))
             .unwrap()
@@ -1633,6 +1702,283 @@ mod tests {
         let r = pm3(&input);
         assert_eq!(r.strength, EvidenceStrength::VeryStrong);
         assert_eq!(r.code, "PM3_Very_Strong");
+    }
+
+    // ── PM3's frequency contingency (ClinGen SVI PM3 v1.0, "Allele Frequency"; #195) ──────────
+
+    /// A homozygous proband in a gene of recessive disease, with gnomAD saying `af`.
+    fn hom_alt_at(af: f64) -> ClassificationInput {
+        let mut input = ar_input_with_proband(false, true);
+        input.gnomad = Some(GnomadData {
+            all_af: Some(af),
+            all_ac: Some(((af * 100_000.0).round() as u64).max(1)),
+            all_an: Some(100_000),
+            ..Default::default()
+        });
+        input
+    }
+
+    /// The same genotype at a rare allele is PM3's case and keeps its points.
+    #[test]
+    fn test_pm3_is_met_for_a_rare_homozygous_allele() {
+        let r = pm3(&hom_alt_at(1e-5));
+        assert!(r.met, "{}", r.summary);
+        assert_eq!(r.code, "PM3_Supporting");
+        assert_eq!(r.details["pm2_rarity"]["met"], serde_json::json!(true));
+    }
+
+    /// PM3 asks what PM2 asks, to the digit: 7e-5 is the recessive bar and is inclusive.
+    #[test]
+    fn test_pm3_follows_the_pm2_bar_exactly() {
+        let config = AcmgConfig::default();
+        assert_eq!(config.pm2_ar_af_threshold, 7e-5);
+        for (af, rare) in [(7e-5, true), (7.1e-5, false), (6.9e-5, true), (1e-3, false)] {
+            let input = hom_alt_at(af);
+            let pm2 = evaluate_pm2(&input, &config);
+            let pm3 = pm3_with(&input, &config);
+            assert_eq!(pm2.met, rare, "PM2 at {af}: {}", pm2.summary);
+            assert_eq!(pm3.met, rare, "PM3 at {af}: {}", pm3.summary);
+        }
+    }
+
+    /// A per-gene PM2 threshold is PM2's threshold, so it is PM3's.
+    #[test]
+    fn test_pm3_follows_a_per_gene_pm2_threshold() {
+        let mut config = AcmgConfig::default();
+        config.gene_overrides.insert(
+            "TEST".to_string(),
+            crate::config::GeneOverride {
+                mechanism: None,
+                ba1_af_threshold: None,
+                bs1_af_threshold: None,
+                pm2_af_threshold: Some(0.01),
+                disabled_criteria: vec![],
+                strength_overrides: Default::default(),
+                disorders: Default::default(),
+            },
+        );
+        assert!(!pm3(&hom_alt_at(0.005)).met);
+        assert!(pm3_with(&hom_alt_at(0.005), &config).met);
+    }
+
+    /// No record in gnomAD is "absent", which PM2 reads as rare, so PM3 does too.
+    #[test]
+    fn test_pm3_treats_a_variant_absent_from_gnomad_as_rare() {
+        let mut input = ar_input_with_proband(false, true);
+        input.gnomad = None;
+        let r = pm3(&input);
+        assert!(r.met, "{}", r.summary);
+    }
+
+    /// Where PM2 cannot read the frequency, PM3 cannot either, and says so instead of failing
+    /// a variant it has not looked at.
+    #[test]
+    fn test_pm3_is_not_evaluated_where_the_frequency_cannot_be_read() {
+        let config = AcmgConfig::default();
+
+        // A gnomAD record with no AF.
+        let mut input = ar_input_with_proband(false, true);
+        input.gnomad = Some(GnomadData::default());
+        let r = pm3_with(&input, &config);
+        assert!(!r.met && !r.evaluated, "{}", r.summary);
+
+        // gnomAD rejected the site.
+        let mut input = hom_alt_at(1e-5);
+        input.gnomad.as_mut().unwrap().filter_ac0 = true;
+        let r = pm3_with(&input, &config);
+        assert!(!r.met && !r.evaluated, "{}", r.summary);
+        assert!(r.summary.contains("AC0"), "{}", r.summary);
+
+        // No gnomAD database is open at all.
+        let mut input = hom_alt_at(1e-5);
+        input.sources = crate::sources::LoadedSources::default();
+        let r = pm3_with(&input, &config);
+        assert!(!r.met && !r.evaluated, "{}", r.summary);
+    }
+
+    /// A proband who does not carry the variant is reported as that, not as a frequency failure.
+    #[test]
+    fn test_pm3_reports_a_non_carrier_before_the_frequency() {
+        let mut input = ar_input_with_proband(false, false);
+        input.gnomad = Some(GnomadData {
+            all_af: Some(0.3),
+            all_ac: Some(30_000),
+            ..Default::default()
+        });
+        let r = pm3(&input);
+        assert!(!r.met);
+        assert!(
+            r.summary.contains("neither het nor hom-alt"),
+            "{}",
+            r.summary
+        );
+        assert!(r.details.get("pm2_rarity").is_none());
+    }
+
+    /// The contingency is on the variant on the other allele as well, and a companion that is
+    /// too frequent adds nothing, however pathogenic ClinVar calls it.
+    #[test]
+    fn test_pm3_counts_a_companion_only_if_it_is_rare() {
+        let config = AcmgConfig::default();
+        let with = |meets_pm2: Option<bool>| {
+            let mut input = ar_input_with_proband(true, false);
+            input.companion_variants = vec![CompanionVariant {
+                meets_pm2,
+                hgvsc: Some("c.1521_1523del".into()),
+                ..cv(true, false, Some(true), true)
+            }];
+            pm3_with(&input, &config)
+        };
+
+        let rare = with(Some(true));
+        assert!(rare.met && rare.code == "PM3", "{}", rare.summary);
+
+        for (state, why) in [(Some(false), "too frequent"), (None, "not assessable")] {
+            let r = with(state);
+            assert!(!r.met, "{state:?}: {}", r.summary);
+            let breakdown = r.details["breakdown"].to_string();
+            assert!(
+                breakdown.contains(why) && breakdown.contains("c.1521_1523del"),
+                "{state:?}: {breakdown}"
+            );
+        }
+    }
+
+    /// Only the companions that are rare are summed.
+    #[test]
+    fn test_pm3_sums_the_rare_companions_and_leaves_the_frequent_ones_out() {
+        let mut input = ar_input_with_proband(true, false);
+        let frequent = CompanionVariant {
+            meets_pm2: Some(false),
+            ..cv(true, false, Some(true), true)
+        };
+        input.companion_variants = vec![
+            cv(true, false, Some(true), true),
+            frequent.clone(),
+            frequent,
+            cv(true, false, Some(true), true),
+        ];
+        let r = pm3(&input);
+        assert_eq!(r.details["total_points"], serde_json::json!(2.0));
+        assert_eq!(r.code, "PM3_Strong", "{}", r.summary);
+    }
+
+    /// A companion that would score nothing is not reported as skipped for its frequency.
+    #[test]
+    fn test_pm3_does_not_mention_the_frequency_of_a_companion_that_scores_nothing() {
+        let mut input = ar_input_with_proband(true, false);
+        input.companion_variants = vec![CompanionVariant {
+            meets_pm2: Some(false),
+            ..cv(false, false, Some(true), true)
+        }];
+        let r = pm3(&input);
+        assert_eq!(r.details["breakdown"], serde_json::json!([]));
+    }
+
+    /// What a companion's stored classification says of its frequency is what its PM3 recorded.
+    #[test]
+    fn test_companion_rarity_in_result_reads_what_pm3_recorded() {
+        let rarity = |met: bool, evaluated: bool| {
+            serde_json::json!({"criteria": [
+                {"code": "PVS1", "met": true, "evaluated": true},
+                {"code": "PM3", "met": false, "evaluated": true,
+                 "details": {"pm2_rarity": {"met": met, "evaluated": evaluated}}},
+            ]})
+        };
+        assert_eq!(
+            companion_rarity_in_result(Some(&rarity(true, true))),
+            Some(true)
+        );
+        assert_eq!(
+            companion_rarity_in_result(Some(&rarity(false, true))),
+            Some(false)
+        );
+        // not evaluated: no verdict, whatever `met` says
+        assert_eq!(
+            companion_rarity_in_result(Some(&rarity(false, false))),
+            None
+        );
+        // and a PM3 that never asked (not recessive, or the proband does not carry it)
+        let asked_nothing = serde_json::json!({"criteria": [
+            {"code": "PM3", "met": false, "evaluated": true, "details": {}},
+        ]});
+        assert_eq!(companion_rarity_in_result(Some(&asked_nothing)), None);
+        assert_eq!(
+            companion_rarity_in_result(Some(&serde_json::json!({"criteria": []}))),
+            None
+        );
+        assert_eq!(
+            companion_rarity_in_result(Some(&serde_json::json!({}))),
+            None
+        );
+        assert_eq!(companion_rarity_in_result(None), None);
+        // PM3 is graded: every form of its code is found
+        for code in ["PM3_Supporting", "PM3", "PM3_Strong", "PM3_Very_Strong"] {
+            let graded = serde_json::json!({"criteria": [
+                {"code": code, "met": true, "evaluated": true,
+                 "details": {"pm2_rarity": {"met": true, "evaluated": true}}},
+            ]});
+            assert_eq!(
+                companion_rarity_in_result(Some(&graded)),
+                Some(true),
+                "{code}"
+            );
+        }
+    }
+
+    /// A gene override can disable PM2 or restrengthen it, and PM3 holds the variant to the same
+    /// test either way, so the companion's verdict has to survive both: it is read from PM3's
+    /// record and not from a criterion that is renamed or gone.
+    #[test]
+    fn test_companion_rarity_survives_a_gene_override_of_pm2() {
+        let companion = |af: f64| {
+            let mut input = hom_alt_at(af);
+            input.proband_genotype = ar_input_with_proband(true, false).proband_genotype;
+            input
+        };
+        let overridden =
+            |disabled: &[&str], strength: Option<(&str, crate::types::EvidenceStrength)>| {
+                let mut config = AcmgConfig::default();
+                config.gene_overrides.insert(
+                    "TEST".to_string(),
+                    crate::config::GeneOverride {
+                        mechanism: None,
+                        ba1_af_threshold: None,
+                        bs1_af_threshold: None,
+                        pm2_af_threshold: None,
+                        disabled_criteria: disabled.iter().map(|c| c.to_string()).collect(),
+                        strength_overrides: strength
+                            .into_iter()
+                            .map(|(code, s)| (code.to_string(), s))
+                            .collect(),
+                        disorders: Default::default(),
+                    },
+                );
+                config
+            };
+        for (what, config) in [
+            ("no override", AcmgConfig::default()),
+            ("PM2 disabled", overridden(&["PM2"], None)),
+            (
+                "PM2 restrengthened",
+                overridden(&[], Some(("PM2", crate::types::EvidenceStrength::Strong))),
+            ),
+        ] {
+            for (af, want) in [(1e-5, Some(true)), (0.05, Some(false))] {
+                let result = crate::classify(&companion(af), &config);
+                let json = serde_json::to_value(&result).unwrap();
+                assert_eq!(
+                    companion_rarity_in_result(Some(&json)),
+                    want,
+                    "{what}, AF {af}: {:?}",
+                    result
+                        .criteria
+                        .iter()
+                        .map(|c| c.code.as_str())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
     }
 
     // ── B7: gene-disease validity gates PM1 ──────────────────────────────

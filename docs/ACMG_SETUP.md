@@ -437,6 +437,7 @@ When something reads zero, the three usual causes are:
 
 Criteria reported as never evaluated because no supplementary annotation supplies them are working as designed.
 PS2 and PM6 need the genotypes of a proband and both parents, and PM3 and BP2 the proband's genotype and its other variants in the gene (`--proband`, `--mother`, `--father`); PM3 is reported as evaluated and not met in a gene that is not read as recessive, where it does not apply.
+It is also not met for a variant that is too frequent to meet PM2, and not evaluated where PM2 cannot be, because the ClinGen SVI recommendation makes it contingent on the variant and the variant on the other allele both being that rare.
 PS3 and BS3 need `--functional-evidence`.
 PP1 and BS4 need a pedigree with affection status, PP4 a phenotype specific to the gene's disease, and BP5 an alternative cause of the disease in the patient, and none of these is read.
 PS4 is `NotEvaluated` by default per ClinGen SVI because review stars are not case-control statistics.

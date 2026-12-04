@@ -1606,6 +1606,8 @@ mod tests {
             is_in_trans: in_trans,
             proband_het: true,
             hgvsc: None,
+            // BP2 does not read the companion's frequency; only PM3 does.
+            meets_pm2: None,
         }
     }
 

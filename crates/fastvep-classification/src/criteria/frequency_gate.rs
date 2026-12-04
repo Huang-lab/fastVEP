@@ -1,7 +1,7 @@
 //! Preconditions shared by every criterion that reasons from population
-//! allele frequency: BA1, BS1, BS2 and PM2.
+//! allele frequency: BA1, BS1, BS2 and PM2, and PM3, which is contingent on PM2's.
 //!
-//! All four ask a question of the same underlying gnomAD record, so they have
+//! All five ask a question of the same underlying gnomAD record, so they have
 //! to agree about when that record can be believed. Keeping the checks here,
 //! rather than repeating them per criterion, is what stops a gene being
 //! trusted for one frequency criterion and distrusted for another.

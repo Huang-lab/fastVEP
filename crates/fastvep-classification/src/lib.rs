@@ -22,6 +22,7 @@ mod test_support;
 pub mod types;
 
 pub use config::{AcmgConfig, TrioConfig};
+pub use criteria::pathogenic_moderate::companion_rarity_in_result;
 pub use disease::{ClingenTag, DiseaseEntry, DisorderContext, Inheritance, ModeOfInheritance};
 pub use functional::{FunctionalCriterion, FunctionalEvidence, FunctionalEvidenceIndex};
 pub use sa_extract::{
@@ -567,6 +568,57 @@ mod tests {
         );
     }
 
+    /// PM3's frequency test is PM2's, so in a gene with a dominant and a recessive disease it
+    /// takes the same two readings PM2 does: the strict one for the gene as a whole, the
+    /// recessive bar for the recessive disease. A homozygous proband at 5e-5, between the two
+    /// bars, is PM3's observation for the recessive disease and not for the gene read as both.
+    #[test]
+    fn test_pm3_frequency_takes_the_recessive_bar_in_the_recessive_context_only() {
+        use crate::sa_extract::GenotypeInfo;
+        let mut input = dual_inheritance_input(GnomadData {
+            all_ac: Some(70),
+            all_af: Some(5e-5),
+            all_an: Some(1_400_000),
+            all_hc: Some(0),
+            ..Default::default()
+        });
+        input.proband_genotype = Some(GenotypeInfo {
+            is_het: false,
+            is_hom_alt: true,
+            is_hom_ref: false,
+            is_missing: false,
+            is_phased: false,
+            depth: Some(30),
+            quality: Some(50),
+            alt_allele_index: Some(1),
+        });
+        let result = classify(&input, &AcmgConfig::default());
+        assert!(!met(&result, "PM2"), "the headline stays on the strict bar");
+        assert!(
+            !met(&result, "PM3"),
+            "and PM3 follows PM2 there: {:?}",
+            result.criteria.iter().find(|c| c.code.starts_with("PM3"))
+        );
+
+        let ar = result
+            .per_disorder
+            .iter()
+            .find(|d| d.inheritance == "AR")
+            .expect("the recessive context");
+        assert!(met(&ar.result, "PM2"), "5e-5 is under the recessive bar");
+        assert!(
+            met(&ar.result, "PM3"),
+            "so the recessive disease has its PM3"
+        );
+
+        let ad = result
+            .per_disorder
+            .iter()
+            .find(|d| d.inheritance == "AD")
+            .expect("the dominant context");
+        assert!(!met(&ad.result, "PM3"), "a dominant disease has no PM3");
+    }
+
     /// One companion in trans with a ClinVar pathogenic variant is PM3's observation for a recessive
     /// disease and BP2's argument against a variant in a fully penetrant dominant one, and a gene that has
     /// both does not get both for it: the headline takes PM3, which asks only that one disease be
@@ -595,6 +647,7 @@ mod tests {
             is_in_trans: Some(true),
             proband_het: true,
             hgvsc: None,
+            meets_pm2: Some(true),
         }];
         let result = classify(&input, &AcmgConfig::default());
         assert!(met(&result, "PM3"), "the gene has a recessive disease");

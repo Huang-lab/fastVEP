@@ -1104,6 +1104,8 @@ The assessed allele must meet the PM2 rarity threshold. If the frequency evidenc
 | Phase unknown + Likely Pathogenic | 0.25 |
 | Homozygous occurrence (proband hom-alt) | 0.5 each, capped at 1.0 total |
 
+Every row needs the variant and the companion to meet PM2, as set out below.
+
 | Total points | PM3 strength |
 |---|---|
 | ≥ 0.5 | `PM3_Supporting` |
@@ -1113,6 +1115,14 @@ The assessed allele must meet the PM2 rarity threshold. If the frequency evidenc
 
 In-cis companions are excluded (they count toward BP2 instead).
 Requires recessive inheritance in the gene's disease annotation: ClinGen's curated `AR` or `SD` on an established curation, or the words of an OMIM phenotype.
+
+The ClinGen SVI recommendation (v1.0, "Allele Frequency") makes PM3 "contingent on the allele frequency of the variant being assessed and the variant presumably on the other allele both being sufficiently rare (meets PM2 threshold)", to avoid applying it to "high frequency variants that are likely to occur in trans with P/LP variants based on frequency".
+So the variant has to pass the test PM2 applies, the same function with the same thresholds (4e-5 or 7e-5 by gene inheritance, or a per-gene `pm2_af_threshold`), and a companion scores only if its own PM2 was met.
+A common allele is homozygous in a recessive gene because it is common, so a homozygous proband at an allele frequency of 0.3 is no evidence, and earns `BA1` and no `PM3`.
+Where PM2 itself cannot be assessed (gnomAD rejected the site, the record has no frequency, or no gnomAD database is loaded) PM3 is reported as not evaluated, and a companion in that state is not counted.
+A companion left out for its frequency is named in `details.breakdown` (`skipped(c.1521_1523del): too frequent (does not meet PM2)`), and the variant's own test is in `details.pm2_rarity`.
+A gene with an AD and an AR disease is read as the cautious reading for PM2's threshold (the AD one), and PM3's frequency test follows it in the call for the gene as a whole; the entry for the recessive disease in `per_disorder` applies the recessive threshold to the variant.
+A companion's PM2 is read once, from its own call for the gene as a whole, so in such a gene a companion between the two thresholds is left out in every entry.
 
 ### Anti-Double-Counting (Reconciliation Pass)
 
