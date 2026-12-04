@@ -452,3 +452,59 @@ fn a_likely_pathogenic_partner_in_cis_still_meets_bp2() {
         );
     });
 }
+
+/// SVI's Table 1 scores a Likely pathogenic partner confirmed in trans at 1.0, as it does a
+/// Pathogenic one ("P/LP being weighted equally if confirmed in trans"). The code gave it 0.5, a
+/// PM3_Supporting where the recommendation's own worked example reaches Moderate.
+#[test]
+fn a_likely_pathogenic_partner_confirmed_in_trans_scores_a_full_point() {
+    let in_trans = trio_vcf(&[(165, "0|1", "0/1", "0/0"), (168, "1|0", "0/0", "0/1")]);
+    let tmp = world(
+        &[(165, RARE), (168, RARE)],
+        &[(168, "Likely_pathogenic")],
+        &in_trans,
+    );
+    each_loop(tmp.path(), |which, all| {
+        let assessed = at(all, 165);
+        assert_eq!(pm3_points(all, 165), 1.0, "{which}: {assessed}");
+        assert!(
+            met_codes(assessed).contains(&"PM3".to_string()),
+            "{which}: PM3 at Moderate: {assessed}"
+        );
+        assert!(
+            pm3(assessed)["details"]["breakdown"]
+                .to_string()
+                .contains("trans+LP"),
+            "{which}: {assessed}"
+        );
+    });
+}
+
+/// A homozygote scores 0.5 unless the setting says the parents are not consanguineous, which a VCF
+/// cannot say. The setting is read by both loops.
+#[test]
+fn a_homozygote_scores_a_point_only_where_the_parents_are_said_not_to_be_related() {
+    let tmp = world(
+        &[(165, RARE)],
+        &[],
+        &trio_vcf(&[(165, "1/1", "0/1", "0/1")]),
+    );
+    each_loop(tmp.path(), |which, all| {
+        assert_eq!(pm3_points(all, 165), 0.5, "{which}: {}", at(all, 165));
+        assert!(
+            met_codes(at(all, 165)).contains(&"PM3_Supporting".to_string()),
+            "{which}"
+        );
+    });
+    each_loop_configured(
+        tmp.path(),
+        "pm3_non_consanguineous = true\n",
+        |which, all| {
+            assert_eq!(pm3_points(all, 165), 1.0, "{which}: {}", at(all, 165));
+            assert!(
+                met_codes(at(all, 165)).contains(&"PM3".to_string()),
+                "{which}"
+            );
+        },
+    );
+}

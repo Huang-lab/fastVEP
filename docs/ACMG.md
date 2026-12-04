@@ -230,6 +230,8 @@ clinvar_low_penetrance_blocks_benign_frequency = true  # BS1/BS2 NotEvaluated wh
 use_pp5_bp6 = false                    # Enable PP5/BP6 (disabled by default per SVI)
 use_clinvar_stars_as_ps4_proxy = false # Opt back into the legacy ClinVar-stars PS4 proxy
                                        # (true PS4 needs case-control statistics, so off by default)
+pm3_non_consanguineous = false         # PM3 scores a homozygous proband 1.0 instead of 0.5; set it
+                                       # only if the parents are known not to be consanguineous
 
 # ── Curated frequency-exception list ──
 # Ships with Ghosh 2018's nine BA1 exceptions, three hypomorphic alleles and three
@@ -1007,7 +1009,7 @@ The gene-disease validity gate degrades the other way round, and deliberately: w
 | **PS4** | Strong | Prevalence in affected >> controls | Case-control statistics (NotEvaluated by default; ClinVar review-stars proxy is invalid per SVI, opt in via `use_clinvar_stars_as_ps4_proxy`) | No (Partial in proxy mode) |
 | **PM1** | Moderate | Mutational hotspot / critical domain **without benign variation** - both halves of Richards 2015's wording are tested, so a window that also holds benign ClinVar missense does not count. NotEvaluated where the gene has no established gene-disease relationship: a cluster of assertions in an uncurated gene is not evidence of a critical region | ClinVar protein density (both directions) + ClinGen GDV | Yes (with .oga) |
 | **PM2** | Supporting* | Absent/rare in population databases - inheritance-aware: AD/unknown fires at AF ≤ 0.00004 (published VCEP practice and a sweep; see "Choosing the PM2 threshold for dominant genes"), recessive-only at AF ≤ 0.00007 (equal to the Hearing Loss VCEP's recessive threshold, swept for the ACMG manuscript and flat; SVI v1.0 lowers PM2 to Supporting and gives no frequency). NotEvaluated wherever BA1/BS1/BS2 are: absence is only evidence when the database could have seen the variant | gnomAD AF + QC flags + inheritance (ClinGen's curated mode, or the words of an OMIM phenotype) | Yes |
-| **PM3** | Supporting → Very Strong* | In trans with pathogenic (recessive); points-based per SVI v1.0 (in-trans/P=1.0pt, in-trans/LP=0.5pt, unphased/P=0.5pt, unphased/LP=0.25pt, hom=0.5pt cap 1.0); allele must meet the PM2 rarity threshold | Phased VCF + ClinVar + gnomAD | Yes (with trio) |
+| **PM3** | Supporting → Very Strong* | In trans with pathogenic (recessive); points-based per SVI v1.0 Table 1 (in-trans/P or LP=1.0pt, unphased/P=0.5pt, unphased/LP=0.25pt, hom=0.5pt or 1.0pt if `pm3_non_consanguineous`); allele must meet the PM2 rarity threshold | Phased VCF + ClinVar + gnomAD | Yes (with trio) |
 | **PM4** | Moderate | Protein length change (in-frame/stop-loss). Not applied where HGVS places the change wholly inside an intron beyond ±2: no exon base is edited, so the protein is unchanged | Consequence type + HGVS placement | Yes |
 | **PM5** | Moderate | Different pathogenic missense at same residue | ClinVar protein index | Yes (with .oga) |
 | **PM6** | Moderate | Assumed de novo (partial confirmation) | Partial trio VCF | Yes (with trio) |
@@ -1098,11 +1100,22 @@ The assessed allele must meet the PM2 rarity threshold. If the frequency evidenc
 
 | Scenario | Points |
 |---|---|
-| Confirmed in-trans + Pathogenic companion | 1.0 |
-| Confirmed in-trans + Likely Pathogenic companion | 0.5 |
+| Confirmed in-trans + Pathogenic or Likely Pathogenic companion | 1.0 |
 | Phase unknown + Pathogenic | 0.5 |
 | Phase unknown + Likely Pathogenic | 0.25 |
-| Homozygous occurrence (proband hom-alt) | 0.5 each, capped at 1.0 total |
+| Homozygous occurrence (proband hom-alt) | 0.5 |
+| Homozygous occurrence, parents known not to be consanguineous (`pm3_non_consanguineous = true`) | 1.0 |
+
+The points are those of Table 1 of the ClinGen SVI recommendation, which is marked "updated April 21, 2025".
+Two rows of that table are not scored, and that is deliberate.
+A VUS companion in trans (0.25 points, at most 0.5) would need a classification of the companion, and a ClinVar label of uncertain significance is too weak to give one.
+And the 0.5 point maximum per family for a consanguineous homozygote never binds here, because one proband is one occurrence.
+
+The recommendation's text and its table disagree on the homozygote.
+The text, which was not updated, drops the default to 0.5 "as a rare homozygous occurrence may be due to consanguinity", with a recommended maximum of 1.0 for all homozygous cases.
+The table gives 1.0 to a non-consanguineous homozygote and 0.5 to a consanguineous one.
+A VCF cannot say which, so the default is the lower value, which is the text's and the table's consanguineous one, and `pm3_non_consanguineous = true` selects the other for a proband whose parents are known not to be related.
+The setting changes only the points: a homozygote at a common allele still earns nothing.
 
 Every row needs the variant and the companion to meet PM2, as set out below.
 
@@ -1281,7 +1294,7 @@ When a multi-sample VCF is provided with `--proband`, `--mother`, and `--father`
 
 ### Compound Heterozygote Detection (PM3 / BP2)
 After individual variant classification, a second pass groups variants by gene:
-- **PM3** (Supporting → Very Strong): In a recessive-inheritance gene, the proband is het or hom for the variant. Companions in trans / phase-unknown contribute points (1.0 / 0.5 / 0.25 depending on phasing × ClinVar significance), homozygous occurrences add 0.5 (capped at 1.0). The assessed allele must meet PM2's rarity threshold, for a homozygote as much as for a compound heterozygote. Total points ≥ 0.5 / 1.0 / 2.0 / 4.0 map to `PM3_Supporting` / `PM3` / `PM3_Strong` / `PM3_Very_Strong`. Phase-aware: uses phased genotypes (VCF `|` separator) when available.
+- **PM3** (Supporting → Very Strong): In a recessive-inheritance gene, the proband is het or hom for the variant. Companions in trans / phase-unknown contribute points (1.0 in trans for Pathogenic or Likely pathogenic; 0.5 / 0.25 for Pathogenic / Likely pathogenic with the phase unknown), and a homozygous occurrence adds 0.5 (1.0 with `pm3_non_consanguineous`). The assessed allele must meet PM2's rarity threshold, for a homozygote as much as for a compound heterozygote. Total points ≥ 0.5 / 1.0 / 2.0 / 4.0 map to `PM3_Supporting` / `PM3` / `PM3_Strong` / `PM3_Very_Strong`. Phase-aware: uses phased genotypes (VCF `|` separator) when available.
 - **BP2** (Supporting): Variant is in cis with a ClinVar pathogenic variant, or in trans with pathogenic in a gene whose established diseases are dominant and none recessive.
   Requires phased data.
 
