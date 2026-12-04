@@ -1,11 +1,15 @@
+//! PM3 from a trio, end to end: what it is contingent on, and how its points are scored.
+//!
 //! PM3 is contingent on the allele frequency of the variant it assesses and of the variant on the
 //! other allele (ClinGen SVI PM3 recommendation v1.0, "Allele Frequency"; #195).
-//!
 //! A common allele is homozygous in a recessive gene because it is common, and a common
 //! pathogenic allele is in trans with something in many carriers by chance, so PM3 counts neither.
 //! Before, `evaluate_pm3` added 0.5 points for any homozygous proband in a recessive gene without
 //! looking at the frequency, and a trio with a child homozygous for a variant of allele frequency
 //! 0.3 was called `BA1` and `PM3_Supporting` at once.
+//!
+//! Its points follow SVI's Table 1, and a partner is scored by the class ClinVar gives it.
+//! The class is read from the database's own spelling, `Likely_pathogenic`, which neither loop did.
 //!
 //! These run the whole chain, from a gnomAD database and a ClinVar database built by
 //! `run_sa_build` and a trio VCF, through the two per-variant loops (the CLI's and the library's,
@@ -61,13 +65,13 @@ fn gnomad_vcf(records: &[(u64, f64)]) -> String {
     vcf
 }
 
-/// ClinVar says each of `positions` is Pathogenic, at expert-panel review.
-fn clinvar_vcf(positions: &[u64]) -> String {
+/// ClinVar's verdict at each `(position, CLNSIG)`, from an expert panel.
+fn clinvar_vcf(records: &[(u64, &str)]) -> String {
     let mut vcf =
         String::from("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
-    for (i, pos) in positions.iter().enumerate() {
+    for (i, (pos, significance)) in records.iter().enumerate() {
         vcf.push_str(&format!(
-            "1\t{pos}\t{}\tC\tA\t.\t.\tCLNSIG=Pathogenic;CLNREVSTAT=reviewed_by_expert_panel;\
+            "1\t{pos}\t{}\tC\tA\t.\t.\tCLNSIG={significance};CLNREVSTAT=reviewed_by_expert_panel;\
              CLNDN=synthetic;CLNVC=single_nucleotide_variant\n",
             1000 + i
         ));
@@ -105,7 +109,7 @@ fn build(dir: &Path, source: &str, input: &str, text: &str) {
 }
 
 /// Everything a run reads, on disk.
-fn world(gnomad: &[(u64, f64)], clinvar: &[u64], trio: &str) -> tempfile::TempDir {
+fn world(gnomad: &[(u64, f64)], clinvar: &[(u64, &str)], trio: &str) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::create_dir(dir.join("sa")).unwrap();
@@ -120,8 +124,9 @@ fn world(gnomad: &[(u64, f64)], clinvar: &[u64], trio: &str) -> tempfile::TempDi
     tmp
 }
 
-/// The classifications of every variant of the trio through the CLI's loop, by position.
-fn through_the_cli(dir: &Path) -> Vec<(u64, Value)> {
+/// The classifications of every variant of the trio through the CLI's loop, by position, with the
+/// classifier's settings from `config` (`None` is the defaults).
+fn through_the_cli(dir: &Path, config: Option<&Path>) -> Vec<(u64, Value)> {
     let out = dir.join("out.json");
     run_annotate(AnnotateConfig {
         input: dir.join("trio.vcf").to_string_lossy().into(),
@@ -137,7 +142,7 @@ fn through_the_cli(dir: &Path) -> Vec<(u64, Value)> {
         sa_dir: Some(dir.join("sa").to_string_lossy().into()),
         sa_only: false,
         acmg: true,
-        acmg_config: None,
+        acmg_config: config.map(|p| p.to_string_lossy().into()),
         pick_order: None,
         functional_evidence: None,
         proband: Some("child".into()),
@@ -156,8 +161,8 @@ fn through_the_cli(dir: &Path) -> Vec<(u64, Value)> {
     classifications(&variants)
 }
 
-/// The same world through the library's loop, which the web server runs.
-fn through_the_library(dir: &Path) -> Vec<(u64, Value)> {
+/// The same world through the library's loop, which the web server runs, with the same settings.
+fn through_the_library(dir: &Path, config: Option<&Path>) -> Vec<(u64, Value)> {
     let ctx = fastvep_annotate::AnnotationContext::new(
         Some(dir.join("genes.gff3").to_str().unwrap()),
         Some(dir.join("genome.fa").to_str().unwrap()),
@@ -165,16 +170,19 @@ fn through_the_library(dir: &Path) -> Vec<(u64, Value)> {
         5000,
     )
     .expect("the world should load");
-    let acmg = fastvep_classification::AcmgConfig {
-        trio: Some(fastvep_classification::TrioConfig {
-            proband: "child".into(),
-            mother: Some("mother".into()),
-            father: Some("father".into()),
-            min_depth: 10,
-            min_gq: 20,
-        }),
-        ..Default::default()
+    let mut acmg = match config {
+        Some(path) => {
+            fastvep_classification::AcmgConfig::from_toml_file(path.to_str().unwrap()).unwrap()
+        }
+        None => Default::default(),
     };
+    acmg.trio = Some(fastvep_classification::TrioConfig {
+        proband: "child".into(),
+        mother: Some("mother".into()),
+        father: Some("father".into()),
+        min_depth: 10,
+        min_gq: 20,
+    });
     let vcf = fs::read_to_string(dir.join("trio.vcf")).unwrap();
     let variants = ctx
         .annotate_vcf_text_with_acmg(&vcf, PickFlags::default().resolve(), Some(&acmg))
@@ -221,8 +229,26 @@ fn pm3(result: &Value) -> &Value {
 
 /// Run `check` against each loop's output.
 fn each_loop(dir: &Path, check: impl Fn(&str, &[(u64, Value)])) {
-    check("the CLI's loop", &through_the_cli(dir));
-    check("the library's loop", &through_the_library(dir));
+    check("the CLI's loop", &through_the_cli(dir, None));
+    check("the library's loop", &through_the_library(dir, None));
+}
+
+/// The same, with the classifier's settings read from a TOML file by both loops.
+fn each_loop_configured(dir: &Path, settings: &str, check: impl Fn(&str, &[(u64, Value)])) {
+    let config = dir.join("acmg.toml");
+    fs::write(&config, settings).unwrap();
+    check("the CLI's loop", &through_the_cli(dir, Some(&config)));
+    check(
+        "the library's loop",
+        &through_the_library(dir, Some(&config)),
+    );
+}
+
+/// What PM3 scored the variant at `position` for, from the criterion's own record.
+fn pm3_points(all: &[(u64, Value)], position: u64) -> f64 {
+    pm3(at(all, position))["details"]["total_points"]
+        .as_f64()
+        .unwrap_or(0.0)
 }
 
 /// #195: the child is homozygous at a common allele (0.3) and at a rare one, both with
@@ -286,7 +312,11 @@ fn a_homozygous_allele_absent_from_gnomad_keeps_pm3() {
 fn a_companion_counts_for_pm3_only_if_it_is_rare() {
     let phased_in_trans = trio_vcf(&[(165, "0|1", "0/1", "0/0"), (168, "1|0", "0/0", "0/1")]);
 
-    let rare = world(&[(165, RARE), (168, RARE)], &[168], &phased_in_trans);
+    let rare = world(
+        &[(165, RARE), (168, RARE)],
+        &[(168, "Pathogenic")],
+        &phased_in_trans,
+    );
     each_loop(rare.path(), |which, all| {
         let assessed = at(all, 165);
         assert!(
@@ -296,7 +326,11 @@ fn a_companion_counts_for_pm3_only_if_it_is_rare() {
         assert_eq!(pm3(assessed)["details"]["total_points"], 1.0, "{which}");
     });
 
-    let frequent = world(&[(165, RARE), (168, 0.05)], &[168], &phased_in_trans);
+    let frequent = world(
+        &[(165, RARE), (168, 0.05)],
+        &[(168, "Pathogenic")],
+        &phased_in_trans,
+    );
     each_loop(frequent.path(), |which, all| {
         let assessed = at(all, 165);
         let criterion = pm3(assessed);
@@ -317,7 +351,11 @@ fn a_companion_counts_for_pm3_only_if_it_is_rare() {
 fn an_unphased_frequent_companion_scores_nothing_either() {
     let unphased = trio_vcf(&[(165, "0/1", "0/1", "0/0"), (168, "0/1", "0/0", "0/1")]);
 
-    let rare = world(&[(165, RARE), (168, RARE)], &[168], &unphased);
+    let rare = world(
+        &[(165, RARE), (168, RARE)],
+        &[(168, "Pathogenic")],
+        &unphased,
+    );
     each_loop(rare.path(), |which, all| {
         assert!(
             met_codes(at(all, 165)).contains(&"PM3_Supporting".to_string()),
@@ -326,7 +364,11 @@ fn an_unphased_frequent_companion_scores_nothing_either() {
         );
     });
 
-    let frequent = world(&[(165, RARE), (168, 0.05)], &[168], &unphased);
+    let frequent = world(
+        &[(165, RARE), (168, 0.05)],
+        &[(168, "Pathogenic")],
+        &unphased,
+    );
     each_loop(frequent.path(), |which, all| {
         assert!(
             !met_codes(at(all, 165))
@@ -336,4 +378,133 @@ fn an_unphased_frequent_companion_scores_nothing_either() {
             at(all, 165)
         );
     });
+}
+
+/// A rare partner ClinVar calls Likely pathogenic, in an unphased pair: 0.25 points, below the 0.5
+/// that PM3_Supporting needs. ClinVar's VCF writes `Likely_pathogenic` and the database keeps it, and
+/// both loops once looked for `Likely pathogenic` with a space, so they scored it as Pathogenic
+/// (0.5 points and a PM3_Supporting) and nothing failed.
+#[test]
+fn an_unphased_likely_pathogenic_partner_scores_a_quarter_point() {
+    let unphased = trio_vcf(&[(165, "0/1", "0/1", "0/0"), (168, "0/1", "0/0", "0/1")]);
+    let frequencies = [(165, RARE), (168, RARE)];
+
+    let likely = world(&frequencies, &[(168, "Likely_pathogenic")], &unphased);
+    each_loop(likely.path(), |which, all| {
+        let criterion = pm3(at(all, 165));
+        assert_eq!(pm3_points(all, 165), 0.25, "{which}: {criterion}");
+        assert_eq!(
+            criterion["met"], false,
+            "{which}: a quarter point is not PM3: {criterion}"
+        );
+        assert!(
+            criterion["details"]["breakdown"]
+                .to_string()
+                .contains("unphased+LP"),
+            "{which}: {criterion}"
+        );
+    });
+
+    // the same pair with a Pathogenic partner is the half point it always was
+    let pathogenic = world(&frequencies, &[(168, "Pathogenic")], &unphased);
+    each_loop(pathogenic.path(), |which, all| {
+        assert_eq!(pm3_points(all, 165), 0.5, "{which}: {}", at(all, 165));
+    });
+}
+
+/// The CLI's loop never read PP5, and the library's counted a met PP5 as Pathogenic, so a run with
+/// `use_pp5_bp6` scored a Likely pathogenic partner as Pathogenic in the web server and as Likely
+/// pathogenic in the CLI. PP5 is off by default, which is why the loops agreed until a user turned it
+/// on.
+#[test]
+fn the_two_loops_score_a_partner_alike_when_pp5_is_on() {
+    let unphased = trio_vcf(&[(165, "0/1", "0/1", "0/0"), (168, "0/1", "0/0", "0/1")]);
+    let tmp = world(
+        &[(165, RARE), (168, RARE)],
+        &[(168, "Likely_pathogenic")],
+        &unphased,
+    );
+    each_loop_configured(tmp.path(), "use_pp5_bp6 = true\n", |which, all| {
+        let partner = met_codes(at(all, 168));
+        assert!(
+            partner.contains(&"PP5".to_string()),
+            "{which}: PP5 is on and met: {partner:?}"
+        );
+        assert_eq!(pm3_points(all, 165), 0.25, "{which}: {}", at(all, 165));
+    });
+}
+
+/// BP2 is not PM3: a Likely pathogenic partner in cis still counts against the variant, as it did
+/// while it was misread as Pathogenic.
+#[test]
+fn a_likely_pathogenic_partner_in_cis_still_meets_bp2() {
+    let in_cis = trio_vcf(&[(165, "0|1", "0/1", "0/0"), (168, "0|1", "0/1", "0/0")]);
+    let tmp = world(
+        &[(165, RARE), (168, RARE)],
+        &[(168, "Likely_pathogenic")],
+        &in_cis,
+    );
+    each_loop(tmp.path(), |which, all| {
+        assert!(
+            met_codes(at(all, 165)).contains(&"BP2".to_string()),
+            "{which}: {}",
+            at(all, 165)
+        );
+    });
+}
+
+/// SVI's Table 1 scores a Likely pathogenic partner confirmed in trans at 1.0, as it does a
+/// Pathogenic one ("P/LP being weighted equally if confirmed in trans"). The code gave it 0.5, a
+/// PM3_Supporting where the recommendation's own worked example reaches Moderate.
+#[test]
+fn a_likely_pathogenic_partner_confirmed_in_trans_scores_a_full_point() {
+    let in_trans = trio_vcf(&[(165, "0|1", "0/1", "0/0"), (168, "1|0", "0/0", "0/1")]);
+    let tmp = world(
+        &[(165, RARE), (168, RARE)],
+        &[(168, "Likely_pathogenic")],
+        &in_trans,
+    );
+    each_loop(tmp.path(), |which, all| {
+        let assessed = at(all, 165);
+        assert_eq!(pm3_points(all, 165), 1.0, "{which}: {assessed}");
+        assert!(
+            met_codes(assessed).contains(&"PM3".to_string()),
+            "{which}: PM3 at Moderate: {assessed}"
+        );
+        assert!(
+            pm3(assessed)["details"]["breakdown"]
+                .to_string()
+                .contains("trans+LP"),
+            "{which}: {assessed}"
+        );
+    });
+}
+
+/// A homozygote scores 0.5 unless the setting says the parents are not consanguineous, which a VCF
+/// cannot say. The setting is read by both loops.
+#[test]
+fn a_homozygote_scores_a_point_only_where_the_parents_are_said_not_to_be_related() {
+    let tmp = world(
+        &[(165, RARE)],
+        &[],
+        &trio_vcf(&[(165, "1/1", "0/1", "0/1")]),
+    );
+    each_loop(tmp.path(), |which, all| {
+        assert_eq!(pm3_points(all, 165), 0.5, "{which}: {}", at(all, 165));
+        assert!(
+            met_codes(at(all, 165)).contains(&"PM3_Supporting".to_string()),
+            "{which}"
+        );
+    });
+    each_loop_configured(
+        tmp.path(),
+        "pm3_non_consanguineous = true\n",
+        |which, all| {
+            assert_eq!(pm3_points(all, 165), 1.0, "{which}: {}", at(all, 165));
+            assert!(
+                met_codes(at(all, 165)).contains(&"PM3".to_string()),
+                "{which}"
+            );
+        },
+    );
 }

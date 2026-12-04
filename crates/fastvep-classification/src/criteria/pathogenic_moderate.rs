@@ -7,7 +7,7 @@ use crate::types::{EvidenceCriterion, EvidenceDirection, EvidenceStrength};
 /// Evaluate all pathogenic moderate criteria: PM1, PM2, PM3, PM4, PM5, PM6.
 pub fn evaluate_all(input: &ClassificationInput, config: &AcmgConfig) -> Vec<EvidenceCriterion> {
     let pm2 = evaluate_pm2(input, config);
-    let pm3 = evaluate_pm3(input, &pm2);
+    let pm3 = evaluate_pm3(input, config, &pm2);
     vec![
         evaluate_pm1(input, config),
         pm2,
@@ -528,17 +528,22 @@ pub fn companion_rarity_in_result(result: Option<&serde_json::Value>) -> Option<
 
 /// PM3: For recessive disorders, detected in trans with a pathogenic variant.
 ///
-/// Implements the **ClinGen SVI PM3 v1.0** points-based scoring framework.
-/// Each qualifying companion / homozygous occurrence contributes a point
-/// value depending on phasing × variant classification:
+/// Implements the **ClinGen SVI PM3 v1.0** points-based scoring framework, with the points of its
+/// Table 1 (updated April 21, 2025). Each qualifying companion / homozygous occurrence contributes a
+/// point value depending on phasing × variant classification:
 ///
 /// | Scenario | Points |
 /// |----------|--------|
-/// | Confirmed in-trans + co-occurring **Pathogenic** companion | 1.0 |
-/// | Confirmed in-trans + co-occurring **Likely Pathogenic** | 0.5 |
+/// | Confirmed in-trans + co-occurring **Pathogenic** or **Likely Pathogenic** companion | 1.0 |
 /// | Phase unknown + co-occurring Pathogenic | 0.5 |
 /// | Phase unknown + co-occurring Likely Pathogenic | 0.25 |
-/// | Homozygous occurrence (proband hom-alt) | 0.5 each, capped at 1.0 |
+/// | Homozygous occurrence (proband hom-alt), consanguinity unknown or present | 0.5 |
+/// | Homozygous occurrence, parents not consanguineous ([`AcmgConfig::pm3_non_consanguineous`]) | 1.0 |
+///
+/// Two rows of Table 1 are not scored. A VUS companion in trans (0.25 points, at most 0.5) would need
+/// a classification of the companion that a ClinVar label of uncertain significance is too weak to
+/// give. And the table's "max point 0.5 per family" for a consanguineous homozygote never binds,
+/// because one proband is one occurrence.
 ///
 /// The total point value maps to PM3 strength:
 ///
@@ -568,7 +573,11 @@ pub fn companion_rarity_in_result(result: Option<&serde_json::Value>) -> Option<
 /// be read is withheld too, because neither its rarity nor the lack of it is evidence. The verdict on
 /// the assessed allele is recorded in `details` ([`PM3_RARITY_KEY`]) for the companions of the other
 /// variants of the gene to be judged by.
-fn evaluate_pm3(input: &ClassificationInput, pm2: &EvidenceCriterion) -> EvidenceCriterion {
+fn evaluate_pm3(
+    input: &ClassificationInput,
+    config: &AcmgConfig,
+    pm2: &EvidenceCriterion,
+) -> EvidenceCriterion {
     let mut details = serde_json::Map::new();
 
     // Recessive inheritance gate.
@@ -641,12 +650,17 @@ fn evaluate_pm3(input: &ClassificationInput, pm2: &EvidenceCriterion) -> Evidenc
     let mut total: f64 = 0.0;
     let mut breakdown: Vec<String> = Vec::new();
 
-    // Homozygous occurrence (proband hom-alt) earns 0.5 pt, capped at 1.0
-    // total across all hom contributions. We model this single proband as one
-    // hom occurrence (so the 1.0 cap can never bind yet); a full pedigree
-    // workflow would aggregate multiple hom occurrences against that cap.
+    // A homozygous proband scores 1.0 where the parents are known not to be consanguineous and 0.5
+    // otherwise (Table 1; the recommendation's text drops the default to 0.5 "as a rare homozygous
+    // occurrence may be due to consanguinity"). A VCF cannot say, so the setting carries it and the
+    // default is the lower value. One proband is one occurrence, so the table's per-family maximum
+    // (0.5 for a consanguineous family) and the text's 1.0 total do not bind.
     if proband_hom_alt {
-        let pts: f64 = 0.5;
+        let pts: f64 = if config.pm3_non_consanguineous {
+            1.0
+        } else {
+            0.5
+        };
         total += pts;
         breakdown.push(format!("homozygous_proband:+{:.2}", pts));
     }
@@ -660,21 +674,13 @@ fn evaluate_pm3(input: &ClassificationInput, pm2: &EvidenceCriterion) -> Evidenc
         if cv.is_in_trans == Some(false) {
             continue;
         }
-        let confirmed_trans = cv.is_in_trans == Some(true);
-        let pts = match (
-            confirmed_trans,
+        let Some((label, pts)) = companion_points(
+            cv.is_in_trans == Some(true),
             cv.is_clinvar_pathogenic,
             cv.is_clinvar_likely_pathogenic,
-        ) {
-            (true, true, _) => 1.0,
-            (true, _, true) => 0.5,
-            (false, true, _) => 0.5,
-            (false, _, true) => 0.25,
-            _ => 0.0,
-        };
-        if pts == 0.0 {
+        ) else {
             continue;
-        }
+        };
         // The variant on the other allele has to be sufficiently rare too. A companion whose
         // frequency is not known to meet PM2 does not score: a common pathogenic allele is in
         // trans with something in many carriers by chance, which is what the contingency guards.
@@ -689,17 +695,6 @@ fn evaluate_pm3(input: &ClassificationInput, pm2: &EvidenceCriterion) -> Evidenc
             });
             continue;
         }
-        let label = match (
-            confirmed_trans,
-            cv.is_clinvar_pathogenic,
-            cv.is_clinvar_likely_pathogenic,
-        ) {
-            (true, true, _) => "trans+P",
-            (true, _, true) => "trans+LP",
-            (false, true, _) => "unphased+P",
-            (false, _, true) => "unphased+LP",
-            _ => "skipped",
-        };
         let label = if let Some(ref hgvs) = cv.hgvsc {
             format!("{}({}):+{:.2}", label, hgvs, pts)
         } else {
@@ -738,6 +733,26 @@ fn evaluate_pm3(input: &ClassificationInput, pm2: &EvidenceCriterion) -> Evidenc
         breakdown.join(", ")
     );
     mk_pm3(code, strength, true, true, summary, details)
+}
+
+/// What one companion adds to PM3, from SVI's Table 1: its label for the breakdown and its points,
+/// or `None` when ClinVar calls it neither Pathogenic nor Likely pathogenic.
+///
+/// Confirmed in trans, Pathogenic and Likely pathogenic score alike (1.0): the recommendation says
+/// "P/LP being weighted equally if confirmed in trans". With the phase unknown they differ (0.5 and
+/// 0.25), because the pair may not be in trans.
+fn companion_points(
+    confirmed_in_trans: bool,
+    pathogenic: bool,
+    likely_pathogenic: bool,
+) -> Option<(&'static str, f64)> {
+    match (confirmed_in_trans, pathogenic, likely_pathogenic) {
+        (true, true, _) => Some(("trans+P", 1.0)),
+        (true, _, true) => Some(("trans+LP", 1.0)),
+        (false, true, _) => Some(("unphased+P", 0.5)),
+        (false, _, true) => Some(("unphased+LP", 0.25)),
+        _ => None,
+    }
 }
 
 fn mk_pm3(
@@ -1600,14 +1615,36 @@ mod tests {
         assert_eq!(r.code, "PM3");
     }
 
+    /// SVI Table 1: "P/LP being weighted equally if confirmed in trans", and its worked example
+    /// scores a Likely pathogenic partner in trans at 1.0. The code gave it 0.5.
     #[test]
-    fn test_pm3_in_trans_lp_supporting() {
-        // 1 confirmed in-trans + LP = 0.5 pt → PM3_Supporting
+    fn test_pm3_in_trans_lp_scores_as_pathogenic() {
         let mut input = ar_input_with_proband(true, false);
         input.companion_variants = vec![cv(false, true, Some(true), true)];
         let r = pm3(&input);
-        assert_eq!(r.strength, EvidenceStrength::Supporting);
+        assert_eq!(r.details["total_points"], serde_json::json!(1.0));
+        assert_eq!(r.strength, EvidenceStrength::Moderate);
+        assert_eq!(r.code, "PM3");
+    }
+
+    #[test]
+    fn test_pm3_unphased_lp_is_a_quarter_point_and_not_met_alone() {
+        let mut input = ar_input_with_proband(true, false);
+        input.companion_variants = vec![cv(false, true, None, true)];
+        let r = pm3(&input);
+        assert_eq!(r.details["total_points"], serde_json::json!(0.25));
+        assert!(!r.met, "0.25 is below PM3_Supporting's 0.5: {}", r.summary);
+        // two of them are 0.5
+        input.companion_variants = vec![cv(false, true, None, true), cv(false, true, None, true)];
+        let r = pm3(&input);
         assert_eq!(r.code, "PM3_Supporting");
+    }
+
+    #[test]
+    fn test_pm3_companion_that_is_neither_class_adds_nothing() {
+        let mut input = ar_input_with_proband(true, false);
+        input.companion_variants = vec![cv(false, false, Some(true), true)];
+        assert!(!pm3(&input).met);
     }
 
     #[test]
@@ -1674,11 +1711,38 @@ mod tests {
     }
 
     #[test]
-    fn test_pm3_homozygous_proband_capped_at_one_point() {
-        // Hom-alt proband alone earns 0.5 pt → PM3_Supporting.
+    fn test_pm3_homozygous_proband_scores_half_a_point_by_default() {
+        // A VCF does not say whether the parents are consanguineous, so the default is the lower
+        // of Table 1's two values: 0.5 → PM3_Supporting.
         let input = ar_input_with_proband(false, true);
         let r = pm3(&input);
+        assert_eq!(r.details["total_points"], serde_json::json!(0.5));
         assert_eq!(r.strength, EvidenceStrength::Supporting);
+    }
+
+    #[test]
+    fn test_pm3_homozygous_proband_of_unrelated_parents_scores_a_point() {
+        let input = ar_input_with_proband(false, true);
+        let config = AcmgConfig {
+            pm3_non_consanguineous: true,
+            ..Default::default()
+        };
+        let r = pm3_with(&input, &config);
+        assert_eq!(r.details["total_points"], serde_json::json!(1.0));
+        assert_eq!(r.strength, EvidenceStrength::Moderate);
+        assert_eq!(r.code, "PM3");
+    }
+
+    /// The setting is about consanguinity, not about the frequency gate: a common allele earns
+    /// nothing whichever way it is set.
+    #[test]
+    fn test_pm3_non_consanguineous_does_not_lift_the_rarity_gate() {
+        let input = hom_alt_at(0.3);
+        let config = AcmgConfig {
+            pm3_non_consanguineous: true,
+            ..Default::default()
+        };
+        assert!(!pm3_with(&input, &config).met);
     }
 
     #[test]

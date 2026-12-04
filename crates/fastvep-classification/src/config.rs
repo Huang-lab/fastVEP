@@ -543,6 +543,14 @@ pub struct AcmgConfig {
     /// `true` only for backward-comparable benchmarks.
     #[serde(default)]
     pub use_clinvar_stars_as_ps4_proxy: bool,
+    /// Score a homozygous proband at 1.0 point for PM3 instead of 0.5: set it when the proband's
+    /// parents are known not to be consanguineous. ClinGen SVI's PM3 Table 1 (updated April 21, 2025)
+    /// gives a non-consanguineous homozygote 1.0 and a consanguineous one 0.5, and the
+    /// recommendation's text drops the default to 0.5 "as a rare homozygous occurrence may be due to
+    /// consanguinity". A VCF carries no pedigree, so the default is the lower value; it never makes
+    /// PM3 fire where the higher one would not.
+    #[serde(default)]
+    pub pm3_non_consanguineous: bool,
 
     /// Variants exempted from BA1 per the ClinGen SVI updated recommendation
     /// (Ghosh et al. 2018, Hum Mutat). These are well-known high-AF variants
@@ -823,6 +831,7 @@ impl Default for AcmgConfig {
             use_pp5_bp6: false,
             ba1_exceptions: default_ba1_exceptions(),
             use_clinvar_stars_as_ps4_proxy: false,
+            pm3_non_consanguineous: false,
             min_an_for_frequency_criteria: 2000,
             gene_overrides: HashMap::new(),
             trio: None,

@@ -26,8 +26,9 @@ pub use criteria::pathogenic_moderate::companion_rarity_in_result;
 pub use disease::{ClingenTag, DiseaseEntry, DisorderContext, Inheritance, ModeOfInheritance};
 pub use functional::{FunctionalCriterion, FunctionalEvidence, FunctionalEvidenceIndex};
 pub use sa_extract::{
-    extract_classification_input, is_pure_insertion, reads_exon_edge, reads_hgvs_placement,
-    same_splice_position_pathogenic, ClassificationInput, CompanionVariant, GenotypeInfo,
+    clinvar_partner_class, extract_classification_input, is_pure_insertion, reads_exon_edge,
+    reads_hgvs_placement, same_splice_position_pathogenic, ClassificationInput, CompanionVariant,
+    GenotypeInfo,
 };
 pub use sources::{LoadedSources, Source, SourceInfo, SourceScope, REFERENCE_STACK};
 pub use types::{
