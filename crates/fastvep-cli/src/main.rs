@@ -403,6 +403,13 @@ enum Commands {
         #[arg(long)]
         synonyms: Option<String>,
 
+        /// Also build the spliced sequence of the non-coding transcripts, which only
+        /// `annotate --hgvs` reads, so that such a run finds the cache whole and does not
+        /// write it back (a cache that tasks share is not theirs to write). The cache is larger
+        /// by those sequences. Only takes effect together with `--fasta`.
+        #[arg(long, default_value_t = false)]
+        hgvs: bool,
+
         /// Output cache file path
         #[arg(short, long)]
         output: String,
@@ -753,6 +760,7 @@ fn main() -> Result<()> {
             gff3,
             fasta,
             synonyms,
+            hgvs,
             output,
             no_progress,
         } => {
@@ -761,7 +769,10 @@ fn main() -> Result<()> {
                 fasta.as_deref(),
                 synonyms.as_deref(),
                 &output,
-                !no_progress,
+                pipeline::CacheBuildOptions {
+                    hgvs,
+                    show_progress: !no_progress,
+                },
             )?;
         }
         Commands::Web { port, gff3, fasta } => {

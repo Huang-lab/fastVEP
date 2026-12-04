@@ -690,11 +690,16 @@ of one or two threads (which does not look at the table). A cache that fails a c
 not end where its list does, or whose table does not describe it, is rebuilt from the GFF3 when it
 is the auto-managed sidecar, and stops the run when it is named with `--transcript-cache`.
 
+An `annotate` run writes a cache back only if it holds something the file does not: the transcripts it read from the GFF3, or a sequence it built that the cache lacked (the first run with `--fasta` over a cache made without one, or with `--hgvs` over a cache made without `--hgvs`).
+A run that builds nothing leaves the file as it is, including one over a transcript on a contig that the FASTA does not have, which never gets a sequence.
+A cache that tasks share, in a directory they cannot write to, is best made complete once: `fastvep cache --gff3 ... --fasta ... --hgvs`.
+
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--gff3` | GFF3 annotation file(s). Repeatable; each value may be `LABEL=path`. | *required* |
 | `--fasta` | Reference FASTA (for pre-building spliced sequences) | -- |
 | `--synonyms` | VEP-style `chr_synonyms.txt` mapping equivalent contig names (e.g. RefSeq `NC_000017.11` ↔ `17`). Reconciles mixed Ensembl/RefSeq naming against the FASTA. Only effective with `--fasta`. | -- |
+| `--hgvs` | Also build the spliced sequence of the non-coding transcripts, which only `annotate --hgvs` reads. A cache made so is whole for such a run, which then has nothing to write back (see above). Larger by those sequences. Only effective with `--fasta`. | off |
 | `-o, --output` | Output cache file path | *required* |
 
 ## Output Formats

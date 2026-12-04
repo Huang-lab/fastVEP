@@ -10,18 +10,40 @@ use std::collections::HashMap;
 use std::io::{self, BufRead};
 use std::path::Path;
 
+/// What `fastvep cache` is asked besides the files.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CacheBuildOptions {
+    /// Also build the spliced sequence of the non-coding transcripts (see [`run_cache_build`]).
+    pub hgvs: bool,
+    /// Report progress while the sequences are built.
+    pub show_progress: bool,
+}
+
 /// Build a binary transcript cache from one or more GFF3s + optional FASTA.
 ///
 /// With multiple GFF3 inputs (e.g. Ensembl + RefSeq), transcripts from all
 /// files are merged into a single cache, each stamped with its source so
 /// the SOURCE column on annotate output stays per-transcript.
+///
+/// With a FASTA the cache holds the sequence of every coding transcript, which is what a run
+/// reads. `options.hgvs` adds the spliced sequence of the non-coding ones, which only `annotate --hgvs`
+/// reads (the 3'-rule and `dup` collapsing of an `n.` change are read off it): a cache made so is
+/// whole for that run, which then has nothing to build and nothing to write back. Without it the
+/// first such run builds them and rewrites the cache, which a cache that a pipeline's tasks
+/// share, in a directory they cannot write to, is not meant to be (#200). The cache is larger by
+/// the sequences of the non-coding transcripts: 8 % for Drosophila (33.3 to 36.1 MB over 41,600
+/// transcripts) and 33 % for Ensembl 115 of the human genome (219.3 to 292.3 MB over 509,650).
 pub fn run_cache_build(
     gff3_paths: &[String],
     fasta_path: Option<&str>,
     synonyms_path: Option<&str>,
     output_path: &str,
-    show_progress: bool,
+    options: CacheBuildOptions,
 ) -> Result<()> {
+    let CacheBuildOptions {
+        hgvs,
+        show_progress,
+    } = options;
     if gff3_paths.is_empty() {
         return Err(anyhow::anyhow!(
             "`fastvep cache` requires at least one --gff3"
@@ -148,7 +170,7 @@ pub fn run_cache_build(
         let sp = FastaSequenceProvider::new(reader);
         let mut meter = crate::progress::ProgressMeter::new(show_progress);
         for tr in &mut transcripts {
-            if tr.is_coding() {
+            if hgvs || tr.is_coding() {
                 if let Err(e) = tr.build_sequences(|chrom, start, end| {
                     sp.fetch_sequence(chrom, start, end)
                         .map_err(|e| e.to_string())
@@ -163,10 +185,17 @@ pub fn run_cache_build(
             }
         }
         meter.finish();
-    } else if synonyms_path.is_some() {
-        eprintln!(
-            "Warning: --synonyms has no effect without --fasta; chromosome names are kept as-is from the GFF3."
-        );
+    } else {
+        if synonyms_path.is_some() {
+            eprintln!(
+                "Warning: --synonyms has no effect without --fasta; chromosome names are kept as-is from the GFF3."
+            );
+        }
+        if hgvs {
+            eprintln!(
+                "Warning: --hgvs has no effect without --fasta; there are no sequences to build."
+            );
+        }
     }
 
     fastvep_cache::transcript_cache::save_cache(&transcripts, Path::new(output_path))?;

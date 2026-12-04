@@ -191,6 +191,17 @@ The ones you are likely to meet:
   fastVEP follows VEP's cache, which has them (`HGNC` with its accession, `cds_start_NF` and `cds_end_NF`), and a `vep --gff` run has `-` in all three, so a comparison against `--gff` output differs in them on most rows and should leave them out.
   A transcript the cache flags incomplete has no start or stop codon to lose, which a `--gff` run cannot know: on the ClinVar 2-star+ sample (3,136,295 rows) 66 `Consequence` rows differ from a `--gff` run, 54 of them on such a transcript (`start_lost` in VEP, `missense_variant` here), where against VEP's Ensembl cache the same sample differs in 1 `Consequence` cell, a mature microRNA.
   `HGNC_ID` also differs where VEP copies one gene's ID to every other gene of the same symbol that it loaded.
+- **A GENCODE GFF3's gene names.**
+  GENCODE names a gene in `gene_name` and gives its HGNC accession in `hgnc_id`, where Ensembl's GFF3 writes `Name` and the accession in the description, so fastVEP reads those two: `SYMBOL` is the `gene_name`, and a gene with an `hgnc_id` has `SYMBOL_SOURCE` `HGNC` and the accession as `HGNC_ID`, as the same gene has from Ensembl's GFF3.
+  Checked on all of GENCODE 49 against Ensembl 115, its release (78,691 genes in both): the 43,030 that have a symbol have the same one in both, and the 41,577 with an `hgnc_id` are all `Source:HGNC Symbol` with the same accession in Ensembl's.
+  The same holds row by row: over the 4,048,342 variants of HG002, a GENCODE 49 run and an Ensembl 115 run of fastVEP agree in `SYMBOL` and `HGNC_ID` on all 22,141,343 (variant, transcript) rows that both annotate (the rows of the two runs, sorted and joined), with the same 2,517,878 rows of no symbol, and differ in `SYMBOL_SOURCE` on 77,150 of them (0.35 %), where Ensembl's GFF3 says `RFAM` (15,054) or `EntrezGene` (62,096) and GENCODE says nothing.
+  A `gene_name` that is the gene's own accession (`gene_name=ENSG00000290826`) is not a symbol: GENCODE writes it for a gene with none (35,661 of the 78,691), Ensembl's GFF3 has no `Name` for any of those, and the gene has no `SYMBOL` here.
+  Ensembl VEP 116.3's `--gff` reader takes the `gene_name` as it stands, so it writes the accession as the `SYMBOL` (26,181 of the 434,069 rows of HG002's chromosome 22 over GENCODE 49), and it writes no `SYMBOL_SOURCE` or `HGNC_ID` from a GFF3 at all (none of those rows).
+  On those rows that is the only difference in `SYMBOL` from VEP: the other 407,888 are the same.
+  `validation/gencode_names.py` makes the numbers of the two GFF3s (`census`) and of VEP's output against fastVEP's (`columns`).
+  A gene with a symbol and no `hgnc_id` has no `SYMBOL_SOURCE`, because GENCODE does not say where its symbol is from: Ensembl's GFF3 says `RFAM` (1,184 genes), `NCBI gene` (266) or `miRBase` (3) for the 1,453 such genes.
+  A transcript whose gene record is not in the file is named by its own `gene_name` and `hgnc_id`, which GENCODE writes on every transcript (all 280,000 of GENCODE 49, each the same as its gene's).
+  The Ensembl 115, RefSeq GRCh38.p14, mouse, Arabidopsis and Drosophila GFF3s of the benchmarks have neither attribute on any gene or transcript record, so nothing about them changes.
 - **A transcript the cache does not hold.**
   An Ensembl GFF3 has readthrough transcripts and transcripts of biotype `artifact`, and VEP's cache does not: give `--exclude-readthrough --exclude-artifact` for the cache's transcript set.
   A RefSeq GFF3 has the predicted ones: give `--exclude_predicted`.

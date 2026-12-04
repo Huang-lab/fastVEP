@@ -24,11 +24,13 @@ use std::time::SystemTime;
 
 /// Magic header for zstd-compressed caches (current format).
 ///
-/// Like V3 to V9 before it, V10 differs from its predecessor in nothing but the
-/// guarantee it carries: every V10 cache was written by a build that does not read the CDS flags
-/// and the initiator `Met` of an Ensembl export off the codons of an organelle genome with the
-/// standard genetic code, as V9's did. See [`load_cache_zstd`] for why that has to be a format bump
-/// rather than a note in the changelog.
+/// Like V3 to V10 before it, V11 differs from its predecessor in nothing but the
+/// guarantee it carries: every V11 cache was written by a build that reads the symbol and the HGNC
+/// id of a GENCODE gene off its `gene_name` and `hgnc_id`, as V10's did not. See
+/// [`load_cache_zstd`] for why that has to be a format bump rather than a note in the changelog.
+const CACHE_MAGIC_V11: &[u8; 8] = b"FSTVEP11";
+/// Magic header for zstd caches written before GENCODE's gene names were read (rejected, see
+/// [`load_cache_zstd`]).
 const CACHE_MAGIC_V10: &[u8; 8] = b"FSTVEP10";
 /// Magic header for zstd caches written before the organelle rule (rejected, see
 /// [`load_cache_zstd`]).
@@ -68,6 +70,21 @@ const DETAIL_PRE_90: &str = "Caches written between 2026-06-10 (the tabix read \
      run - the #87 failure, which reported 47,196 of 47,196 chr17 variants as \
      intergenic at exit code 0. Nothing in the file distinguishes the two, so it \
      is rejected rather than read.";
+
+/// One line naming what is wrong with a pre-GENCODE-names cache.
+const SUMMARY_PRE_GENCODE_NAMES: &str =
+    "predates the GENCODE gene-name fix and may hold genes of a \
+     GENCODE GFF3 with no symbol and no HGNC id";
+
+/// The evidence behind [`SUMMARY_PRE_GENCODE_NAMES`], for the caller that has to stop.
+const DETAIL_PRE_GENCODE_NAMES: &str = "The GFF3 parser that wrote it read a gene's symbol from \
+     `Name` and `gene` only, and GENCODE writes it as `gene_name` and the HGNC id as `hgnc_id`, so \
+     a cache of a GENCODE GFF3 holds every gene with no symbol, no symbol source and no HGNC id: \
+     `SYMBOL`, `SYMBOL_SOURCE` and `HGNC_ID` come out empty where Ensembl's GFF3 of the same \
+     release names them, and every symbol-keyed annotation (OMIM, gnomAD constraint, ClinGen, \
+     the ACMG gene lookups) misses those genes. A cache built from an Ensembl or a RefSeq GFF3 is unchanged by the rebuild, \
+     and nothing in the file says which it came from, or separates a gene that lost its name from \
+     one that never had one, so it is rejected rather than read.";
 
 /// One line naming what is wrong with a pre-organelle-rule cache.
 const SUMMARY_PRE_ORGANELLE: &str = "predates the organelle rule and may hold CDS flags read off \
@@ -425,7 +442,7 @@ fn save_cache_with(transcripts: &[Transcript], path: &Path, frame_bytes: usize) 
     // ends the file (`Frames::finish`). A reader that takes the file as one stream of frames, as
     // every reader before this one did, reads the same bytes and passes over the table.
     let mut frames = Frames::new(writer, frame_bytes)?;
-    frames.write_all(CACHE_MAGIC_V10)?;
+    frames.write_all(CACHE_MAGIC_V11)?;
     bincode::serialize_into(&mut frames, &(transcripts.len() as u64))
         .with_context(|| "Serializing transcripts to cache")?;
     for transcript in transcripts {
@@ -523,6 +540,12 @@ pub fn load_cache(path: &Path) -> Result<Vec<Transcript>> {
 /// sidecar path does automatically; reading costs a silently wrong annotation
 /// that nothing downstream can detect. Same trade as #88's decision to error
 /// rather than annotate against an empty transcript set.
+///
+/// `FSTVEP10` is rejected on the same grounds: the parser that wrote it read a gene's symbol from
+/// `Name` and `gene` and not from the `gene_name` and `hgnc_id` of a GENCODE GFF3 (#199), and the
+/// sidecar path reuses a cache whenever it is newer than its GFF3, so without a bump an upgrade
+/// leaves every gene of a GENCODE cache with no symbol. A V10 cache loads cleanly; it just has no
+/// names, which is indistinguishable from a gene that has none.
 ///
 /// `FSTVEP09` is rejected on the same grounds: the reader that wrote it flagged the genes of a
 /// yeast `Mito` contig that start with `ATA` `cds_start_NF`, and the sidecar path reuses a cache
@@ -871,8 +894,16 @@ fn check_magic(magic: &[u8; 8]) -> Result<()> {
         }
         .into());
     }
-    if magic != CACHE_MAGIC_V10 {
-        anyhow::bail!("Invalid cache file (wrong magic header, expected FSTVEP10)");
+    if magic == CACHE_MAGIC_V10 {
+        return Err(StaleCacheFormat {
+            found: "FSTVEP10",
+            summary: SUMMARY_PRE_GENCODE_NAMES,
+            detail: DETAIL_PRE_GENCODE_NAMES,
+        }
+        .into());
+    }
+    if magic != CACHE_MAGIC_V11 {
+        anyhow::bail!("Invalid cache file (wrong magic header, expected FSTVEP11)");
     }
 
     Ok(())
@@ -1980,7 +2011,7 @@ mod tests {
         use std::io::Write;
         let mut zst = zstd::Encoder::new(BufWriter::new(File::create(path).unwrap()), 1).unwrap();
         zst.include_checksum(true).unwrap();
-        zst.write_all(CACHE_MAGIC_V10).unwrap();
+        zst.write_all(CACHE_MAGIC_V11).unwrap();
         bincode::serialize_into(&mut zst, transcripts).unwrap();
         zst.finish().unwrap().flush().unwrap();
     }
@@ -2014,7 +2045,7 @@ mod tests {
         // The file, read as one stream, is the magic and what `bincode` writes of the list, which
         // is what the one frame held: a reader of one stream reads the same bytes, and passes
         // over the table.
-        let mut stream = CACHE_MAGIC_V10.to_vec();
+        let mut stream = CACHE_MAGIC_V11.to_vec();
         stream.extend_from_slice(&bincode::serialize(&transcripts).unwrap());
         assert!(
             zstd::stream::decode_all(&bytes[..]).unwrap() == stream,
@@ -2072,7 +2103,7 @@ mod tests {
                 assert_eq!(word(12 + 8 * k) as usize, decompressed.len());
                 stream.extend(decompressed);
             }
-            let mut expected = CACHE_MAGIC_V10.to_vec();
+            let mut expected = CACHE_MAGIC_V11.to_vec();
             expected.extend_from_slice(&bincode::serialize(&transcripts).unwrap());
             assert!(
                 stream == expected,
@@ -2413,7 +2444,7 @@ mod tests {
         let mut zst = zstd::Decoder::new(File::open(&path).unwrap()).unwrap();
         let mut magic = [0u8; 8];
         zst.read_exact(&mut magic).unwrap();
-        assert_eq!(&magic, CACHE_MAGIC_V10);
+        assert_eq!(&magic, CACHE_MAGIC_V11);
         let loaded: Vec<Transcript> = bincode::deserialize_from(zst).unwrap();
         same_transcripts(&loaded, &transcripts);
     }
@@ -2475,7 +2506,7 @@ mod tests {
             .iter()
             .map(|t| bincode::serialize(t).unwrap())
             .collect();
-        let mut first = CACHE_MAGIC_V10.to_vec();
+        let mut first = CACHE_MAGIC_V11.to_vec();
         first.extend_from_slice(&(transcripts.len() as u64).to_le_bytes());
         first.append(&mut parts[0]);
         parts[0] = first;
@@ -2694,14 +2725,14 @@ mod tests {
         save_small_frames(&transcripts, &path);
         let mut parts = parts_of(&path);
         assert!(parts.len() >= 5);
-        parts[0][..8].copy_from_slice(CACHE_MAGIC_V9);
+        parts[0][..8].copy_from_slice(CACHE_MAGIC_V10);
         write_cache_of_parts(&path, &parts);
         for threads in [1, 4] {
             let error = load_on(threads, &path).unwrap_err();
             let stale = error
                 .downcast_ref::<StaleCacheFormat>()
                 .unwrap_or_else(|| panic!("{threads} threads: not a stale format: {error:#}"));
-            assert_eq!(stale.found, "FSTVEP09");
+            assert_eq!(stale.found, "FSTVEP10");
         }
         // and a magic that is not one of ours at all
         parts[0][..8].copy_from_slice(b"FSTVEP99");
@@ -2968,6 +2999,15 @@ mod tests {
         zst.finish().unwrap().flush().unwrap();
     }
 
+    fn write_v10_cache(path: &Path, transcripts: &[Transcript]) {
+        use std::io::Write;
+        let file = File::create(path).unwrap();
+        let mut zst = zstd::Encoder::new(BufWriter::new(file), 1).unwrap();
+        zst.write_all(CACHE_MAGIC_V10).unwrap();
+        bincode::serialize_into(&mut zst, transcripts).unwrap();
+        zst.finish().unwrap().flush().unwrap();
+    }
+
     fn write_v9_cache(path: &Path, transcripts: &[Transcript]) {
         use std::io::Write;
         let file = File::create(path).unwrap();
@@ -3164,6 +3204,32 @@ mod tests {
     }
 
     #[test]
+    fn a_pre_gencode_names_cache_is_rejected_rather_than_read() {
+        // A well-formed FSTVEP10 cache. What it cannot show is that the parser which wrote it read
+        // the symbol of a GENCODE gene off `Name` and `gene` and found none. The sidecar path
+        // reuses a cache that is newer than its GFF3, so without this rejection upgrading would
+        // change nothing for anyone who had already run the tool on such a file (#199).
+        let tmp = NamedTempFile::new().unwrap();
+        write_v10_cache(tmp.path(), &make_transcripts());
+
+        let err = load_cache(tmp.path()).expect_err("FSTVEP10 must not load");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("FSTVEP10"),
+            "the error should name the format found, got: {msg}"
+        );
+        assert!(
+            msg.contains("gene_name") && msg.contains("hgnc_id") && msg.contains("GENCODE"),
+            "the error should say what goes wrong if it were read, got: {msg}"
+        );
+        assert!(
+            !msg.contains("intergenic"),
+            "V10 is whole-file; the #90 reason would send the user after the wrong \
+             problem, got: {msg}"
+        );
+    }
+
+    #[test]
     fn a_pre_organelle_cache_is_rejected_rather_than_read() {
         // A well-formed FSTVEP09 cache. What it cannot show is that the reader which wrote it
         // flagged the genes of an organelle contig incomplete by the standard genetic code. The
@@ -3286,7 +3352,7 @@ mod tests {
     }
 
     #[test]
-    fn the_published_magic_is_v10() {
+    fn the_published_magic_is_v11() {
         // Pin the on-disk byte, so a future change to the writer that forgets
         // the reader shows up here rather than in someone's annotation.
         use std::io::Read;
@@ -3296,6 +3362,6 @@ mod tests {
         let mut zst = zstd::Decoder::new(BufReader::new(File::open(tmp.path()).unwrap())).unwrap();
         let mut magic = [0u8; 8];
         zst.read_exact(&mut magic).unwrap();
-        assert_eq!(&magic, CACHE_MAGIC_V10, "published magic drifted from V10");
+        assert_eq!(&magic, CACHE_MAGIC_V11, "published magic drifted from V11");
     }
 }

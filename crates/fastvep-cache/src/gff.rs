@@ -456,7 +456,7 @@ fn parse_gff3_lines(
                     .strip_prefix("gene:")
                     .unwrap_or(&gene_id)
                     .to_string();
-                let symbol = attrs.get("Name").or_else(|| attrs.get("gene")).cloned();
+                let symbol = gene_symbol(&attrs);
                 let stated_biotype = attrs
                     .get("biotype")
                     .or_else(|| attrs.get("gene_biotype"))
@@ -474,6 +474,7 @@ fn parse_gff3_lines(
                         description: attrs.get("description").cloned(),
                         gene_id_attr: attrs.get("gene_id").cloned(),
                         entrez_gene_id: sole_gene_id_from_dbxref(&attrs),
+                        hgnc_id: attrs.get("hgnc_id").cloned(),
                         chromosome: seqid.to_string(),
                         start,
                         end,
@@ -503,6 +504,10 @@ fn parse_gff3_lines(
                     .get("gene_id")
                     .cloned()
                     .or_else(|| gene_id_from_dbxref(&attrs));
+                let gene_name = attrs
+                    .get("gene_name")
+                    .filter(|n| !is_ensembl_gene_accession(n))
+                    .cloned();
                 let tag_str = attrs.get("tag").cloned().unwrap_or_default();
                 let canonical = tag_str.contains("Ensembl_canonical");
                 // RefSeq writes the tag with a space (`tag=MANE Select`), Ensembl with an
@@ -550,6 +555,8 @@ fn parse_gff3_lines(
                         public_id,
                         parent_gene: parent,
                         gene_id_attr,
+                        gene_name,
+                        hgnc_id: attrs.get("hgnc_id").cloned(),
                         biotype,
                         feature_type: feature_type.to_string(),
                         source: fields[1].to_string(),
@@ -690,6 +697,8 @@ fn parse_gff3_lines(
                         id: implicit_tid,
                         parent_gene: parent.clone(),
                         gene_id_attr: None,
+                        gene_name: None,
+                        hgnc_id: None,
                         biotype: Some(gene.biotype.clone()),
                         feature_type: "gene".to_string(),
                         source: String::new(),
@@ -839,21 +848,27 @@ fn parse_gff3_lines(
                     strand: g.strand,
                 }
             })
-            .unwrap_or_else(|| Gene {
-                stable_id: Arc::from(
-                    gff_tr
-                        .gene_id_attr
-                        .as_deref()
-                        .unwrap_or(gff_tr.parent_gene.as_str()),
-                ),
-                symbol: None,
-                symbol_source: None,
-                hgnc_id: None,
-                biotype: Arc::from("unknown"),
-                chromosome: Arc::from(gff_tr.chromosome.as_str()),
-                start: gff_tr.start,
-                end: gff_tr.end,
-                strand: gff_tr.strand,
+            .unwrap_or_else(|| {
+                // No gene record, so the transcript's own `gene_name` and `hgnc_id` are all
+                // there is, which is where Ensembl VEP's `--gff` reader looks first.
+                let (symbol_source, hgnc_id) =
+                    hgnc_origin(gff_tr.gene_name.as_deref(), gff_tr.hgnc_id.as_deref());
+                Gene {
+                    stable_id: Arc::from(
+                        gff_tr
+                            .gene_id_attr
+                            .as_deref()
+                            .unwrap_or(gff_tr.parent_gene.as_str()),
+                    ),
+                    symbol: gff_tr.gene_name.as_deref().map(Arc::from),
+                    symbol_source,
+                    hgnc_id,
+                    biotype: Arc::from("unknown"),
+                    chromosome: Arc::from(gff_tr.chromosome.as_str()),
+                    start: gff_tr.start,
+                    end: gff_tr.end,
+                    strand: gff_tr.strand,
+                }
             });
 
         // Collect exons for this transcript (O(1) lookup via pre-indexed map)
@@ -1700,6 +1715,82 @@ fn first_overlap(exons: &[Exon]) -> Option<((u64, u64), (u64, u64))> {
         .map(|w| (w[0], w[1]))
 }
 
+/// The symbol a gene record gives: `Name` (Ensembl's and NCBI's), then `gene_name` (GENCODE's),
+/// then `gene`.
+///
+/// GENCODE writes `gene_name=ENSG00000290826` for a gene that has no symbol, the accession in the
+/// place of one, where Ensembl's own GFF3 leaves `Name` out. Read on all of GENCODE 49 against
+/// Ensembl 115, its release, that is 35,661 of the 78,691 genes in both, and Ensembl has a `Name`
+/// for none of them, while the other 43,030 have the same `gene_name` as `Name`
+/// (`validation/gencode_names.py census`). Taken as it stands the accession would be the gene's
+/// `SYMBOL`, so an accession is not read as a symbol and the gene has none, as in Ensembl's.
+/// Ensembl VEP 116.3's `--gff` reader takes `gene_name` as it stands, and writes the accession as
+/// the `SYMBOL` of those genes: on 26,181 of the 434,069 rows of HG002's chromosome 22 over GENCODE
+/// 49, and on no row is any other `SYMBOL` different from fastVEP's (`validation/gencode_names.py
+/// columns`).
+fn gene_symbol(attrs: &HashMap<String, String>) -> Option<String> {
+    attrs
+        .get("Name")
+        .or_else(|| {
+            attrs
+                .get("gene_name")
+                .filter(|name| !is_ensembl_gene_accession(name))
+        })
+        .or_else(|| attrs.get("gene"))
+        .cloned()
+}
+
+/// Whether `name` is the stable id of an Ensembl gene, which is what GENCODE writes as the
+/// `gene_name` of a gene without a symbol: `ENSG` and eleven digits (`ENSMUSG`, `ENSDARG`
+/// and so on for the other species), with the `.version` a GENCODE `gene_id` carries and the
+/// `_PAR_Y` it gives the Y copy of a pseudoautosomal gene. No gene symbol has that shape.
+fn is_ensembl_gene_accession(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("ENS") else {
+        return false;
+    };
+    // Capital letters, the last of them the `G` of "gene": `G` for human, `MUSG` for mouse.
+    let digits = rest.trim_start_matches(|c: char| c.is_ascii_uppercase());
+    if !rest[..rest.len() - digits.len()].ends_with('G') {
+        return false;
+    }
+    let number = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    if number != 11 {
+        return false;
+    }
+    let mut tail = &digits[number..];
+    if let Some(version) = tail.strip_prefix('.') {
+        let length = version
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(version.len());
+        if length == 0 {
+            return false;
+        }
+        tail = &version[length..];
+    }
+    tail.is_empty() || tail == "_PAR_Y"
+}
+
+/// The symbol source and HGNC id of a gene whose GFF3 gives an `hgnc_id` (GENCODE): `HGNC` and the
+/// accession, as Ensembl's own GFF3 gives them in a description (`[Source:HGNC Symbol;Acc:HGNC:12023]`).
+///
+/// Read on all of GENCODE 49 against Ensembl 115, 41,577 of 41,577 genes with an `hgnc_id` are
+/// `Source:HGNC Symbol` there with the same accession, and no gene without one is. A gene with a
+/// symbol and no `hgnc_id` (1,453: `RFAM` for 1,184, `NCBI gene (formerly Entrezgene)` for 266 and
+/// `miRBase` for 3 in Ensembl's) gets neither, because GENCODE does not say where its symbol is from.
+/// Ensembl VEP 116.3's `--gff` reader sets neither for any gene (none of the 434,069 rows of HG002's
+/// chromosome 22 over GENCODE 49 has a `SYMBOL_SOURCE` or an `HGNC_ID` in its output); this is what
+/// its cache holds (`symbol_origin`).
+fn hgnc_origin(symbol: Option<&str>, hgnc_id: Option<&str>) -> (Option<String>, Option<String>) {
+    match (symbol, hgnc_id) {
+        (Some(_), Some(id)) if id.starts_with("HGNC:") => {
+            (Some("HGNC".to_string()), Some(id.to_string()))
+        }
+        _ => (None, None),
+    }
+}
+
 fn parse_attributes(attr_str: &str) -> HashMap<String, String> {
     let mut attrs = HashMap::new();
     for part in attr_str.split(';') {
@@ -1748,6 +1839,9 @@ struct GffGene {
     gene_id_attr: Option<String>,
     /// The NCBI Gene id of its `Dbxref`, when there is exactly one ([`sole_gene_id_from_dbxref`]).
     entrez_gene_id: Option<String>,
+    /// The `hgnc_id` attribute, which GENCODE writes on a gene that has an HGNC entry
+    /// (`hgnc_id=HGNC:37102`).
+    hgnc_id: Option<String>,
     chromosome: String,
     start: u64,
     end: u64,
@@ -1775,7 +1869,8 @@ impl GffGene {
         }
         let Some((label, accession)) = self.description.as_deref().and_then(described_source)
         else {
-            return (None, None);
+            // GENCODE says it in an attribute and not in a description.
+            return hgnc_origin(self.symbol.as_deref(), self.hgnc_id.as_deref());
         };
         match label {
             "HGNC Symbol" => (
@@ -1801,6 +1896,12 @@ struct GffTranscript {
     parent_gene: String,
     /// The `GeneID` of the record's Dbxref, or its `gene_id`: what the output calls its gene.
     gene_id_attr: Option<String>,
+    /// The `gene_name` the record carries (GENCODE writes it on every transcript as well as on the
+    /// gene), unless it is the gene's accession ([`is_ensembl_gene_accession`]). It names the gene
+    /// of a transcript whose gene record is not in the file.
+    gene_name: Option<String>,
+    /// The `hgnc_id` the record carries, which does the same for the HGNC id.
+    hgnc_id: Option<String>,
     /// The biotype the record states (`biotype`, `transcript_type`, `transcript_biotype`), and
     /// the three things Ensembl VEP guesses one from when it does not ([`transcript_biotype`]).
     biotype: Option<String>,
@@ -2613,6 +2714,129 @@ chr1\tensembl\tCDS\t1050\t1200\t.\t+\t0\tID=CDS:P1;Parent=transcript:TX3";
     fn swapped(block: &str) -> String {
         let l: Vec<&str> = block.lines().collect();
         [l[0], l[3], l[4], l[1], l[2]].join("\n")
+    }
+
+    /// Three genes of GENCODE 46 as the file has them (`fastvep-cli/fixtures/gencode/genes.gff3`):
+    /// OR4F5 with an `hgnc_id`, DDX11L2 with a `gene_name` and none, and a lncRNA whose
+    /// `gene_name` is its own accession.
+    const GENCODE: &str = include_str!("../../fastvep-cli/fixtures/gencode/genes.gff3");
+
+    /// #199: GENCODE names a gene in `gene_name` and gives its HGNC id in `hgnc_id`, where Ensembl
+    /// writes `Name` and describes the source. The symbol was read from `Name` and `gene` only, so
+    /// every GENCODE gene had none: `SYMBOL`, `SYMBOL_SOURCE` and `HGNC_ID` were empty on 1,136,291
+    /// of the 1,168,692 rows of a run over chr21 and chr22 that Ensembl 112's GFF3 names.
+    #[test]
+    fn a_gencode_gene_is_named_by_its_gene_name_and_has_its_hgnc_id() {
+        let transcripts = parse_gff3(GENCODE.as_bytes()).unwrap();
+        let or4f5 = named(&transcripts, "ENST00000641515.2");
+        assert_eq!(or4f5.gene.symbol.as_deref(), Some("OR4F5"));
+        assert_eq!(or4f5.gene.symbol_source.as_deref(), Some("HGNC"));
+        assert_eq!(or4f5.gene.hgnc_id.as_deref(), Some("HGNC:14825"));
+    }
+
+    /// 49 of the 1,616 genes with a symbol on chr1 have no `hgnc_id`, and Ensembl's GFF3 says their
+    /// symbol is from `RFAM` or `NCBI gene` where GENCODE says nothing. The symbol is read and no
+    /// source is made up for it.
+    #[test]
+    fn a_gencode_gene_with_a_name_and_no_hgnc_id_has_a_symbol_and_no_source() {
+        let transcripts = parse_gff3(GENCODE.as_bytes()).unwrap();
+        let ddx11l2 = named(&transcripts, "ENST00000456328.2");
+        assert_eq!(ddx11l2.gene.symbol.as_deref(), Some("DDX11L2"));
+        assert_eq!(ddx11l2.gene.symbol_source, None);
+        assert_eq!(ddx11l2.gene.hgnc_id, None);
+    }
+
+    /// GENCODE writes the accession as `gene_name` of a gene without a symbol: 673 of the 2,289
+    /// genes of chr1, and Ensembl's GFF3 has no `Name` for any of them. It is not a symbol, so the
+    /// gene has none, as it has none in Ensembl's.
+    #[test]
+    fn a_gencode_gene_whose_gene_name_is_its_accession_has_no_symbol() {
+        let transcripts = parse_gff3(GENCODE.as_bytes()).unwrap();
+        let unnamed = named(&transcripts, "ENST00000642116.1");
+        assert_eq!(unnamed.gene.symbol, None);
+        assert_eq!(unnamed.gene.symbol_source, None);
+        assert_eq!(unnamed.gene.hgnc_id, None);
+    }
+
+    /// A file that leaves the gene lines out (a GFF3 cut down to its transcripts) is named by the
+    /// `gene_name` and `hgnc_id` of its transcripts, as Ensembl VEP's `--gff` reader does.
+    #[test]
+    fn a_gencode_transcript_with_no_gene_record_names_its_gene_itself() {
+        let transcripts_only: String = GENCODE
+            .lines()
+            .filter(|l| l.split('\t').nth(2) != Some("gene"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let transcripts = parse_gff3(transcripts_only.as_bytes()).unwrap();
+
+        let or4f5 = named(&transcripts, "ENST00000641515.2");
+        assert_eq!(or4f5.gene.symbol.as_deref(), Some("OR4F5"));
+        assert_eq!(or4f5.gene.symbol_source.as_deref(), Some("HGNC"));
+        assert_eq!(or4f5.gene.hgnc_id.as_deref(), Some("HGNC:14825"));
+        assert_eq!(
+            named(&transcripts, "ENST00000456328.2")
+                .gene
+                .symbol
+                .as_deref(),
+            Some("DDX11L2")
+        );
+        assert_eq!(named(&transcripts, "ENST00000642116.1").gene.symbol, None);
+    }
+
+    /// `Name` is read before `gene_name`, and `gene_name` before `gene`.
+    #[test]
+    fn the_symbol_is_read_from_name_then_gene_name_then_gene() {
+        let attrs = |text: &str| parse_attributes(text);
+        assert_eq!(
+            gene_symbol(&attrs("Name=A;gene_name=B;gene=C")).as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            gene_symbol(&attrs("gene_name=B;gene=C")).as_deref(),
+            Some("B")
+        );
+        assert_eq!(gene_symbol(&attrs("gene=C")).as_deref(), Some("C"));
+        // The accession is no symbol, so the next attribute is read.
+        assert_eq!(
+            gene_symbol(&attrs("gene_name=ENSG00000290826;gene=C")).as_deref(),
+            Some("C")
+        );
+        assert_eq!(gene_symbol(&attrs("gene_name=ENSG00000290826")), None);
+        assert_eq!(gene_symbol(&attrs("ID=x")), None);
+    }
+
+    #[test]
+    fn an_ensembl_gene_accession_is_told_from_a_symbol() {
+        for accession in [
+            "ENSG00000290826",
+            "ENSG00000290826.1",
+            "ENSG00000182378.14_PAR_Y",
+            "ENSMUSG00000064370",
+            "ENSDARG00000099999.2",
+        ] {
+            assert!(is_ensembl_gene_accession(accession), "{accession}");
+        }
+        for symbol in [
+            "",
+            "ENS",
+            "ENSA",             // endosulfine alpha, an HGNC symbol
+            "ENSG",             // no digits
+            "ENSG0000029082",   // ten digits
+            "ENSG000002908261", // twelve
+            "ENSG00000290826.",
+            "ENSG00000290826.1x",
+            "ENSG00000290826_PAR_X",
+            "ENST00000456328.2", // a transcript
+            "ENSE00002234944",   // an exon
+            "ensg00000290826",
+            "DDX11L2",
+            "MIR1302-2HG",
+            "Y_RNA",
+            "U6",
+            "AL627309.1",
+        ] {
+            assert!(!is_ensembl_gene_accession(symbol), "{symbol}");
+        }
     }
 
     /// Ensembl VEP's RefSeq cache writes `EntrezGene` as the symbol source of every gene it has a
