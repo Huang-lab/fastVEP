@@ -198,7 +198,7 @@ fn format_csq_entry_into(
         match *field {
             CsqField::Allele => match vf.allele_label(aa) {
                 Some(label) => escape_csq_str(label, buf),
-                None => escape_csq_str(&aa.allele.to_string(), buf),
+                None => escape_csq_str(aa.allele.as_str(), buf),
             },
             CsqField::Consequence => {
                 for (j, c) in aa.consequences.iter().enumerate() {
@@ -272,9 +272,9 @@ fn format_csq_entry_into(
             // `VariationFeatureOverlapAllele_to_output_hash`, which its rows do not pass through.
             CsqField::RefAllele => {
                 if vf.sv.is_none() {
-                    let reference = vf.ref_allele.to_string();
+                    let reference = vf.ref_allele.as_str();
                     if reference != "-" {
-                        escape_csq_str(&reference, buf);
+                        escape_csq_str(reference, buf);
                     }
                 }
             }
@@ -286,9 +286,9 @@ fn format_csq_entry_into(
                     buf.push('/');
                     escape_csq_str(&vcf.alt, buf);
                 } else {
-                    escape_csq_str(&vf.ref_allele.to_string(), buf);
+                    escape_csq_str(vf.ref_allele.as_str(), buf);
                     buf.push('/');
-                    escape_csq_str(&aa.allele.to_string(), buf);
+                    escape_csq_str(aa.allele.as_str(), buf);
                 }
             }
             CsqField::Distance => {
@@ -2451,7 +2451,7 @@ impl OptionalColumn {
                 .map_or(Cow::Borrowed("-"), Cow::Borrowed),
             // a structural variant's row has no reference allele
             Self::RefAllele if vf.sv.is_some() => Cow::Borrowed("-"),
-            Self::RefAllele => Cow::Owned(vf.ref_allele.to_string()),
+            Self::RefAllele => Cow::Borrowed(vf.ref_allele.as_str()),
             // a structural variant's class comes from the parser
             Self::VariantClass => match &vf.sv {
                 Some(sv) => Cow::Borrowed(sv.class.so_term()),
@@ -3219,166 +3219,6 @@ pub fn format_json(vf: &VariationFeature, sa_only: bool) -> serde_json::Value {
     }
 
     // Gene-level annotations
-    if !vf.gene_annotations.is_empty() {
-        let mut genes_map = serde_json::Map::new();
-        for ga in &vf.gene_annotations {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&ga.json_string) {
-                genes_map
-                    .entry(ga.gene_symbol.clone())
-                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
-                    .as_object_mut()
-                    .map(|obj| obj.insert(ga.json_key.clone(), val));
-            }
-        }
-        if !genes_map.is_empty() {
-            obj.insert("genes".into(), serde_json::Value::Object(genes_map));
-        }
-    }
-
-    serde_json::Value::Object(obj)
-}
-
-/// Format a variant as Nirvana-style structured JSON.
-///
-/// This is a richer format with nested sections:
-/// - `position`: chromosome, position coordinates
-/// - `variants`: array of per-allele annotations with supplementary data
-/// - `genes`: gene-level annotations keyed by symbol
-pub fn format_nirvana_json(vf: &VariationFeature) -> serde_json::Value {
-    let mut obj = serde_json::Map::new();
-
-    // Position section
-    obj.insert(
-        "chromosome".into(),
-        serde_json::Value::String(vf.position.chromosome.clone()),
-    );
-    obj.insert(
-        "position".into(),
-        serde_json::Value::Number(vf.position.start.into()),
-    );
-    obj.insert(
-        "end".into(),
-        serde_json::Value::Number(vf.position.end.into()),
-    );
-
-    let ref_str = vf.ref_allele.to_string();
-    obj.insert("refAllele".into(), serde_json::Value::String(ref_str));
-
-    let alt_strs: Vec<serde_json::Value> = vf
-        .alt_alleles
-        .iter()
-        .map(|a| serde_json::Value::String(a.to_string()))
-        .collect();
-    obj.insert("altAlleles".into(), serde_json::Value::Array(alt_strs));
-
-    if vf.variant_type != fastvep_core::VariantType::Unknown {
-        obj.insert(
-            "variantType".into(),
-            serde_json::Value::String(format!("{:?}", vf.variant_type)),
-        );
-    }
-
-    // Variants section: one per alt allele with all transcript consequences
-    let mut variants = Vec::new();
-    for alt in &vf.alt_alleles {
-        let alt_str = alt.to_string();
-        let mut var_obj = serde_json::Map::new();
-        var_obj.insert(
-            "altAllele".into(),
-            serde_json::Value::String(alt_str.clone()),
-        );
-
-        // Collect transcript consequences for this allele
-        let mut transcripts = Vec::new();
-        for tv in &vf.transcript_variations {
-            for aa in &tv.allele_annotations {
-                if aa.allele.to_string() == alt_str {
-                    let mut tc = serde_json::Map::new();
-                    tc.insert(
-                        "transcriptId".into(),
-                        serde_json::Value::String(tv.transcript_id.to_string()),
-                    );
-                    tc.insert(
-                        "geneId".into(),
-                        serde_json::Value::String(tv.gene_id.to_string()),
-                    );
-                    if let Some(ref sym) = tv.gene_symbol {
-                        tc.insert(
-                            "geneSymbol".into(),
-                            serde_json::Value::String(sym.to_string()),
-                        );
-                    }
-                    tc.insert(
-                        "biotype".into(),
-                        serde_json::Value::String(tv.biotype.to_string()),
-                    );
-                    tc.insert(
-                        "consequences".into(),
-                        serde_json::Value::Array(
-                            aa.consequences
-                                .iter()
-                                .map(|c| serde_json::Value::String(c.so_term().to_string()))
-                                .collect(),
-                        ),
-                    );
-                    tc.insert(
-                        "impact".into(),
-                        serde_json::Value::String(aa.impact.as_str().to_string()),
-                    );
-                    if tv.canonical {
-                        tc.insert("isCanonical".into(), serde_json::Value::Bool(true));
-                    }
-                    if let Some(ref ms) = tv.mane_select {
-                        tc.insert("maneSelect".into(), serde_json::Value::String(ms.clone()));
-                    }
-                    if let Some(ref mpc) = tv.mane_plus_clinical {
-                        tc.insert(
-                            "manePlusClinical".into(),
-                            serde_json::Value::String(mpc.clone()),
-                        );
-                    }
-                    if let Some(t) = tv.tsl {
-                        tc.insert("tsl".into(), serde_json::Value::Number(t.into()));
-                    }
-                    if let Some(ref a) = tv.appris {
-                        tc.insert("appris".into(), serde_json::Value::String(a.clone()));
-                    }
-                    if let Some(ref c) = tv.ccds {
-                        tc.insert("ccds".into(), serde_json::Value::String(c.clone()));
-                    }
-                    if tv.gencode_primary {
-                        tc.insert("isGencodePrimary".into(), serde_json::Value::Bool(true));
-                    }
-                    if let Some(ref pid) = tv.protein_id {
-                        tc.insert("proteinId".into(), serde_json::Value::String(pid.clone()));
-                    }
-                    if let Some(ref h) = aa.hgvsg {
-                        tc.insert("hgvsg".into(), serde_json::Value::String(h.clone()));
-                    }
-                    if let Some(ref h) = aa.hgvsc {
-                        tc.insert("hgvsc".into(), serde_json::Value::String(h.clone()));
-                    }
-                    if let Some(ref h) = aa.hgvsp {
-                        tc.insert("hgvsp".into(), serde_json::Value::String(h.clone()));
-                    }
-
-                    // Per-allele supplementary annotations
-                    for (key, json_str) in &aa.supplementary {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
-                            tc.insert(key.clone(), val);
-                        }
-                    }
-
-                    transcripts.push(serde_json::Value::Object(tc));
-                }
-            }
-        }
-        var_obj.insert("transcripts".into(), serde_json::Value::Array(transcripts));
-        variants.push(serde_json::Value::Object(var_obj));
-    }
-    obj.insert("variants".into(), serde_json::Value::Array(variants));
-
-    // Gene annotations
     if !vf.gene_annotations.is_empty() {
         let mut genes_map = serde_json::Map::new();
         for ga in &vf.gene_annotations {

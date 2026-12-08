@@ -265,10 +265,10 @@ impl VariationFeature {
     }
 
     /// The text of the `Allele` column: the label of a structural variant's allele, else the allele.
-    pub fn allele_text(&self, row: &AlleleAnnotation) -> std::borrow::Cow<'_, str> {
+    pub fn allele_text<'a>(&'a self, row: &'a AlleleAnnotation) -> std::borrow::Cow<'a, str> {
         match self.allele_label(row) {
             Some(label) => std::borrow::Cow::Borrowed(label),
-            None => std::borrow::Cow::Owned(row.allele.to_string()),
+            None => std::borrow::Cow::Borrowed(row.allele.as_str()),
         }
     }
 }

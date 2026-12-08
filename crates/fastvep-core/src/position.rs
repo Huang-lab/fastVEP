@@ -127,6 +127,21 @@ impl Allele {
         }
     }
 
+    /// The text of the allele as `Display` writes it, borrowed: `-` for a deletion, `*` for a missing
+    /// allele, a symbolic allele as it was written, and the bases otherwise (`?` for bases that are
+    /// not UTF-8).
+    ///
+    /// A key or a column that is read once per (variant x transcript x allele) is looked up or
+    /// written from this rather than from `to_string()`, which builds a `String` per row.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Allele::Sequence(bases) => std::str::from_utf8(bases).unwrap_or("?"),
+            Allele::Deletion => "-",
+            Allele::Missing => "*",
+            Allele::Symbolic(s) => s,
+        }
+    }
+
     /// Returns true if this is a symbolic allele (e.g., `<DEL>`, `<DUP>`).
     pub fn is_symbolic(&self) -> bool {
         matches!(self, Allele::Symbolic(_))
@@ -188,14 +203,7 @@ impl Allele {
 
 impl std::fmt::Display for Allele {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Allele::Sequence(bases) => {
-                write!(f, "{}", std::str::from_utf8(bases).unwrap_or("?"))
-            }
-            Allele::Deletion => write!(f, "-"),
-            Allele::Missing => write!(f, "*"),
-            Allele::Symbolic(s) => write!(f, "{}", s),
-        }
+        f.write_str(self.as_str())
     }
 }
 

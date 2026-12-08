@@ -366,7 +366,7 @@ fn annotate_variant(ctx: &AnnotationContext<'_>, vf: &mut VariationFeature, know
             // Populate existing_variation on intergenic annotations too
             for tv in &mut vf.transcript_variations {
                 for aa in &mut tv.allele_annotations {
-                    if let Some(matches) = matched_by_allele.get(&aa.allele.to_string()) {
+                    if let Some(matches) = matched_by_allele.get(aa.allele.as_str()) {
                         aa.existing_variation = matches.iter().map(|m| m.name.clone()).collect();
                     }
                 }
@@ -594,7 +594,7 @@ fn annotate_variant(ctx: &AnnotationContext<'_>, vf: &mut VariationFeature, know
                                     Vec::new()
                                 } else {
                                     matched_by_allele
-                                        .get(&ac.allele.to_string())
+                                        .get(ac.allele.as_str())
                                         .map(|matches| {
                                             matches.iter().map(|m| m.name.clone()).collect()
                                         })
@@ -914,7 +914,7 @@ fn annotate_variant(ctx: &AnnotationContext<'_>, vf: &mut VariationFeature, know
         );
         for tv in &mut vf.transcript_variations {
             for aa in &mut tv.allele_annotations {
-                if let Some(results) = allele_results.get(&aa.allele.to_string()) {
+                if let Some(results) = allele_results.get(aa.allele.as_str()) {
                     aa.supplementary.extend(results.iter().cloned());
                 }
             }
@@ -924,10 +924,12 @@ fn annotate_variant(ctx: &AnnotationContext<'_>, vf: &mut VariationFeature, know
     // Gene-level annotation pass (OMIM, gnomAD gene constraints, etc.)
     if !gene_providers.is_empty() {
         use fastvep_cache::annotation::GeneAnnotationProvider;
-        let mut seen_genes = std::collections::HashSet::new();
+        // Borrowed from the rows: a `String` per row, to find out that its gene was met, is a
+        // `String` per transcript of the window.
+        let mut seen_genes: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for tv in &vf.transcript_variations {
             if let Some(gene_sym) = tv.gene_symbol.as_deref() {
-                if seen_genes.insert(gene_sym.to_string()) {
+                if seen_genes.insert(gene_sym) {
                     for gp in gene_providers {
                         if let Ok(Some(json)) = gp.annotate_gene(gene_sym) {
                             vf.gene_annotations.push(fastvep_core::GeneAnnotation {

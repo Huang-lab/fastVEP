@@ -895,7 +895,7 @@ impl AnnotationContext {
                 );
                 for tv in &mut vf.transcript_variations {
                     for aa in &mut tv.allele_annotations {
-                        if let Some(results) = allele_results.get(&aa.allele.to_string()) {
+                        if let Some(results) = allele_results.get(aa.allele.as_str()) {
                             aa.supplementary.extend(results.iter().cloned());
                         }
                     }
@@ -905,10 +905,13 @@ impl AnnotationContext {
             // Gene-level annotation pass (OMIM, gnomAD gene constraints, etc.)
             if !self.gene_providers.is_empty() {
                 use fastvep_cache::annotation::GeneAnnotationProvider;
-                let mut seen_genes = std::collections::HashSet::new();
+                // Borrowed from the rows: a `String` per row, to find out that its gene was met, is a
+                // `String` per transcript of the window.
+                let mut seen_genes: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
                 for tv in &vf.transcript_variations {
                     if let Some(gene_sym) = tv.gene_symbol.as_deref() {
-                        if seen_genes.insert(gene_sym.to_string()) {
+                        if seen_genes.insert(gene_sym) {
                             for gp in &self.gene_providers {
                                 if let Ok(Some(json)) = gp.annotate_gene(gene_sym) {
                                     vf.gene_annotations.push(fastvep_core::GeneAnnotation {
@@ -1332,9 +1335,19 @@ pub fn supplementary_for_alleles(
     let sa_queries = vf.query_alleles();
     let mut allele_results: std::collections::HashMap<String, Vec<(String, String)>> =
         std::collections::HashMap::new();
+    // The alleles already asked about, compared as alleles: a record has one to a few, and a window
+    // of `--distance 500000` puts hundreds of transcript rows under them, so printing each row's
+    // allele to find out that it is one of those few built a `String` per row to throw it away.
+    let mut asked: Vec<&Allele> = Vec::new();
     for tv in &vf.transcript_variations {
         for aa in &tv.allele_annotations {
+            if asked.contains(&&aa.allele) {
+                continue;
+            }
+            asked.push(&aa.allele);
             let allele_key = aa.allele.to_string();
+            // Two alleles can print alike without comparing equal (any base string that is not
+            // UTF-8 prints as `?`), and the answers are keyed by what they print.
             if allele_results.contains_key(&allele_key) {
                 continue;
             }
