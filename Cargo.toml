@@ -36,7 +36,6 @@ fastvep-classification = { path = "crates/fastvep-classification" }
 
 # External crates
 anyhow = "1"
-thiserror = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }

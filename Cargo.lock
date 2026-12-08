@@ -410,8 +410,6 @@ dependencies = [
  "noodles-csi",
  "noodles-tabix",
  "rayon",
- "serde",
- "serde_json",
  "tempfile",
  "zstd",
 ]
@@ -465,7 +463,6 @@ version = "0.6.2"
 dependencies = [
  "fastvep-core",
  "fastvep-genome",
- "log",
 ]
 
 [[package]]
@@ -473,7 +470,6 @@ name = "fastvep-core"
 version = "0.6.2"
 dependencies = [
  "serde",
- "thiserror",
 ]
 
 [[package]]
@@ -481,7 +477,6 @@ name = "fastvep-filter"
 version = "0.6.2"
 dependencies = [
  "anyhow",
- "fastvep-core",
 ]
 
 [[package]]
@@ -542,15 +537,11 @@ dependencies = [
  "axum",
  "clap",
  "fastvep-annotate",
- "fastvep-cache",
  "fastvep-classification",
- "fastvep-core",
  "fastvep-io",
  "fastvep-sa",
- "rayon",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "tower",
  "tower-http",

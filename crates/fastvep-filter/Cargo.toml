@@ -6,7 +6,6 @@ license.workspace = true
 description = "Expression-based variant filter engine for fastVEP (filter_vep-compatible)"
 
 [dependencies]
-fastvep-core = { workspace = true }
 anyhow = { workspace = true }
 
 [lints]
