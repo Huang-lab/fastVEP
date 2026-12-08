@@ -1887,7 +1887,6 @@ impl GffGene {
 }
 
 #[derive(Debug)]
-#[allow(dead_code)]
 struct GffTranscript {
     /// What exons and CDS records name as their parent: the record's ID, prefix and all.
     id: String,
@@ -1951,7 +1950,6 @@ struct GffExon {
 }
 
 #[derive(Debug)]
-#[allow(dead_code)]
 struct GffCds {
     parent_transcript: String,
     protein_id: String,

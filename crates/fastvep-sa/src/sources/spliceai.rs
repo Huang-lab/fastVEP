@@ -185,6 +185,7 @@ struct SpliceAiRow {
 ///
 /// SpliceAI INFO field format:
 /// `SpliceAI=A|GENE|DS_AG|DS_AL|DS_DG|DS_DL|DP_AG|DP_AL|DP_DG|DP_DL`
+#[cfg(test)]
 pub fn parse_spliceai_vcf<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,

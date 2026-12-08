@@ -29,14 +29,6 @@ impl VariantType {
     pub fn is_structural(self) -> bool {
         matches!(self, Self::Structural)
     }
-
-    /// Returns true for small variant types handled by the standard pipeline.
-    pub fn is_small(self) -> bool {
-        matches!(
-            self,
-            Self::Snv | Self::Insertion | Self::Deletion | Self::Indel | Self::Mnv
-        )
-    }
 }
 
 /// Strand orientation of a genomic feature.
@@ -47,14 +39,6 @@ pub enum Strand {
 }
 
 impl Strand {
-    pub fn from_int(val: i8) -> Self {
-        if val >= 0 {
-            Strand::Forward
-        } else {
-            Strand::Reverse
-        }
-    }
-
     pub fn as_int(self) -> i8 {
         match self {
             Strand::Forward => 1,
@@ -258,9 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn test_strand_round_trip() {
-        assert_eq!(Strand::from_int(1), Strand::Forward);
-        assert_eq!(Strand::from_int(-1), Strand::Reverse);
+    fn test_strand_as_int() {
         assert_eq!(Strand::Forward.as_int(), 1);
         assert_eq!(Strand::Reverse.as_int(), -1);
     }

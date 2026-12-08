@@ -193,16 +193,6 @@ impl CodonTable {
         };
         starts.contains(&&upper)
     }
-
-    /// Check if a codon is the standard start codon (ATG).
-    pub fn is_start(codon: &[u8; 3]) -> bool {
-        let upper = [
-            codon[0].to_ascii_uppercase(),
-            codon[1].to_ascii_uppercase(),
-            codon[2].to_ascii_uppercase(),
-        ];
-        upper == *b"ATG"
-    }
 }
 
 impl Default for CodonTable {
@@ -245,33 +235,6 @@ pub fn aa_one_to_three(aa: u8) -> &'static str {
         b'X' => "Xaa",
         _ => "???",
     }
-}
-
-/// Format a ref/alt codon pair with changed bases UPPERCASE, unchanged lowercase.
-/// Matches VEP convention: e.g., GCA/GAA → "gCa/gAa"
-pub fn format_codon_change(ref_codon: &[u8; 3], alt_codon: &[u8; 3]) -> (String, String) {
-    format_codon_window(ref_codon, alt_codon)
-}
-
-/// Same convention as [`format_codon_change`], but over an arbitrary-length
-/// window. A multi-nucleotide substitution can straddle a codon boundary, in
-/// which case the affected window is two or three codons wide and VEP reports
-/// the whole window (e.g. `tcC/tcT` becomes `tcCAg/tcTGg` when the change runs
-/// past the codon edge).
-pub fn format_codon_window(ref_window: &[u8], alt_window: &[u8]) -> (String, String) {
-    let n = ref_window.len().min(alt_window.len());
-    let mut ref_display = String::with_capacity(n);
-    let mut alt_display = String::with_capacity(n);
-    for i in 0..n {
-        if !ref_window[i].eq_ignore_ascii_case(&alt_window[i]) {
-            ref_display.push((ref_window[i] as char).to_ascii_uppercase());
-            alt_display.push((alt_window[i] as char).to_ascii_uppercase());
-        } else {
-            ref_display.push((ref_window[i] as char).to_ascii_lowercase());
-            alt_display.push((alt_window[i] as char).to_ascii_lowercase());
-        }
-    }
-    (ref_display, alt_display)
 }
 
 /// Compute the reverse complement of a DNA sequence.
@@ -414,36 +377,11 @@ mod tests {
     }
 
     #[test]
-    fn test_format_codon_change() {
-        // GCA -> GAA: position 1 changes (C->A)
-        let (r, a) = format_codon_change(b"GCA", b"GAA");
-        assert_eq!(r, "gCa");
-        assert_eq!(a, "gAa");
-
-        // ATG -> GTG: position 0 changes (A->G)
-        let (r, a) = format_codon_change(b"ATG", b"GTG");
-        assert_eq!(r, "Atg");
-        assert_eq!(a, "Gtg");
-
-        // GCT -> GCC: position 2 changes (T->C)
-        let (r, a) = format_codon_change(b"GCT", b"GCC");
-        assert_eq!(r, "gcT");
-        assert_eq!(a, "gcC");
-
-        // All positions change
-        let (r, a) = format_codon_change(b"AAA", b"TTT");
-        assert_eq!(r, "AAA");
-        assert_eq!(a, "TTT");
-    }
-
-    #[test]
-    fn test_is_stop_and_start() {
+    fn test_is_stop() {
         let table = CodonTable::standard();
         assert!(table.is_stop(b"TAA"));
         assert!(table.is_stop(b"TAG"));
         assert!(table.is_stop(b"TGA"));
         assert!(!table.is_stop(b"ATG"));
-        assert!(CodonTable::is_start(b"ATG"));
-        assert!(!CodonTable::is_start(b"TTT"));
     }
 }

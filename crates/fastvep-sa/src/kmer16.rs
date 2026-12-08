@@ -3,6 +3,7 @@
 //! For variants where ref+alt exceeds 4 bases (the Var32 limit), we pack
 //! the allele sequences into a vector of u32 words at 16 bases per word.
 
+#[cfg(test)]
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -154,10 +155,14 @@ pub fn encode_var(ref_allele: &[u8], alt_allele: &[u8]) -> Option<Vec<u32>> {
 
 /// Decode a kmer16 sequence vector back to (ref_allele, alt_allele).
 ///
+/// The reference decoder of [`encode_var`]'s packing, which the tests round-trip against: a reader
+/// compares the packed words and never decodes them.
+///
 /// Returns `Err` if the sequence is malformed or claims a length that
 /// exceeds the bases packed into its trailing words. Earlier revisions
 /// silently returned empty vectors here, which produced false-negative
 /// lookups against malformed chunks instead of surfacing the corruption.
+#[cfg(test)]
 pub fn decode_var(sequence: &[u32]) -> Result<(Vec<u8>, Vec<u8>)> {
     if sequence.len() < 2 {
         anyhow::bail!("kmer16 sequence too short: need ref_len/alt_len header");

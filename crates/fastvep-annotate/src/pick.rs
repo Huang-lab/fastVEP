@@ -163,7 +163,8 @@ pub struct PickPlan<'a> {
 }
 
 impl<'a> PickPlan<'a> {
-    /// A plan equivalent to the `--pick` fastVEP has always had.
+    /// The plan of a plain `--pick`: one row per variant, the others deleted.
+    #[cfg(test)]
     pub fn reduce_per_variant(order: &'a [PickCriterion]) -> Self {
         Self {
             scope: PickScope::Variant,
@@ -581,11 +582,10 @@ pub fn pick_winners<R: PickRow>(rows: &[R], plan: &PickPlan<'_>) -> Vec<(usize, 
 
 /// Index of the best row carrying a real transcript.
 ///
-/// `pick_best_transcript_idx_with` scores whatever it is given, and `"-"` sorts
-/// before every real transcript ID in the final tie-break - so at a site
-/// holding both a scaffold and a transcript, an order whose listed criteria all
-/// tie would pick the scaffold, and a reducing pick would then delete the real
-/// annotation. `--pick-order mane_select` is enough to produce that tie.
+/// Scoring every row would let `"-"` sort before every real transcript ID in the final tie-break, so
+/// at a site holding both a scaffold and a transcript, an order whose listed criteria all tie would
+/// pick the scaffold, and a reducing pick would then delete the real annotation.
+/// `--pick-order mane_select` is enough to produce that tie.
 fn best_real_transcript_idx<R: PickRow>(rows: &[R], order: &[PickCriterion]) -> Option<usize> {
     (0..rows.len())
         .filter(|&i| !rows[i].is_featureless())
@@ -705,29 +705,13 @@ fn retain_winners(tvs: &mut Vec<TranscriptVariation>, winners: &[(usize, usize)]
     *tvs = out;
 }
 
-/// Index of the best transcript variation under the given `--pick-order`
-/// hierarchy, with transcript_id alphabetical order as a final deterministic
-/// tie-breaker.
-///
-/// Criteria omitted from `order` are not consulted at all, which is what lets
-/// a caller drop a tier rather than only reorder it.
-pub fn pick_best_transcript_idx_with<R: PickRow>(
-    rows: &[R],
-    order: &[PickCriterion],
-) -> Option<usize> {
-    (0..rows.len()).min_by(|&a, &b| {
-        pick_key_with(&rows[a], order, None).cmp(&pick_key_with(&rows[b], order, None))
-    })
-}
-
 /// Index of the best transcript variation under VEP's default `--pick_order`.
 ///
-/// The production path resolves the order from `--pick-order` and calls
-/// [`pick_best_transcript_idx_with`] directly; this is the tests' shorthand for
-/// "what a default run does", which is the property most of them assert.
+/// The shorthand for "what a default run does", which is the property most of the tests assert; it
+/// goes through [`best_real_transcript_idx`], the function a run uses, so that they test that one.
 #[cfg(test)]
 fn pick_best_transcript_idx(tvs: &[TranscriptVariation]) -> Option<usize> {
-    pick_best_transcript_idx_with(tvs, DEFAULT_PICK_ORDER)
+    best_real_transcript_idx(tvs, DEFAULT_PICK_ORDER)
 }
 
 /// Score one transcript on one criterion. Lower is better, uniformly, so the
@@ -1676,7 +1660,7 @@ mod pick_tests {
             ),
         ];
         let order = parse_pick_order("rank,mane_select,canonical").unwrap();
-        assert_eq!(pick_best_transcript_idx_with(&tvs, &order), Some(0));
+        assert_eq!(best_real_transcript_idx(&tvs, &order), Some(0));
     }
 
     #[test]
@@ -1708,7 +1692,7 @@ mod pick_tests {
             ),
         ];
         let order = parse_pick_order("rank,mane_select,canonical").unwrap();
-        assert_eq!(pick_best_transcript_idx_with(&tvs, &order), Some(1));
+        assert_eq!(best_real_transcript_idx(&tvs, &order), Some(1));
     }
 
     #[test]
@@ -1752,9 +1736,9 @@ mod pick_tests {
         // transcript-ID tie-break, which is TX_A anyway - so use ccds to show
         // an omitted criterion really is ignored.
         let order = parse_pick_order("rank").unwrap();
-        assert_eq!(pick_best_transcript_idx_with(&tvs, &order), Some(0));
+        assert_eq!(best_real_transcript_idx(&tvs, &order), Some(0));
         let order = parse_pick_order("canonical,rank").unwrap();
-        assert_eq!(pick_best_transcript_idx_with(&tvs, &order), Some(0));
+        assert_eq!(best_real_transcript_idx(&tvs, &order), Some(0));
     }
 
     #[test]

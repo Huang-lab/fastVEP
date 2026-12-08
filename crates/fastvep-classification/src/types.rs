@@ -209,15 +209,4 @@ impl EvidenceCounts {
         }
         counts
     }
-
-    pub fn has_pathogenic(&self) -> bool {
-        self.pathogenic_very_strong > 0
-            || self.pathogenic_strong > 0
-            || self.pathogenic_moderate > 0
-            || self.pathogenic_supporting > 0
-    }
-
-    pub fn has_benign(&self) -> bool {
-        self.benign_standalone > 0 || self.benign_strong > 0 || self.benign_supporting > 0
-    }
 }

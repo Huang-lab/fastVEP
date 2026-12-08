@@ -184,9 +184,6 @@ pub struct ClinvarData {
     pub significance: Option<Vec<String>>,
     #[serde(rename = "reviewStatus")]
     pub review_status: Option<String>,
-    pub phenotypes: Option<Vec<String>>,
-    #[serde(rename = "variantClass")]
-    pub variant_class: Option<String>,
     /// ClinVar-distributed population allele frequencies (ExAC / 1000G / ESP).
     /// Absent in caches built before these were emitted → `None`.
     #[serde(rename = "afExac")]
@@ -383,8 +380,6 @@ pub struct GnomadGeneData {
     pub loeuf: Option<f64>,
     #[serde(rename = "misZ")]
     pub mis_z: Option<f64>,
-    #[serde(rename = "synZ")]
-    pub syn_z: Option<f64>,
 }
 
 /// A gene's disease annotation: the phenotype strings of the `omim` gene database.

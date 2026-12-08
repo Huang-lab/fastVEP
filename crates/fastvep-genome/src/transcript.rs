@@ -365,16 +365,6 @@ impl Transcript {
         })
     }
 
-    /// Total number of exons.
-    pub fn exon_count(&self) -> usize {
-        self.exons.len()
-    }
-
-    /// Total number of introns (exons - 1, minimum 0).
-    pub fn intron_count(&self) -> usize {
-        self.exons.len().saturating_sub(1)
-    }
-
     /// Get the cDNA length (sum of exon lengths).
     pub fn cdna_length(&self) -> u64 {
         self.exons.iter().map(|e| e.end - e.start + 1).sum()
@@ -1257,13 +1247,6 @@ mod tests {
         }
         assert_eq!(tr.escapes_nmd(1252), Some(false));
         assert_eq!(tr.escapes_nmd(1253), Some(true));
-    }
-
-    #[test]
-    fn test_exon_count() {
-        let tr = make_test_transcript();
-        assert_eq!(tr.exon_count(), 3);
-        assert_eq!(tr.intron_count(), 2);
     }
 
     #[test]

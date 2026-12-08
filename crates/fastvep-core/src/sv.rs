@@ -113,12 +113,6 @@ impl SvClass {
         matches!(self, Self::ChromosomeBreakpoint)
     }
 
-    /// The `decrease_length` flag of `_bvf_preds`, which `feature_truncation` is gated on: a deletion,
-    /// or a breakpoint.
-    pub const fn decreases_length(self) -> bool {
-        self.is_deletion() || self.is_breakpoint()
-    }
-
     /// Ensembl's `get_SO_term` (`modules/Bio/EnsEMBL/VEP/Parser.pm`): the class of the type a record
     /// gives, which is its `ALT` (the alleles joined with `/`) or, where the `ALT` does not start
     /// with a known type, its `SVTYPE`. `Err` carries the abbreviation VEP names in its warning
@@ -605,7 +599,7 @@ mod tests {
             Line1Deletion,
             SvaDeletion,
         ] {
-            assert!(c.is_deletion() && c.decreases_length() && !c.is_insertion());
+            assert!(c.is_deletion() && !c.is_insertion());
         }
         for c in [
             Insertion,
@@ -618,15 +612,15 @@ mod tests {
             TandemDuplication,
             TandemRepeat,
         ] {
-            assert!(c.is_insertion() && !c.is_deletion() && !c.decreases_length());
+            assert!(c.is_insertion() && !c.is_deletion());
         }
         // a copy number gain is a duplication or a tandem repeat, and an insertion is not one
         assert!(Duplication.is_copy_number_gain() && TandemRepeat.is_copy_number_gain());
         assert!(!Insertion.is_copy_number_gain() && !AluInsertion.is_copy_number_gain());
-        // a breakpoint shortens, and a bare copy number variation or inversion does neither
-        assert!(ChromosomeBreakpoint.decreases_length() && !ChromosomeBreakpoint.is_deletion());
+        // a breakpoint is neither, and neither is a bare copy number variation or an inversion
+        assert!(ChromosomeBreakpoint.is_breakpoint() && !ChromosomeBreakpoint.is_deletion());
         for c in [CopyNumberVariation, Inversion] {
-            assert!(!c.decreases_length() && !c.is_insertion() && !c.is_deletion());
+            assert!(!c.is_insertion() && !c.is_deletion());
         }
     }
 

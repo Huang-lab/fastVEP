@@ -511,6 +511,7 @@ fn parse_info_id(line: &str) -> Option<&str> {
 ///
 /// Collects all records into memory and sorts. For genome-scale VCFs use
 /// `iter_gnomad_vcf` instead, which streams one block at a time.
+#[cfg(test)]
 pub fn parse_gnomad_vcf<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,

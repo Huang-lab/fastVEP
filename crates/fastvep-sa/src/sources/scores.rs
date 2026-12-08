@@ -130,6 +130,7 @@ impl<R: BufRead> Iterator for ScoreTsvIter<'_, R> {
 ///
 /// Loads all records into memory — suitable for tests and small inputs.
 /// For genome-wide sources use `iter_score_tsv` via the pipeline instead.
+#[cfg(test)]
 pub fn parse_score_tsv<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,
@@ -241,6 +242,7 @@ impl<R: BufRead> Iterator for WigFixIter<'_, R> {
 ///
 /// Loads all records into memory — suitable for tests and small inputs.
 /// For genome-wide builds use `iter_wigfix` via the pipeline instead.
+#[cfg(test)]
 pub fn parse_wigfix<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,

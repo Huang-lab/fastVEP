@@ -762,7 +762,9 @@ impl VariationTabixReader {
         Ok(index)
     }
 
-    /// Parse a single tab-separated line from the variation cache.
+    /// Parse a single tab-separated line from the variation cache; the tests' way in, a run reads
+    /// lines through the layout of a file's index.
+    #[cfg(test)]
     pub fn parse_line(&self, line: &str) -> Result<VariationCacheRecord> {
         self.layout.parse(line)
     }
@@ -1169,19 +1171,6 @@ pub fn existing_variation_rank(name: &str, somatic: bool) -> (bool, u8) {
     (somatic, rank)
 }
 
-/// Parse a VEP frequency string like "A:0.001,G:0.999" into allele-frequency pairs.
-pub fn parse_freq_string(freq_str: &str) -> Vec<(String, f64)> {
-    let mut result = Vec::new();
-    for pair in freq_str.split(',') {
-        if let Some((allele, freq_s)) = pair.split_once(':') {
-            if let Ok(freq) = freq_s.parse::<f64>() {
-                result.push((allele.to_string(), freq));
-            }
-        }
-    }
-    result
-}
-
 /// Extract the frequency for a specific allele from a population's frequency string.
 ///
 /// Given a freq string like "A:0.001,G:0.999" and allele "A", returns Some(0.001).
@@ -1487,18 +1476,6 @@ mod tests {
             .iter()
             .map(|m| (m.alt_index, m.record_allele.as_str()))
             .collect()
-    }
-
-    #[test]
-    fn test_parse_freq_string() {
-        let freqs = parse_freq_string("A:0.001,G:0.999");
-        assert_eq!(freqs.len(), 2);
-        assert_eq!(freqs[0], ("A".to_string(), 0.001));
-        assert_eq!(freqs[1], ("G".to_string(), 0.999));
-
-        // Empty/dot
-        let freqs = parse_freq_string("");
-        assert!(freqs.is_empty());
     }
 
     #[test]

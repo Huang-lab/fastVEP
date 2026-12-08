@@ -176,7 +176,6 @@ mod tests {
             pli: Some(1.0),
             loeuf: Some(0.03),
             mis_z: Some(2.5),
-            syn_z: Some(0.5),
         });
         // Confirmed-absent gnomAD record (AC=0, AF=0) → PM2_Supporting fires.
         // Pre-fix the test relied on PM2 firing when gnomAD was None, which
@@ -209,7 +208,6 @@ mod tests {
             pli: Some(1.0),
             loeuf: Some(0.03),
             mis_z: Some(2.5),
-            syn_z: Some(0.5),
         });
         input.revel = Some(RevelData { score: Some(0.95) });
         // Confirmed-absent gnomAD record so PM2_Supporting fires.

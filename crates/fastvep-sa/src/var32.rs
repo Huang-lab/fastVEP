@@ -147,18 +147,6 @@ pub fn positional_key(within_chunk_pos: u32) -> u32 {
     (within_chunk_pos & 0xF_FFFF) << 12
 }
 
-/// Extract the within-chunk position from a genomic position.
-#[inline]
-pub fn chunk_position(genomic_pos: u32) -> u32 {
-    genomic_pos & ((1 << CHUNK_BITS) - 1)
-}
-
-/// Extract the chunk ID from a genomic position.
-#[inline]
-pub fn chunk_id(genomic_pos: u32) -> u32 {
-    genomic_pos >> CHUNK_BITS
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,7 +154,7 @@ mod tests {
     #[test]
     fn test_snv_round_trip() {
         // A>G at position 12345
-        let pos = chunk_position(12345);
+        let pos = 12345 & ((1 << CHUNK_BITS) - 1);
         let encoded = encode(pos, b"A", b"G").unwrap();
         let (dec_pos, dec_ref, dec_alt) = decode(encoded);
         assert_eq!(dec_pos, pos);
@@ -280,16 +268,5 @@ mod tests {
                                                            // Valid ACGT (mixed case) still works.
         assert!(encode(0, b"a", b"G").is_some());
         assert!(encode(0, b"Ac", b"gT").is_some());
-    }
-
-    #[test]
-    fn test_chunk_id_and_position() {
-        let genomic = 1_500_000u32;
-        let cid = chunk_id(genomic);
-        let cpos = chunk_position(genomic);
-        assert_eq!(cid, 1); // 1_500_000 >> 20 = 1
-        assert_eq!(cpos, 1_500_000 & 0xF_FFFF);
-        // Reconstruct
-        assert_eq!((cid << CHUNK_BITS) | cpos, genomic);
     }
 }

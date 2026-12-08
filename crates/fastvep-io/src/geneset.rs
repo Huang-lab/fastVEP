@@ -21,9 +21,11 @@ pub struct GeneSet {
 }
 
 impl GeneSet {
-    /// Build a `GeneSet` from an iterator of identifier strings.
+    /// Build a `GeneSet` from an iterator of identifier strings; the tests' shorthand, a run reads
+    /// its panel with [`Self::from_file`].
     // Inherent constructor taking `IntoIterator<Item = impl AsRef<str>>`, which
     // `std::iter::FromIterator` cannot express without a concrete item type.
+    #[cfg(test)]
     #[allow(clippy::should_implement_trait)]
     pub fn from_iter<I, S>(iter: I) -> Self
     where

@@ -684,6 +684,7 @@ pub const DEFAULT_CSQ_FIELDS: &[&str] = &[
 /// it widens every record of every run for a flag almost nobody passes, and it
 /// tells a reader nothing about whether a pick was even requested. VEP adds
 /// the column only under `--flag_pick*` too, and puts it in this position.
+#[cfg(test)]
 pub fn csq_fields_with_pick() -> Vec<&'static str> {
     csq_fields(true, ColumnFlags::default())
 }
@@ -1032,7 +1033,9 @@ fn describable_name(json_key: &str) -> String {
         .collect()
 }
 
-/// Format fastSA SpliceAI annotations as a VCF-compatible INFO field value.
+/// Format fastSA SpliceAI annotations as a VCF-compatible INFO field value; the tests' way to ask
+/// for the cell a run writes through [`format_spliceai_projection`].
+#[cfg(test)]
 pub fn format_spliceai_info(vf: &VariationFeature) -> Option<String> {
     format_spliceai_projection(vf)
 }
@@ -2671,6 +2674,7 @@ fn pick_cell(flagged: bool) -> &'static str {
 /// VCF-side `<ID>=` prefix is *not* included — the column header line
 /// already names each column. The column order matches
 /// `tab_supplementary_column_names`. Missing values render as `-`.
+#[cfg(test)]
 pub fn format_tab_line(
     vf: &VariationFeature,
     specs: &LoadedSupplementarySpecs,

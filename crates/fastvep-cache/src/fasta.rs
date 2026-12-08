@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
-use fastvep_core::{looks_like_refseq_accession, same_contig, LazyContigMap};
+use fastvep_core::{looks_like_refseq_accession, LazyContigMap};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read};
 
 /// Build the "not found" error for a missing contig, adding an actionable
 /// hint when the name looks like an NCBI RefSeq accession (the common cause:
@@ -324,61 +324,6 @@ pub fn parse_fai(contents: &str) -> Result<Vec<FaiEntry>> {
     Ok(entries)
 }
 
-/// Read a region from a FASTA file using a .fai index without loading the whole file.
-/// This is the preferred method for large genomes.
-pub fn fetch_with_index<RS: Read + Seek>(
-    reader: &mut RS,
-    fai_entries: &[FaiEntry],
-    chrom: &str,
-    start: u64,
-    end: u64,
-) -> Result<Vec<u8>> {
-    let entry = fai_entries
-        .iter()
-        .find(|e| e.name == chrom)
-        .or_else(|| fai_entries.iter().find(|e| same_contig(&e.name, chrom)))
-        .ok_or_else(|| not_found_error(chrom, "FASTA index"))?;
-
-    let start_0 = start.saturating_sub(1);
-    let end_0 = (end.min(entry.length)).saturating_sub(1);
-
-    if start_0 >= entry.length {
-        anyhow::bail!(
-            "Start position {} exceeds sequence length {} for {}",
-            start,
-            entry.length,
-            chrom
-        );
-    }
-
-    // Calculate byte offset for start position
-    let start_line = start_0 / entry.line_bases;
-    let start_col = start_0 % entry.line_bases;
-    let start_byte = entry.offset + start_line * entry.line_bytes + start_col;
-
-    let bases_needed = (end_0 - start_0 + 1) as usize;
-
-    reader.seek(SeekFrom::Start(start_byte))?;
-    let mut buf_reader = BufReader::new(reader);
-    let mut result = Vec::with_capacity(bases_needed);
-
-    while result.len() < bases_needed {
-        let mut line = String::new();
-        let bytes = buf_reader.read_line(&mut line)?;
-        if bytes == 0 {
-            break;
-        }
-        for &b in line.trim_end().as_bytes() {
-            if result.len() >= bases_needed {
-                break;
-            }
-            result.push(b.to_ascii_uppercase());
-        }
-    }
-
-    Ok(result)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,24 +419,6 @@ mod tests {
         let entries = parse_fai(fai).unwrap();
         assert_eq!(entries.len(), 1, "the line_bases=0 entry must be skipped");
         assert_eq!(entries[0].name, "chr2");
-    }
-
-    #[test]
-    fn test_fetch_with_index() {
-        use std::io::Cursor;
-        // Simulate a FASTA file: header + sequence with 10 bases per line
-        let fasta = ">chr1\nACGTACGTAC\nGGGGAAAACC\nTTTT\n";
-        let fai_entries = vec![FaiEntry {
-            name: "chr1".into(),
-            length: 24,
-            offset: 6, // byte offset after ">chr1\n"
-            line_bases: 10,
-            line_bytes: 11, // 10 bases + newline
-        }];
-
-        let mut cursor = Cursor::new(fasta.as_bytes().to_vec());
-        let seq = fetch_with_index(&mut cursor, &fai_entries, "chr1", 1, 4).unwrap();
-        assert_eq!(seq, b"ACGT");
     }
 
     #[test]

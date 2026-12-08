@@ -171,6 +171,7 @@ impl<R: BufRead> Iterator for TopmedRecordIter<'_, R> {
 ///
 /// Loads all records into memory — suitable for tests and small inputs.
 /// For the full TOPMed release use `iter_topmed_vcf` via the pipeline instead.
+#[cfg(test)]
 pub fn parse_topmed_vcf<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,

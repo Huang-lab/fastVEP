@@ -292,6 +292,7 @@ impl<R: BufRead> Iterator for AlphaMissenseV2Iter<'_, R> {
 ///
 /// Loads everything into memory — for tests and small inputs. The full release
 /// should stream through `iter_alphamissense_tsv` via the pipeline instead.
+#[cfg(test)]
 pub fn parse_alphamissense<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,

@@ -262,12 +262,6 @@ impl LoadedSources {
         REFERENCE_STACK.iter().filter(move |s| self.has(s.source))
     }
 
-    /// Whether every source of the stack is loaded, which is what the benchmark of the paper
-    /// had and what a classification is only comparable with when it has too.
-    pub fn is_complete(self) -> bool {
-        self.missing().next().is_none()
-    }
-
     /// One sentence naming what is missing and what that costs, for a log line or a message, or
     /// `None` when the stack is complete.
     pub fn shortfall(self) -> Option<String> {
@@ -308,7 +302,7 @@ mod tests {
         let for_a_variant = loaded.without_coverage(Source::Gnomad);
         // Still loaded, so the stack is as complete as it was; only this variant is not covered.
         assert!(for_a_variant.has(Source::Gnomad));
-        assert!(for_a_variant.is_complete());
+        assert_eq!(for_a_variant.shortfall(), None);
         assert!(!for_a_variant.covers_variant(Source::Gnomad));
         assert!(for_a_variant.covers_variant(Source::Clinvar));
         // The marking belongs to the copy.
@@ -322,7 +316,6 @@ mod tests {
         assert_eq!(none.missing().count(), 9);
         let all = LoadedSources::all();
         assert!(Source::ALL.iter().all(|s| all.has(*s)));
-        assert!(all.is_complete());
         assert_eq!(all.shortfall(), None);
     }
 
@@ -501,7 +494,6 @@ mod what_each_source_drives {
             pli: Some(1.0),
             loeuf: Some(0.1),
             mis_z: Some(4.0),
-            syn_z: Some(0.0),
         }
     }
 
@@ -778,7 +770,6 @@ mod what_each_source_drives {
                 pli: Some(1.0),
                 loeuf: Some(0.1),
                 mis_z: Some(0.5),
-                syn_z: Some(0.0),
             }),
             clinvar_protein: index,
             ..minimal_input()
