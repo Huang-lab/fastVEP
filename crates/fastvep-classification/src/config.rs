@@ -874,11 +874,6 @@ impl AcmgConfig {
         Ok(())
     }
 
-    /// Get gene-specific override, if any.
-    pub fn gene_override(&self, gene: &str) -> Option<&GeneOverride> {
-        self.gene_overrides.get(gene)
-    }
-
     /// Check if a criterion is disabled for a given gene.
     pub fn is_criterion_disabled(&self, gene: &str, criterion_code: &str) -> bool {
         self.gene_overrides

@@ -55,8 +55,8 @@ impl JsonBlobs {
         Self { text, rows }
     }
 
-    /// Build from rows already in hand, for callers and tests that have them
-    /// separated rather than as one buffer.
+    /// Build from rows a test has separated rather than as one buffer.
+    #[cfg(test)]
     pub fn from_rows<I, S>(rows: I) -> Self
     where
         I: IntoIterator<Item = S>,

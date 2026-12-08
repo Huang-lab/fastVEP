@@ -3,7 +3,7 @@
 //! PrimateAI provides pathogenicity predictions trained on primate variation.
 //! Input: TSV with columns chr, pos, ref, alt, primateDL_score.
 
-use crate::common::AnnotationRecord;
+use crate::common::{normalize_chrom, AnnotationRecord};
 use crate::writer_v2::Osa2Metadata;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -83,14 +83,6 @@ pub fn parse_primateai<R: BufRead>(
             .then(a.position.cmp(&b.position))
     });
     Ok(records)
-}
-
-fn normalize_chrom(chrom: &str) -> String {
-    if chrom.starts_with("chr") {
-        chrom.to_string()
-    } else {
-        format!("chr{}", chrom)
-    }
 }
 
 #[cfg(test)]

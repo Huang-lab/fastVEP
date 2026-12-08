@@ -66,7 +66,7 @@ Tests are the `#[test]` and `#[tokio::test]` attributes of each crate's `src` an
 |-------|-------|----------------|
 | `fastvep-core` | 63 | Core genomic types: `GenomicPosition`, `Strand`, `Allele` (incl. `Symbolic` for SVs), `VariantType`, the structural variant model (`SvClass`, the alleles of a variant, tandem repeats), `Consequence` (the 41 SO terms of Ensembl VEP 116.3), `Impact`, `SupplementaryAnnotation`, `GeneAnnotation` |
 | `fastvep-genome` | 65 | Transcript, Exon, Gene, Translation models; `CodonTable` (standard + mitochondrial NCBI table 2); coordinate mapping; mitochondrial circular genome handling |
-| `fastvep-cache` | 190 | Annotation source providers: GFF3 parser, FASTA reader (in-memory and mmap-indexed), the binary transcript cache (bincode in zstd frames), VEP cache variation lookup, `AnnotationProvider`/`GeneAnnotationProvider` traits; a parser and interval index for regulatory-build GFF3 that no command calls |
+| `fastvep-cache` | 190 | Annotation source providers: GFF3 parser, FASTA reader (in-memory and mmap-indexed), the binary transcript cache (bincode in zstd frames), VEP cache variation lookup, `AnnotationProvider`/`GeneAnnotationProvider` traits |
 | `fastvep-consequence` | 94 | Consequence prediction engine: small-variant predictor (splice site detection, coding consequences) + structural variant predictor (a port of the consequence definitions of Ensembl VEP 116.3 that a structural variant reaches: transcript ablation/amplification, feature truncation/elongation, the frame, start and stop terms, the UTR, intron and flank terms) |
 | `fastvep-hgvs` | 49 | HGVS nomenclature generation: HGVSg (genomic), HGVSc (coding DNA), HGVSp (protein), including frameshift termination scanning |
 | `fastvep-io` | 172 | VCF parser with allele normalization and the reading of a structural variant record (routing, class, interval, skips, breakends); output formatters (VCF CSQ, tab, JSON); multi-sample FORMAT/GT/DP/GQ/AD parsing; VEP compatibility integration tests |
@@ -280,7 +280,7 @@ String comparisons are case-insensitive, numeric comparisons parse field values 
 fastVEP parses VCF FORMAT and sample columns to extract per-sample genotype (GT), depth (DP), genotype quality (GQ), and allele depth (AD) information.
 Genotypes are classified as het, hom_ref, hom_alt, or missing, enabling trio-based filtering (e.g., de novo variant detection).
 
-The library has a parser and an interval index for Ensembl regulatory-build GFF3 files (promoters, enhancers, CTCF and transcription-factor binding sites, open chromatin), but no command or server calls them: fastVEP does not annotate regulatory features in this release, `--regulatory` is refused, and the motif columns of the CSQ field are empty.
+fastVEP does not annotate regulatory features in this release: `--regulatory` is refused, and the motif columns of the CSQ field are empty.
 Mitochondrial variants are handled with circular coordinate wrapping and the vertebrate mitochondrial codon table (NCBI translation table 2), which differs from the standard table at AGA/AGG (Stop instead of Arg), ATA (Met instead of Ile), and TGA (Trp instead of Stop).
 
 ### 2.13 Implementation Language Choice
@@ -510,7 +510,7 @@ Table 9 summarizes coverage across the crates.
 |----------|-------|----------|
 | Core types and SO terms | 63 | All 41 consequence terms, severity ranking, impact classification, SO term round-trip parsing, VariantType classification, the 18 structural variant classes and their reading of a type |
 | Genome models | 65 | Transcript construction, exon/intron identification, coordinate mapping, codon translation (all 64 codons, standard + mitochondrial table), circular MT coordinate wrapping |
-| Annotation sources | 190 | GFF3 parsing (Ensembl and RefSeq), FASTA reading, the transcript cache (format, frames, damaged files), VEP cache info.txt, tabix variation lookup, a parser for regulatory-build GFF3 |
+| Annotation sources | 190 | GFF3 parsing (Ensembl and RefSeq), FASTA reading, the transcript cache (format, frames, damaged files), VEP cache info.txt, tabix variation lookup |
 | Consequence prediction | 94 | All major consequence categories (small variants + SV: transcript_ablation, transcript_amplification, feature_truncation and elongation, the frame, start and stop terms of a deletion, upstream/downstream for SVs), the splice terms, frameshift introns |
 | HGVS nomenclature | 49 | HGVSg, HGVSc, HGVSp (SNV, deletion, insertion, frameshift, stop lost, MNV, UTR, intronic, repeats, the initiator) |
 | I/O and VEP compatibility | 172 | VCF parsing (incl. SV parsing), allele normalization, chromosome prefix handling, CSQ, tab and JSON output (30 integration tests of VEP's test patterns, 3 of multi-sample parsing) |
@@ -545,7 +545,7 @@ Table 9 summarizes coverage across the crates.
 | SIFT/PolyPhen | Yes | Yes | Yes (via dbNSFP .osa) |
 | OMIM | Via plugin | Yes | Yes (gene-level .oga) |
 | Gene constraint (pLI) | Via plugin | Yes | Yes (gene-level .oga) |
-| Regulatory features | Yes | Yes | No (a parser exists; no command uses it) |
+| Regulatory features | Yes | Yes | No |
 | Filter engine | filter_vep | -- | Yes (filter_vep-compatible) |
 | Multi-sample genotypes | Yes | Yes | Yes (FORMAT/GT parsing) |
 | Custom annotations | Yes (--custom) | Yes | Yes (VCF/BED) |

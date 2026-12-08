@@ -5,6 +5,5 @@ pub mod gzip;
 pub mod info;
 pub mod normalize;
 pub mod providers;
-pub mod regulatory;
 pub mod transcript_cache;
 pub mod variation;

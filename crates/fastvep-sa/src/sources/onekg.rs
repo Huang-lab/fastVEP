@@ -1,6 +1,6 @@
 //! 1000 Genomes population frequency parser.
 
-use crate::common::AnnotationRecord;
+use crate::common::{normalize_chrom, AnnotationRecord};
 use crate::fields::{Field, FieldType};
 use crate::writer_v2::Osa2Metadata;
 use anyhow::{Context, Result};
@@ -151,14 +151,6 @@ fn split_vals(v: Option<&str>) -> Vec<String> {
     v.map(|s| s.split(',').map(|x| x.to_string()).collect())
         .unwrap_or_default()
 }
-fn normalize_chrom(c: &str) -> String {
-    if c.starts_with("chr") {
-        c.to_string()
-    } else {
-        format!("chr{}", c)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

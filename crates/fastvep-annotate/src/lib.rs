@@ -895,7 +895,7 @@ impl AnnotationContext {
                 );
                 for tv in &mut vf.transcript_variations {
                     for aa in &mut tv.allele_annotations {
-                        if let Some(results) = allele_results.get(&aa.allele.to_string()) {
+                        if let Some(results) = allele_results.get(aa.allele.as_str()) {
                             aa.supplementary.extend(results.iter().cloned());
                         }
                     }
@@ -905,10 +905,13 @@ impl AnnotationContext {
             // Gene-level annotation pass (OMIM, gnomAD gene constraints, etc.)
             if !self.gene_providers.is_empty() {
                 use fastvep_cache::annotation::GeneAnnotationProvider;
-                let mut seen_genes = std::collections::HashSet::new();
+                // Borrowed from the rows: a `String` per row, to find out that its gene was met, is a
+                // `String` per transcript of the window.
+                let mut seen_genes: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
                 for tv in &vf.transcript_variations {
                     if let Some(gene_sym) = tv.gene_symbol.as_deref() {
-                        if seen_genes.insert(gene_sym.to_string()) {
+                        if seen_genes.insert(gene_sym) {
                             for gp in &self.gene_providers {
                                 if let Ok(Some(json)) = gp.annotate_gene(gene_sym) {
                                     vf.gene_annotations.push(fastvep_core::GeneAnnotation {
@@ -1332,9 +1335,19 @@ pub fn supplementary_for_alleles(
     let sa_queries = vf.query_alleles();
     let mut allele_results: std::collections::HashMap<String, Vec<(String, String)>> =
         std::collections::HashMap::new();
+    // The alleles already asked about, compared as alleles: a record has one to a few, and a window
+    // of `--distance 500000` puts hundreds of transcript rows under them, so printing each row's
+    // allele to find out that it is one of those few built a `String` per row to throw it away.
+    let mut asked: Vec<&Allele> = Vec::new();
     for tv in &vf.transcript_variations {
         for aa in &tv.allele_annotations {
+            if asked.contains(&&aa.allele) {
+                continue;
+            }
+            asked.push(&aa.allele);
             let allele_key = aa.allele.to_string();
+            // Two alleles can print alike without comparing equal (any base string that is not
+            // UTF-8 prints as `?`), and the answers are keyed by what they print.
             if allele_results.contains_key(&allele_key) {
                 continue;
             }
@@ -1506,7 +1519,7 @@ pub fn reverse_complement_allele(allele: &Allele) -> Allele {
 /// Extract trio genotype information from a VariationFeature's VCF sample columns.
 ///
 /// Returns (proband, mother, father) GenotypeInfo tuples.
-fn extract_trio_genotypes(
+pub fn extract_trio_genotypes(
     vf: &VariationFeature,
     acmg_cfg: &fastvep_classification::AcmgConfig,
     sample_names: &[String],
@@ -1586,8 +1599,11 @@ fn sample_data_to_genotype_info(
 /// Compound-het enrichment pass: after all variants are annotated,
 /// group by gene and identify companion variant relationships,
 /// then re-evaluate PM3/BP2 with companion data.
-fn enrich_compound_het(
-    variants: &mut [VariationFeature],
+///
+/// One function for the library's loop (a slice of records) and the command line's (a slice of
+/// borrows into its batch), so that the two cannot read a companion differently.
+pub fn enrich_compound_het<V: std::borrow::BorrowMut<VariationFeature>>(
+    variants: &mut [V],
     acmg_cfg: &fastvep_classification::AcmgConfig,
     sample_names: &[String],
     functional_evidence: Option<&fastvep_classification::FunctionalEvidenceIndex>,
@@ -1614,7 +1630,8 @@ fn enrich_compound_het(
 
     let mut gene_variants: HashMap<String, Vec<VariantGeneInfo>> = HashMap::new();
 
-    for (vf_idx, vf) in variants.iter().enumerate() {
+    for (vf_idx, record) in variants.iter().enumerate() {
+        let vf: &VariationFeature = record.borrow();
         // a structural variant has no classification to enrich (see the pass above)
         if vf.sv.is_some() {
             continue;
@@ -1629,10 +1646,9 @@ fn enrich_compound_het(
             };
 
             for (aa_idx, aa) in tv.allele_annotations.iter().enumerate() {
-                // The class PM3 scores the partner by, read by the one rule both loops share. It is
-                // read from the ClinVar record and not from a met PP5 or PS4: those are off by
-                // default, a met PP5 does not say Pathogenic from Likely pathogenic, and the CLI's
-                // loop never read them, so a run with PP5 on scored a partner differently here.
+                // The class PM3 scores the partner by. It is read from the ClinVar record and not
+                // from a met PP5 or PS4: those are off by default, and a met PP5 does not say
+                // Pathogenic from Likely pathogenic.
                 let (clinvar_p_from_sa, clinvar_lp_from_sa) =
                     fastvep_classification::clinvar_partner_class(&aa.supplementary);
 
@@ -1748,7 +1764,7 @@ fn enrich_compound_het(
             }
 
             // Re-extract classification input with companion data and re-classify
-            let vf = &variants[info.vf_idx];
+            let vf: &VariationFeature = variants[info.vf_idx].borrow();
             let tv = &vf.transcript_variations[info.tv_idx];
             let aa = &tv.allele_annotations[info.aa_idx];
             let gene_sym = tv.gene_symbol.as_deref().unwrap_or("");
@@ -1798,8 +1814,8 @@ fn enrich_compound_het(
                 companions,
             );
             let result = fastvep_classification::classify(&input, acmg_cfg);
-            variants[info.vf_idx].transcript_variations[info.tv_idx].allele_annotations
-                [info.aa_idx]
+            variants[info.vf_idx].borrow_mut().transcript_variations[info.tv_idx]
+                .allele_annotations[info.aa_idx]
                 .acmg_classification = serde_json::to_value(&result).ok().map(Box::new);
         }
     }
@@ -1811,9 +1827,10 @@ fn enrich_compound_het(
 /// Each database is stamped with the `--assembly` it was built with, but
 /// nothing compared them: a GRCh37 database in a GRCh38 run loads, queries and
 /// answers with the data of a different base, or with nothing, and no message
-/// says so (#137). The run's own assembly is not known here (a GFF3 does not
-/// declare one), so this catches the mixed directory, which is how the mistake
-/// is made when both builds come from the same script.
+/// says so (#137). The run's own assembly is not compared here (an Ensembl GFF3
+/// names its build in a `#!genome-version` line, which is not read), so this
+/// catches the mixed directory, which is how the mistake is made when both builds
+/// come from the same script.
 pub fn sa_assembly_conflict<'a>(
     databases: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Option<String> {
@@ -2245,7 +2262,7 @@ pub fn splice_ps1_evidence(
 /// normalised alleles: the curated file is written by a human reading a VCF, so
 /// that is the form the entry will be in. The result is positional, one slot
 /// per ALT, so one allele's curated result is never applied to its neighbours.
-fn resolve_functional_by_alt(
+pub fn resolve_functional_by_alt(
     index: Option<&fastvep_classification::FunctionalEvidenceIndex>,
     vf: &VariationFeature,
 ) -> Vec<Option<fastvep_classification::FunctionalEvidence>> {
@@ -2274,6 +2291,45 @@ mod tests {
         .expect("two assemblies must be reported");
         assert!(msg.contains("GRCh37 (revel)"), "{msg}");
         assert!(msg.contains("GRCh38 (clinvar, gnomad)"), "{msg}");
+    }
+
+    /// The database a PS1 reads is a gene-level one (`clinvar_protein.oga`), and its genomic splice
+    /// positions are only right for the build it was made for. Nothing reads the build that its
+    /// records name, because the header's is the same and is compared here with the others': a
+    /// gene-level database of another assembly has to be reported like any other.
+    #[test]
+    fn a_gene_level_database_of_another_assembly_is_reported_too() {
+        use fastvep_sa::gene::{GeneHeader, GeneIndex};
+        let gene_level = |json_key: &str, assembly: &str| {
+            GeneIndex::new(GeneHeader {
+                schema_version: fastvep_sa::common::SCHEMA_VERSION,
+                json_key: json_key.into(),
+                name: json_key.into(),
+                version: "test".into(),
+                assembly: assembly.into(),
+            })
+        };
+        let msg = check_sa_assemblies(
+            &[],
+            &[
+                gene_level("omim", "GRCh38"),
+                gene_level("clinvar_protein", "GRCh37"),
+            ],
+        )
+        .expect("a GRCh37 index beside a GRCh38 one must be reported");
+        assert!(msg.contains("GRCh37 (clinvar_protein)"), "{msg}");
+        assert!(msg.contains("GRCh38 (omim)"), "{msg}");
+        assert!(
+            check_sa_assemblies(
+                &[],
+                &[
+                    gene_level("omim", "GRCh38"),
+                    gene_level("clinvar_protein", "hg38")
+                ]
+            )
+            .is_none(),
+            "one build under two names is not a conflict"
+        );
     }
 
     #[test]

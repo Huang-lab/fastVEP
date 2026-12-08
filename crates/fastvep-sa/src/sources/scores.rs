@@ -9,7 +9,7 @@
 //! `iter_wigfix` for streaming builds; `parse_score_tsv` / `parse_wigfix`
 //! buffer everything in memory and are retained for tests and small inputs.
 
-use crate::common::AnnotationRecord;
+use crate::common::{normalize_chrom, AnnotationRecord};
 use crate::writer_v2::Osa2Metadata;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -130,6 +130,7 @@ impl<R: BufRead> Iterator for ScoreTsvIter<'_, R> {
 ///
 /// Loads all records into memory — suitable for tests and small inputs.
 /// For genome-wide sources use `iter_score_tsv` via the pipeline instead.
+#[cfg(test)]
 pub fn parse_score_tsv<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,
@@ -241,6 +242,7 @@ impl<R: BufRead> Iterator for WigFixIter<'_, R> {
 ///
 /// Loads all records into memory — suitable for tests and small inputs.
 /// For genome-wide builds use `iter_wigfix` via the pipeline instead.
+#[cfg(test)]
 pub fn parse_wigfix<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,
@@ -264,14 +266,6 @@ fn format_score(score: f64) -> String {
     let s = s.trim_end_matches('0');
     let s = s.trim_end_matches('.');
     s.to_string()
-}
-
-fn normalize_chrom(chrom: &str) -> String {
-    if chrom.starts_with("chr") {
-        chrom.to_string()
-    } else {
-        format!("chr{}", chrom)
-    }
 }
 
 #[cfg(test)]

@@ -83,18 +83,6 @@ pub const ZSTD_LEVEL: i32 = 3;
 /// verify the value fits in `usize` before allocating.
 pub const MAX_INDEX_PAYLOAD: u64 = 4 * 1024 * 1024 * 1024;
 
-/// File extension for position/allele-level annotations.
-pub const OSA_EXT: &str = "osa";
-
-/// File extension for the index file.
-pub const IDX_EXT: &str = "osa.idx";
-
-/// File extension for interval-level annotations.
-pub const OSI_EXT: &str = "osi";
-
-/// File extension for gene-level annotations.
-pub const OGA_EXT: &str = "oga";
-
 /// A single annotation record ready for writing.
 #[derive(Debug, Clone)]
 pub struct AnnotationRecord {
@@ -123,42 +111,23 @@ pub struct IntervalRecord {
     pub json: String,
 }
 
-/// Chromosome name to index mapping for efficient lookups.
-#[derive(Debug, Clone)]
-pub struct ChromMap {
-    name_to_idx: std::collections::HashMap<String, u16>,
-}
-
-impl ChromMap {
-    /// Create a standard human chromosome mapping (chr1-22, chrX, chrY, chrM).
-    pub fn standard_human() -> Self {
-        let mut map = std::collections::HashMap::new();
-        for i in 1..=22u16 {
-            map.insert(format!("chr{}", i), i - 1);
-            map.insert(format!("{}", i), i - 1);
-        }
-        map.insert("chrX".into(), 22);
-        map.insert("X".into(), 22);
-        map.insert("chrY".into(), 23);
-        map.insert("Y".into(), 23);
-        map.insert("chrM".into(), 24);
-        map.insert("MT".into(), 24);
-        map.insert("chrMT".into(), 24);
-        Self { name_to_idx: map }
-    }
-
-    /// Look up a chromosome index by name.
-    #[inline]
-    pub fn get(&self, name: &str) -> Option<u16> {
-        self.name_to_idx.get(name).copied()
-    }
-}
-
 /// Equivalent on-disk names for a chromosome (chr↔bare, mitochondrial forms).
 ///
 /// Re-exported from `fastvep-core` so SA readers and the cache builder share a
 /// single implementation. See [`fastvep_core::chrom::chrom_aliases`].
 pub use fastvep_core::chrom_aliases;
+
+/// A contig name as a source's builder keys it: with the `chr` prefix, whatever the source wrote.
+///
+/// dbSNP's builder has a rule of its own (it leaves RefSeq accessions alone, issue #51), so its
+/// parser keeps its own function.
+pub fn normalize_chrom(chrom: &str) -> String {
+    if chrom.starts_with("chr") {
+        chrom.to_string()
+    } else {
+        format!("chr{}", chrom)
+    }
+}
 
 /// A single gene annotation record.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

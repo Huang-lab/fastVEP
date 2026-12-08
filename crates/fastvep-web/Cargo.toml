@@ -13,8 +13,6 @@ path = "src/main.rs"
 # Internal crates
 fastvep-annotate = { workspace = true }
 fastvep-classification = { workspace = true }
-fastvep-core = { workspace = true }
-fastvep-cache = { workspace = true }
 fastvep-io = { workspace = true }
 
 # Web framework
@@ -26,9 +24,6 @@ tower-http = { version = "0.6", features = ["cors", "limit", "trace"] }
 # Serialization
 serde = { workspace = true }
 serde_json = { workspace = true }
-
-# Parallelism
-rayon = { workspace = true }
 
 # CLI
 clap = { workspace = true, features = ["env"] }
@@ -43,7 +38,6 @@ anyhow = { workspace = true }
 [dev-dependencies]
 # Tiny supplementary databases for the tests of which sources a genome holds.
 fastvep-sa = { workspace = true }
-tempfile = { workspace = true }
 
 [lints]
 workspace = true

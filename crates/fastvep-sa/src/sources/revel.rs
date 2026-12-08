@@ -3,7 +3,7 @@
 //! REVEL provides missense pathogenicity predictions as allele-specific scores.
 //! Input format: CSV with columns chr, hg19_pos, grch38_pos, ref, alt, REVEL.
 
-use crate::common::AnnotationRecord;
+use crate::common::{normalize_chrom, AnnotationRecord};
 use crate::writer_v2::Osa2Metadata;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -101,14 +101,6 @@ pub fn parse_revel<R: BufRead>(
             .then(a.position.cmp(&b.position))
     });
     Ok(records)
-}
-
-fn normalize_chrom(chrom: &str) -> String {
-    if chrom.starts_with("chr") {
-        chrom.to_string()
-    } else {
-        format!("chr{}", chrom)
-    }
 }
 
 #[cfg(test)]

@@ -29,14 +29,6 @@ impl VariantType {
     pub fn is_structural(self) -> bool {
         matches!(self, Self::Structural)
     }
-
-    /// Returns true for small variant types handled by the standard pipeline.
-    pub fn is_small(self) -> bool {
-        matches!(
-            self,
-            Self::Snv | Self::Insertion | Self::Deletion | Self::Indel | Self::Mnv
-        )
-    }
 }
 
 /// Strand orientation of a genomic feature.
@@ -47,14 +39,6 @@ pub enum Strand {
 }
 
 impl Strand {
-    pub fn from_int(val: i8) -> Self {
-        if val >= 0 {
-            Strand::Forward
-        } else {
-            Strand::Reverse
-        }
-    }
-
     pub fn as_int(self) -> i8 {
         match self {
             Strand::Forward => 1,
@@ -143,6 +127,21 @@ impl Allele {
         }
     }
 
+    /// The text of the allele as `Display` writes it, borrowed: `-` for a deletion, `*` for a missing
+    /// allele, a symbolic allele as it was written, and the bases otherwise (`?` for bases that are
+    /// not UTF-8).
+    ///
+    /// A key or a column that is read once per (variant x transcript x allele) is looked up or
+    /// written from this rather than from `to_string()`, which builds a `String` per row.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Allele::Sequence(bases) => std::str::from_utf8(bases).unwrap_or("?"),
+            Allele::Deletion => "-",
+            Allele::Missing => "*",
+            Allele::Symbolic(s) => s,
+        }
+    }
+
     /// Returns true if this is a symbolic allele (e.g., `<DEL>`, `<DUP>`).
     pub fn is_symbolic(&self) -> bool {
         matches!(self, Allele::Symbolic(_))
@@ -204,14 +203,7 @@ impl Allele {
 
 impl std::fmt::Display for Allele {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Allele::Sequence(bases) => {
-                write!(f, "{}", std::str::from_utf8(bases).unwrap_or("?"))
-            }
-            Allele::Deletion => write!(f, "-"),
-            Allele::Missing => write!(f, "*"),
-            Allele::Symbolic(s) => write!(f, "{}", s),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -258,9 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn test_strand_round_trip() {
-        assert_eq!(Strand::from_int(1), Strand::Forward);
-        assert_eq!(Strand::from_int(-1), Strand::Reverse);
+    fn test_strand_as_int() {
         assert_eq!(Strand::Forward.as_int(), 1);
         assert_eq!(Strand::Reverse.as_int(), -1);
     }

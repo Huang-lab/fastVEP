@@ -17,7 +17,7 @@
 //!
 //! We pick the scheme by scanning `##INFO=<ID=...>` header lines.
 
-use crate::common::AnnotationRecord;
+use crate::common::{normalize_chrom, AnnotationRecord};
 use crate::extra_info::ExtraInfo;
 use crate::fields::{Field, FieldType};
 use crate::writer_v2::{Osa2Metadata, Osa2Record};
@@ -511,6 +511,7 @@ fn parse_info_id(line: &str) -> Option<&str> {
 ///
 /// Collects all records into memory and sorts. For genome-scale VCFs use
 /// `iter_gnomad_vcf` instead, which streams one block at a time.
+#[cfg(test)]
 pub fn parse_gnomad_vcf<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,
@@ -761,14 +762,6 @@ fn split_info_values(value: Option<&str>) -> Vec<String> {
     match value {
         Some(v) => v.split(',').map(|s| s.to_string()).collect(),
         None => Vec::new(),
-    }
-}
-
-fn normalize_chrom(chrom: &str) -> String {
-    if chrom.starts_with("chr") {
-        chrom.to_string()
-    } else {
-        format!("chr{}", chrom)
     }
 }
 

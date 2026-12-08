@@ -8,11 +8,3 @@ pub use coding::{
 };
 pub use genomic::hgvsg;
 pub use protein::{hgvs_protein, EditedTranslation, ProteinChange};
-
-/// Full HGVS annotation result.
-#[derive(Debug, Clone, Default)]
-pub struct HgvsAnnotation {
-    pub hgvsc: Option<String>,
-    pub hgvsp: Option<String>,
-    pub hgvsg: Option<String>,
-}

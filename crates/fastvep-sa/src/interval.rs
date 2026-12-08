@@ -197,12 +197,7 @@ impl IntervalIndex {
     ///
     /// `chrom` may be given in any accepted spelling; it is resolved against the
     /// index's own contig set via [`resolve_chrom`](Self::resolve_chrom).
-    pub fn find_overlapping(
-        &self,
-        chrom: &str,
-        query_start: u32,
-        query_end: u32,
-    ) -> Vec<OverlapResult> {
+    pub fn find_overlapping(&self, chrom: &str, query_start: u32, query_end: u32) -> Vec<String> {
         let Some(chrom) = self.resolve_chrom(chrom) else {
             return Vec::new();
         };
@@ -218,18 +213,7 @@ impl IntervalIndex {
         }
         for interval in &intervals[lo..hi] {
             if interval.end >= query_start {
-                // Compute reciprocal overlap
-                let overlap_start = interval.start.max(query_start);
-                let overlap_end = interval.end.min(query_end);
-                let overlap_len = (overlap_end as f64 - overlap_start as f64 + 1.0).max(0.0);
-                let query_len = (query_end as f64 - query_start as f64 + 1.0).max(1.0);
-                let interval_len = (interval.end as f64 - interval.start as f64 + 1.0).max(1.0);
-
-                results.push(OverlapResult {
-                    json: interval.json.clone(),
-                    reciprocal_overlap: overlap_len / query_len.max(interval_len),
-                    annotation_overlap: overlap_len / interval_len,
-                });
+                results.push(interval.json.clone());
             }
         }
         results
@@ -373,20 +357,8 @@ impl AnnotationProvider for OsiReader {
         if hits.is_empty() {
             return Ok(None);
         }
-        Ok(Some(AnnotationValue::Interval(
-            hits.into_iter().map(|h| h.json).collect(),
-        )))
+        Ok(Some(AnnotationValue::Interval(hits)))
     }
-}
-
-/// Result of an overlap query.
-#[derive(Debug, Clone)]
-pub struct OverlapResult {
-    pub json: String,
-    /// Overlap as fraction of the larger region.
-    pub reciprocal_overlap: f64,
-    /// Overlap as fraction of the annotation interval.
-    pub annotation_overlap: f64,
 }
 
 #[cfg(test)]
@@ -506,7 +478,7 @@ mod tests {
         // Query overlapping only C
         let results = index.find_overlapping("chr1", 1200, 1300);
         assert_eq!(results.len(), 1);
-        assert!(results[0].json.contains("\"C\""));
+        assert!(results[0].contains("\"C\""));
 
         // No overlap
         let results = index.find_overlapping("chr1", 900, 950);
@@ -625,11 +597,7 @@ mod tests {
 
         for q in 0..12_000u32 {
             // Point queries — the hot path from `annotate_position`.
-            let got: Vec<String> = index
-                .find_overlapping("chr1", q, q)
-                .into_iter()
-                .map(|h| h.json)
-                .collect();
+            let got = index.find_overlapping("chr1", q, q);
             let want = brute_force(&intervals, q, q);
             assert_eq!(got, want, "point query at {} diverged", q);
         }
@@ -638,11 +606,7 @@ mod tests {
         for _ in 0..2_000 {
             let a = (next_rand(&mut state) % 14_000) as u32;
             let b = a + (next_rand(&mut state) % 3_000) as u32;
-            let got: Vec<String> = index
-                .find_overlapping("chr1", a, b)
-                .into_iter()
-                .map(|h| h.json)
-                .collect();
+            let got = index.find_overlapping("chr1", a, b);
             assert_eq!(
                 got,
                 brute_force(&intervals, a, b),
@@ -688,7 +652,7 @@ mod tests {
         // And it still finds the right interval.
         let hits = index.find_overlapping("chr1", 999_000, 999_000);
         assert_eq!(hits.len(), 1);
-        assert!(hits[0].json.contains("99900"));
+        assert!(hits[0].contains("99900"));
     }
 
     #[test]
@@ -730,7 +694,7 @@ mod tests {
         // Correctness is preserved either way.
         let hits = index.find_overlapping("chr1", 35, 35);
         assert_eq!(hits.len(), 1);
-        assert!(hits[0].json.contains("\"b\""));
+        assert!(hits[0].contains("\"b\""));
     }
 
     #[test]

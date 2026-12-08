@@ -140,6 +140,7 @@ impl<R: BufRead> Iterator for DbsnpRecordIter<'_, R> {
 ///
 /// Loads all records into memory — suitable for tests and small inputs.
 /// For the full NCBI release use `iter_dbsnp_vcf` via the pipeline instead.
+#[cfg(test)]
 pub fn parse_dbsnp_vcf<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,
