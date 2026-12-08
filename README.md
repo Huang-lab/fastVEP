@@ -24,7 +24,7 @@ Bug reports and feature requests belong in [GitHub issues](https://github.com/Hu
 - **HGVS Nomenclature** — Generates HGVSg, HGVSc, and HGVSp notations with 3' normalization
 - **Multiple Output Formats** — VCF (with 49-field CSQ), tab-delimited, JSON
 - **Multi-Sample Support** — Parse FORMAT/GT/DP/GQ/AD fields per sample with genotype classification
-- **Regulatory regions** — not annotated yet: the library has a parser and an interval index for Ensembl regulatory-build GFF3 (`fastvep-cache::regulatory`), but no command uses them, `--regulatory` is refused, and the five regulatory columns of the CSQ are empty
+- **Regulatory regions** — not annotated yet: `--regulatory` is refused and the five regulatory columns of the CSQ are empty
 - **Mitochondrial Support** — Circular coordinate handling, vertebrate mitochondrial codon table (NCBI table 2)
 - **Custom Annotations** — User-provided VCF (`--source custom_vcf`) and BED (`--source custom_bed`) files; `.osi` interval databases load alongside `.osa` via `--sa-dir`
 - **ACMG-AMP Classification** - `--acmg` runs the full Richards 2015 + ClinGen SVI rule set (28 criteria, configurable thresholds, trio / compound-het support via `--proband`/`--mother`/`--father`) for sequence changes; a structural variant is given no classification. The implementation and its benchmark against ClinVar are described in [Huang, Ganapathi and Chung 2026, medRxiv](https://doi.org/10.64898/2026.11.16.26368228)
@@ -772,7 +772,7 @@ fastVEP defines the 41 consequence types of Ensembl VEP 116.3, organized by impa
 crates/
   fastvep-core/         # Core types: Consequence (41 SO terms), VariantType, Allele, Impact
   fastvep-genome/       # Transcript, Exon, Gene, CodonTable, mitochondrial codon table
-  fastvep-cache/        # GFF3 parser, FASTA reader, annotation providers, regulatory regions,
+  fastvep-cache/        # GFF3 parser, FASTA reader, annotation providers,
                        #   the binary transcript cache (zstd frames, decoded side by side)
   fastvep-consequence/  # Consequence prediction: small variants + SV predictor
   fastvep-hgvs/         # HGVS nomenclature generation (c., p., g.)
