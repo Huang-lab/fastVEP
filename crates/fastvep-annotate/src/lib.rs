@@ -1506,7 +1506,7 @@ pub fn reverse_complement_allele(allele: &Allele) -> Allele {
 /// Extract trio genotype information from a VariationFeature's VCF sample columns.
 ///
 /// Returns (proband, mother, father) GenotypeInfo tuples.
-fn extract_trio_genotypes(
+pub fn extract_trio_genotypes(
     vf: &VariationFeature,
     acmg_cfg: &fastvep_classification::AcmgConfig,
     sample_names: &[String],
@@ -1586,8 +1586,11 @@ fn sample_data_to_genotype_info(
 /// Compound-het enrichment pass: after all variants are annotated,
 /// group by gene and identify companion variant relationships,
 /// then re-evaluate PM3/BP2 with companion data.
-fn enrich_compound_het(
-    variants: &mut [VariationFeature],
+///
+/// One function for the library's loop (a slice of records) and the command line's (a slice of
+/// borrows into its batch), so that the two cannot read a companion differently.
+pub fn enrich_compound_het<V: std::borrow::BorrowMut<VariationFeature>>(
+    variants: &mut [V],
     acmg_cfg: &fastvep_classification::AcmgConfig,
     sample_names: &[String],
     functional_evidence: Option<&fastvep_classification::FunctionalEvidenceIndex>,
@@ -1614,7 +1617,8 @@ fn enrich_compound_het(
 
     let mut gene_variants: HashMap<String, Vec<VariantGeneInfo>> = HashMap::new();
 
-    for (vf_idx, vf) in variants.iter().enumerate() {
+    for (vf_idx, record) in variants.iter().enumerate() {
+        let vf: &VariationFeature = record.borrow();
         // a structural variant has no classification to enrich (see the pass above)
         if vf.sv.is_some() {
             continue;
@@ -1629,10 +1633,9 @@ fn enrich_compound_het(
             };
 
             for (aa_idx, aa) in tv.allele_annotations.iter().enumerate() {
-                // The class PM3 scores the partner by, read by the one rule both loops share. It is
-                // read from the ClinVar record and not from a met PP5 or PS4: those are off by
-                // default, a met PP5 does not say Pathogenic from Likely pathogenic, and the CLI's
-                // loop never read them, so a run with PP5 on scored a partner differently here.
+                // The class PM3 scores the partner by. It is read from the ClinVar record and not
+                // from a met PP5 or PS4: those are off by default, and a met PP5 does not say
+                // Pathogenic from Likely pathogenic.
                 let (clinvar_p_from_sa, clinvar_lp_from_sa) =
                     fastvep_classification::clinvar_partner_class(&aa.supplementary);
 
@@ -1748,7 +1751,7 @@ fn enrich_compound_het(
             }
 
             // Re-extract classification input with companion data and re-classify
-            let vf = &variants[info.vf_idx];
+            let vf: &VariationFeature = variants[info.vf_idx].borrow();
             let tv = &vf.transcript_variations[info.tv_idx];
             let aa = &tv.allele_annotations[info.aa_idx];
             let gene_sym = tv.gene_symbol.as_deref().unwrap_or("");
@@ -1798,8 +1801,8 @@ fn enrich_compound_het(
                 companions,
             );
             let result = fastvep_classification::classify(&input, acmg_cfg);
-            variants[info.vf_idx].transcript_variations[info.tv_idx].allele_annotations
-                [info.aa_idx]
+            variants[info.vf_idx].borrow_mut().transcript_variations[info.tv_idx]
+                .allele_annotations[info.aa_idx]
                 .acmg_classification = serde_json::to_value(&result).ok().map(Box::new);
         }
     }
@@ -2245,7 +2248,7 @@ pub fn splice_ps1_evidence(
 /// normalised alleles: the curated file is written by a human reading a VCF, so
 /// that is the form the entry will be in. The result is positional, one slot
 /// per ALT, so one allele's curated result is never applied to its neighbours.
-fn resolve_functional_by_alt(
+pub fn resolve_functional_by_alt(
     index: Option<&fastvep_classification::FunctionalEvidenceIndex>,
     vf: &VariationFeature,
 ) -> Vec<Option<fastvep_classification::FunctionalEvidence>> {
