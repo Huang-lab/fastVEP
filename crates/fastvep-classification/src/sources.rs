@@ -536,7 +536,6 @@ mod what_each_source_drives {
             ],
             benign_indexed: true,
             splice_indexed: true,
-            splice_assembly: Some("GRCh38".into()),
             splice_positions: vec![],
         })
     }

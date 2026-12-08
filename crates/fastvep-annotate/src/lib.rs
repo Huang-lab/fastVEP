@@ -1827,9 +1827,10 @@ pub fn enrich_compound_het<V: std::borrow::BorrowMut<VariationFeature>>(
 /// Each database is stamped with the `--assembly` it was built with, but
 /// nothing compared them: a GRCh37 database in a GRCh38 run loads, queries and
 /// answers with the data of a different base, or with nothing, and no message
-/// says so (#137). The run's own assembly is not known here (a GFF3 does not
-/// declare one), so this catches the mixed directory, which is how the mistake
-/// is made when both builds come from the same script.
+/// says so (#137). The run's own assembly is not compared here (an Ensembl GFF3
+/// names its build in a `#!genome-version` line, which is not read), so this
+/// catches the mixed directory, which is how the mistake is made when both builds
+/// come from the same script.
 pub fn sa_assembly_conflict<'a>(
     databases: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Option<String> {
@@ -2290,6 +2291,45 @@ mod tests {
         .expect("two assemblies must be reported");
         assert!(msg.contains("GRCh37 (revel)"), "{msg}");
         assert!(msg.contains("GRCh38 (clinvar, gnomad)"), "{msg}");
+    }
+
+    /// The database a PS1 reads is a gene-level one (`clinvar_protein.oga`), and its genomic splice
+    /// positions are only right for the build it was made for. Nothing reads the build that its
+    /// records name, because the header's is the same and is compared here with the others': a
+    /// gene-level database of another assembly has to be reported like any other.
+    #[test]
+    fn a_gene_level_database_of_another_assembly_is_reported_too() {
+        use fastvep_sa::gene::{GeneHeader, GeneIndex};
+        let gene_level = |json_key: &str, assembly: &str| {
+            GeneIndex::new(GeneHeader {
+                schema_version: fastvep_sa::common::SCHEMA_VERSION,
+                json_key: json_key.into(),
+                name: json_key.into(),
+                version: "test".into(),
+                assembly: assembly.into(),
+            })
+        };
+        let msg = check_sa_assemblies(
+            &[],
+            &[
+                gene_level("omim", "GRCh38"),
+                gene_level("clinvar_protein", "GRCh37"),
+            ],
+        )
+        .expect("a GRCh37 index beside a GRCh38 one must be reported");
+        assert!(msg.contains("GRCh37 (clinvar_protein)"), "{msg}");
+        assert!(msg.contains("GRCh38 (omim)"), "{msg}");
+        assert!(
+            check_sa_assemblies(
+                &[],
+                &[
+                    gene_level("omim", "GRCh38"),
+                    gene_level("clinvar_protein", "hg38")
+                ]
+            )
+            .is_none(),
+            "one build under two names is not a conflict"
+        );
     }
 
     #[test]

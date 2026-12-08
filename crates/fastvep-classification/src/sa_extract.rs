@@ -415,15 +415,16 @@ pub struct ClinvarProteinData {
     /// must report "no data" rather than "no match".
     #[serde(rename = "spliceIndexed", default)]
     pub splice_indexed: bool,
-    /// Reference assembly the [`Self::splice_positions`] coordinates are on.
-    /// Protein positions are assembly-independent; genomic ones are not, and
-    /// silently comparing GRCh38 index positions against GRCh37 calls would
-    /// match the wrong sites. Surfaced in PS1's `details` so the build a call
-    /// rests on is visible in the output.
-    #[serde(rename = "spliceAssembly", default)]
-    pub splice_assembly: Option<String>,
     /// Classified ClinVar variants on a canonical splice dinucleotide of this
     /// gene, keyed by genomic position.
+    ///
+    /// Protein positions are assembly-independent; these genomic ones are not, and comparing the
+    /// positions of one build with the calls of another would match the wrong sites. The record
+    /// names the build it was written for (`spliceAssembly`), and this struct does not read it: the
+    /// builder stamps the same `assembly` on the database's header, and the header is what
+    /// `fastvep_annotate::check_sa_assemblies` compares with the other databases of a `--sa-dir`.
+    /// A comparison with the build of the run belongs there as well, once at load; a classifier is
+    /// not told which build the run is on.
     #[serde(rename = "splicePositions", default)]
     pub splice_positions: Vec<ClinvarSpliceVariant>,
 }
@@ -479,8 +480,8 @@ fn parsed_clinvar_protein(json: &str) -> Option<Arc<ClinvarProteinData>> {
 /// dinucleotide (`+1`, `+2`, `-1` or `-2`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct ClinvarSpliceVariant {
-    /// 1-based genomic position, on the assembly named by
-    /// [`ClinvarProteinData::splice_assembly`].
+    /// 1-based genomic position, on the assembly the index was built for (see
+    /// [`ClinvarProteinData::splice_positions`]).
     pub pos: u64,
     #[serde(rename = "ref")]
     pub ref_allele: String,
