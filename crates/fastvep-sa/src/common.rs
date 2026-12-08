@@ -117,6 +117,18 @@ pub struct IntervalRecord {
 /// single implementation. See [`fastvep_core::chrom::chrom_aliases`].
 pub use fastvep_core::chrom_aliases;
 
+/// A contig name as a source's builder keys it: with the `chr` prefix, whatever the source wrote.
+///
+/// dbSNP's builder has a rule of its own (it leaves RefSeq accessions alone, issue #51), so its
+/// parser keeps its own function.
+pub fn normalize_chrom(chrom: &str) -> String {
+    if chrom.starts_with("chr") {
+        chrom.to_string()
+    } else {
+        format!("chr{}", chrom)
+    }
+}
+
 /// A single gene annotation record.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GeneRecord {

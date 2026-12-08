@@ -3,7 +3,7 @@
 //! Parses ClinVar's VCF release to extract clinical significance,
 //! review status, disease names, and accession numbers.
 
-use crate::common::{escape_json, AnnotationRecord};
+use crate::common::{escape_json, normalize_chrom, AnnotationRecord};
 use crate::writer_v2::Osa2Metadata;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -194,14 +194,6 @@ fn parse_info(info: &str) -> HashMap<String, String> {
         }
     }
     map
-}
-
-fn normalize_chrom(chrom: &str) -> String {
-    if chrom.starts_with("chr") {
-        chrom.to_string()
-    } else {
-        format!("chr{}", chrom)
-    }
 }
 
 #[cfg(test)]

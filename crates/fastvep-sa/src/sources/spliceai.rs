@@ -16,7 +16,7 @@
 //! the very same [`Field`]/[`format_value`] code the v2 reader reconstructs
 //! with, so the two formats emit byte-identical annotations.
 
-use crate::common::AnnotationRecord;
+use crate::common::{normalize_chrom, AnnotationRecord};
 use crate::fields::{format_value, Field, FieldType};
 use crate::writer_v2::{Osa2Metadata, Osa2Record};
 use anyhow::{Context, Result};
@@ -441,14 +441,6 @@ fn parse_spliceai_entry(
             parts[9].parse().ok()?,
         ],
     })
-}
-
-fn normalize_chrom(chrom: &str) -> String {
-    if chrom.starts_with("chr") {
-        chrom.to_string()
-    } else {
-        format!("chr{}", chrom)
-    }
 }
 
 #[cfg(test)]

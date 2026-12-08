@@ -3,7 +3,7 @@
 //! Allows users to provide their own annotation files (VCF, BED, TSV)
 //! that get indexed and queried at annotation time.
 
-use crate::common::AnnotationRecord;
+use crate::common::{normalize_chrom, AnnotationRecord};
 use crate::writer_v2::Osa2Metadata;
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -284,14 +284,6 @@ fn parse_info(info: &str) -> BTreeMap<String, String> {
         }
     }
     map
-}
-
-fn normalize_chrom(chrom: &str) -> String {
-    if chrom.starts_with("chr") {
-        chrom.to_string()
-    } else {
-        format!("chr{}", chrom)
-    }
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 //!
 //! This parser extracts SIFT and PolyPhen predictions specifically.
 
-use crate::common::AnnotationRecord;
+use crate::common::{normalize_chrom, AnnotationRecord};
 use crate::writer_v2::Osa2Metadata;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -231,14 +231,6 @@ impl DbNsfpColumns {
             m = m.max(i);
         }
         m
-    }
-}
-
-fn normalize_chrom(chrom: &str) -> String {
-    if chrom.starts_with("chr") {
-        chrom.to_string()
-    } else {
-        format!("chr{}", chrom)
     }
 }
 
