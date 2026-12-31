@@ -6,11 +6,10 @@
 //! **I/O model (issue #75):** the ZIP central directory is parsed once at
 //! `open` and every entry's compressed byte range is recorded up front, so a
 //! chunk read is a lock-free `mmap` slice plus an in-thread inflate — no shared
-//! `ZipArchive` mutex on the query path. Decompressed chunks live in a single
-//! process-wide, byte-budgeted, globally-LRU cache shared by all `.osa2`
-//! readers (mirror of the `.osa` block cache), so a dense whole-genome source
-//! queried in parallel neither serializes on a lock nor thrashes a too-small
-//! per-reader cache. See [`crate::common::sa_cache_budget_bytes`].
+//! `ZipArchive` mutex on the query path. Decompressed chunks live in one cache
+//! that every open `.osa2` shares ([`crate::block_cache`]), so a dense
+//! whole-genome source queried in parallel neither serializes on a lock nor
+//! thrashes a too-small per-reader cache.
 //!
 //! **Startup cost (issue #78):** `open` reads only the central directory (see
 //! [`crate::zipdir`]) - one contiguous region at the end of the file. Each
@@ -26,7 +25,9 @@
 //! that every chunk has ([`check_directory`]), and each entry is checked against
 //! the size and the CRC-32 in the directory when it is read ([`decode_entry`]).
 
+use crate::block_cache::{next_reader_id, BlockCache, BlockKey};
 use crate::chunk::{delta_decode, Chunk, JsonBlobs};
+use crate::common::sa_cache_budget_bytes;
 use crate::fields::{Field, FieldType};
 use crate::kmer16::{LongVariant, OtherVariant};
 use crate::var32;
@@ -35,15 +36,13 @@ use anyhow::{Context, Result};
 use fastvep_cache::annotation::{AnnotationProvider, AnnotationValue, SaMetadata};
 use fastvep_core::{chrom_alias_map, resolve_contig};
 use flate2::{Crc, Decompress, FlushDecompress, Status};
-use lru::LruCache;
 use memmap2::Mmap;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 /// Hard cap on a per-chunk zstd-decompressed JSON blob (256 MiB). Defends
 /// against zstd bombs in maliciously crafted .osa2 files.
@@ -60,29 +59,14 @@ const MAX_JSON_BLOB_DECOMPRESSED: usize = 256 * 1024 * 1024;
 /// so raising the cap past 4 GiB cannot silently truncate them.
 const _: () = assert!(MAX_JSON_BLOB_DECOMPRESSED <= u32::MAX as usize);
 
-/// Soft cap on cached chunk *entries*; the byte budget is the real gate.
-const CHUNK_CACHE_MAX_ENTRIES: usize = 4096;
-
 /// How many distinct failing chunks a reader remembers. One entry is a key and
 /// a shared message, so this is kilobytes; the point of the cap is only that a
 /// wholly unreadable archive cannot grow the map without bound.
 const MAX_REMEMBERED_CHUNK_FAILURES: usize = 1 << 16;
 
-/// Monotonic id per reader so chunks are namespaced in the shared cache
-/// (two shards can share a `chunk_id` without colliding). Never reused.
-static NEXT_READER_ID: AtomicU64 = AtomicU64::new(0);
-
-/// The one shared, process-wide chunk cache used by every `.osa2` reader. See
-/// the module docs and [`crate::common::sa_cache_budget_bytes`] for why it is
-/// shared and byte-budgeted rather than a fixed count per reader.
-static GLOBAL_CHUNK_CACHE: std::sync::LazyLock<Mutex<ChunkCache>> =
-    std::sync::LazyLock::new(|| {
-        Mutex::new(ChunkCache::new(crate::common::sa_cache_budget_bytes()))
-    });
-
-/// A cache key: which reader a chunk came from, plus a chromosome-namespaced
-/// chunk id (`(chrom_idx << 32) | chunk_id`).
-type ChunkKey = (u64, u64);
+/// The chunks of every `.osa2` that is open.
+static CHUNKS: LazyLock<BlockCache<Chunk>> =
+    LazyLock::new(|| BlockCache::new(sa_cache_budget_bytes()));
 
 /// Approximate resident footprint of a decompressed chunk: the parallel u32
 /// arrays plus the heap behind any JSON-blob strings.
@@ -106,58 +90,6 @@ fn chunk_bytes(c: &Chunk) -> usize {
         .saturating_add(others)
         .saturating_add(vals)
         .saturating_add(blobs)
-}
-
-/// Byte-budgeted LRU of decompressed chunks. Same accounting discipline as the
-/// `.osa` block cache: eviction goes through `pop_lru`/`push` so `total_bytes`
-/// can never drift, and the just-inserted entry is always retained even if it
-/// alone exceeds the budget.
-struct ChunkCache {
-    lru: LruCache<ChunkKey, (Arc<Chunk>, usize)>,
-    total_bytes: usize,
-    budget_bytes: usize,
-}
-
-impl ChunkCache {
-    fn new(budget_bytes: usize) -> Self {
-        let cap = NonZeroUsize::new(CHUNK_CACHE_MAX_ENTRIES).expect("non-zero");
-        Self {
-            lru: LruCache::new(cap),
-            total_bytes: 0,
-            budget_bytes,
-        }
-    }
-
-    fn get(&mut self, key: ChunkKey) -> Option<Arc<Chunk>> {
-        self.lru.get(&key).map(|(arc, _)| Arc::clone(arc))
-    }
-
-    /// Insert a chunk and hand back every chunk that the insert displaced, for the
-    /// caller to drop once it has released the cache lock: see `BlockCache::put`
-    /// in `reader.rs`, where freeing a displaced block under the lock was found to
-    /// stall the other workers.
-    #[must_use = "dropping the displaced chunks frees them, which must happen after the cache lock is released"]
-    fn put(&mut self, key: ChunkKey, value: Arc<Chunk>, bytes: usize) -> Vec<Arc<Chunk>> {
-        let mut displaced = Vec::new();
-        if let Some((old, old_bytes)) = self.lru.pop(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
-            displaced.push(old);
-        }
-        while self.total_bytes + bytes > self.budget_bytes && !self.lru.is_empty() {
-            if let Some((_, (evicted, ev_bytes))) = self.lru.pop_lru() {
-                self.total_bytes = self.total_bytes.saturating_sub(ev_bytes);
-                displaced.push(evicted);
-            } else {
-                break;
-            }
-        }
-        if let Some((_, (evicted, ev_bytes))) = self.lru.push(key, (value, bytes)) {
-            self.total_bytes = self.total_bytes.saturating_sub(ev_bytes);
-            displaced.push(evicted);
-        }
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-        displaced
-    }
 }
 
 /// ZIP compression method for a single entry (only the two the writer emits).
@@ -226,9 +158,9 @@ pub struct Osa2Reader {
     /// Namespaces this reader's chunks in the shared cache.
     reader_id: u64,
     /// Optional private chunk cache with an explicit budget. `None` in
-    /// production (all readers share `GLOBAL_CHUNK_CACHE`); `Some` only via
+    /// production (all readers share [`CHUNKS`]); `Some` only via
     /// `open_with_cache_budget`, for benchmarks/tests that pin a budget.
-    local_cache: Option<Mutex<ChunkCache>>,
+    local_cache: Option<BlockCache<Chunk>>,
     /// Count of chunks built (cache misses) — a thrash diagnostic, exposed via
     /// `chunk_load_count()`.
     chunk_load_count: AtomicU64,
@@ -260,11 +192,11 @@ pub struct Osa2Reader {
     ///
     /// Bounded by `MAX_REMEMBERED_CHUNK_FAILURES`; past that the verdict simply
     /// is not remembered, which is slow but still correct.
-    failed_chunks: Mutex<HashMap<ChunkKey, Arc<str>>>,
+    failed_chunks: Mutex<HashMap<BlockKey, Arc<str>>>,
 }
 
 impl Osa2Reader {
-    /// Open an .osa2 file. Chunks are cached in the shared `GLOBAL_CHUNK_CACHE`.
+    /// Open an .osa2 file. Chunks are cached in the shared, byte-budgeted cache.
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_inner(path, None)
     }
@@ -380,8 +312,8 @@ impl Osa2Reader {
             path: path.to_path_buf(),
             mmap,
             entries,
-            reader_id: NEXT_READER_ID.fetch_add(1, Ordering::Relaxed),
-            local_cache: local_budget.map(|b| Mutex::new(ChunkCache::new(b))),
+            reader_id: next_reader_id(),
+            local_cache: local_budget.map(BlockCache::new),
             failed_chunks: Mutex::new(HashMap::new()),
             chunk_load_count: AtomicU64::new(0),
             header_read_count,
@@ -426,11 +358,8 @@ impl Osa2Reader {
 
     /// The chunk cache this reader writes to: its private one if configured,
     /// otherwise the process-wide shared cache.
-    fn cache(&self) -> &Mutex<ChunkCache> {
-        match &self.local_cache {
-            Some(c) => c,
-            None => &GLOBAL_CHUNK_CACHE,
-        }
+    fn cache(&self) -> &BlockCache<Chunk> {
+        self.local_cache.as_ref().unwrap_or(&CHUNKS)
     }
 
     /// Resolve a query chromosome name (`chr1`, `1`, `chrM`, `MT`, …) to the
@@ -588,16 +517,9 @@ impl Osa2Reader {
         // always empty, so collisions there are harmless.
         let chrom_idx = self.chrom_index.get(chrom).copied().unwrap_or(u32::MAX);
         let namespaced = ((chrom_idx as u64) << 32) | (chunk_id as u64);
-        let key: ChunkKey = (self.reader_id, namespaced);
-        let cache_mutex = self.cache();
-
-        {
-            let mut cache = cache_mutex
-                .lock()
-                .map_err(|_| anyhow::anyhow!("chunk cache mutex poisoned"))?;
-            if let Some(arc) = cache.get(key) {
-                return Ok(arc);
-            }
+        let key = (self.reader_id, namespaced);
+        if let Some(chunk) = self.cache().get(key)? {
+            return Ok(chunk);
         }
 
         // A chunk already known to be unreadable is not retried. Without this
@@ -622,16 +544,8 @@ impl Osa2Reader {
             }
         };
         self.chunk_load_count.fetch_add(1, Ordering::Relaxed);
-        let bytes = chunk_bytes(&chunk);
-
-        let displaced = {
-            let mut cache = cache_mutex
-                .lock()
-                .map_err(|_| anyhow::anyhow!("chunk cache mutex poisoned"))?;
-            cache.put(key, Arc::clone(&chunk), bytes)
-        };
-        // Freed here, with the lock released: see `ChunkCache::put`.
-        drop(displaced);
+        self.cache()
+            .insert(key, Arc::clone(&chunk), chunk_bytes(&chunk))?;
         Ok(chunk)
     }
 
@@ -859,46 +773,5 @@ impl AnnotationProvider for Osa2Reader {
             self.get_chunk(chrom, cid)?;
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chunk_cache_hands_back_what_it_displaces_without_freeing_it() {
-        // Freeing a chunk under the cache's mutex stalls every other worker (see
-        // `ChunkCache::put`), so a displaced chunk must reach the caller alive:
-        // the caller holds the only reference, which it could not if the cache
-        // had dropped its own.
-        let mut cache = ChunkCache::new(150);
-        let first = Arc::new(Chunk::empty());
-        let weak = Arc::downgrade(&first);
-        assert!(cache.put((0, 0), first, 100).is_empty());
-        let mut displaced = cache.put((0, 1), Arc::new(Chunk::empty()), 100);
-        assert_eq!(displaced.len(), 1, "the eviction is handed back");
-        let chunk = displaced.pop().unwrap();
-        assert_eq!(
-            Arc::strong_count(&chunk),
-            1,
-            "the caller holds the only reference, so the cache has not freed it"
-        );
-        assert!(weak.upgrade().is_some(), "the chunk is still alive");
-        drop(chunk);
-        assert!(
-            weak.upgrade().is_none(),
-            "and is freed when the caller lets go"
-        );
-        assert!(
-            cache.get((0, 0)).is_none(),
-            "the displaced chunk is gone from the cache"
-        );
-        assert!(cache.get((0, 1)).is_some());
-
-        // Replacing a chunk under its own key hands the old one back too.
-        let replaced = cache.put((0, 1), Arc::new(Chunk::empty()), 100);
-        assert_eq!(replaced.len(), 1);
-        assert_eq!(cache.total_bytes, 100);
     }
 }
