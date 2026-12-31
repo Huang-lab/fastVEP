@@ -295,6 +295,47 @@ mod tests {
         assert!(response.contains("Request body exceeds maximum allowed size"));
     }
 
+    /// RUSTSEC-2026-0650. With the `raw_value` feature of serde_json, which axum turns on for every
+    /// binary built from this workspace, a string under the key below was parsed as JSON of its own,
+    /// with a recursion limit of its own. 400 of them inside each other are 1.7 MB, well under
+    /// `MAX_CONTENT_LENGTH`, and took the whole process down: an overflow of the stack is not a panic
+    /// that a server can catch.
+    ///
+    /// So this test does not fail on a serde_json before 1.0.157: it aborts the test binary. It says
+    /// nothing under `cargo test -p fastvep-cli`, where nothing turns the feature on.
+    #[test]
+    fn a_nested_request_body_does_not_overflow_the_stack() {
+        let mut body = String::from("1");
+        for _ in 0..400 {
+            let inner = format!("{}{}{}", "[".repeat(120), body, "]".repeat(120));
+            // The two characters that a JSON string has to escape, written so that a layer around them
+            // does not double their length.
+            let escaped = inner.replace('\\', "\\u005c").replace('"', "\\u0022");
+            body = format!(r#"{{"$serde_json::private::RawValue":"{escaped}"}}"#);
+        }
+        assert!(body.len() < MAX_CONTENT_LENGTH);
+
+        let (server, addr) = spawn_one_shot_server();
+        let mut client = TcpStream::connect(addr).expect("connect to test server");
+        client
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let head = format!(
+            "POST /api/annotate HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        client.write_all(head.as_bytes()).unwrap();
+        client.write_all(body.as_bytes()).unwrap();
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        server.join().expect("server thread should not panic");
+        assert!(
+            response.starts_with("HTTP/1.1 400"),
+            "expected a 400 response, got: {response}"
+        );
+    }
+
     #[test]
     fn normal_request_parsing_still_works() {
         // Baseline regression: a well-formed GET request with no body must
