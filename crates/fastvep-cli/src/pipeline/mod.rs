@@ -7,6 +7,7 @@
 use anyhow::{Context, Result};
 use std::fs::File;
 use std::io;
+use std::path::Path;
 
 pub mod annotate;
 pub mod cache_build;
@@ -39,6 +40,17 @@ pub(crate) fn open_vcf_input_reader(input: &str) -> Result<Box<dyn io::Read>> {
     };
 
     wrap_maybe_gzip_reader(reader, input)
+}
+
+/// Whether opening `input` again starts it again. A pipe can be read once, by whatever name it has:
+/// `-`, `<(bcftools view ...)`, a named pipe. Neither does a path under `/dev` start again, on macOS:
+/// opening `/dev/stdin` gives the stream that is open already, at the place it was read to.
+///
+/// A file that is not there counts as one that can, so that whoever opens it says so.
+pub(crate) fn can_be_read_again(input: &str) -> bool {
+    input != "-"
+        && !Path::new(input).starts_with("/dev")
+        && std::fs::metadata(input).map_or(true, |file| file.is_file())
 }
 
 pub(crate) fn wrap_maybe_gzip_reader(
