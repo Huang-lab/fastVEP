@@ -1559,7 +1559,8 @@ Output (JSON / VCF CSQ / TSV)
 
 30. **PM2 reads a variant with no gnomAD record as absent, whether or not gnomAD could have seen the site.**
     The classifier reads no coverage: a database holds the records of the variants that gnomAD called, and a variant that is not among them has no record and no allele number to say whether its site was covered.
-A run with no gnomAD database loaded at all is not this case: PM2 is not evaluated for it, because no variant has a record there to be missing.
+    A run with no gnomAD database loaded at all is not this case: PM2 is not evaluated for it, because no variant has a record there to be missing.
+    Nor is an allele that its VCF record writes with bases that it does not change, because another allele of the record is longer: it is looked up by the change alone ([SUPPLEMENTARY_ANNOTATIONS.md](SUPPLEMENTARY_ANNOTATIONS.md#how-an-allele-is-looked-up)).
     With `pm2_absent_when_no_record = true`, the default, PM2 is met for such a variant unless ClinVar's own population frequencies show that it is not extremely rare, and that includes sites that the exomes do not cover.
     The reviewer of the benchmark gave a site covered in under half of gnomAD's exomes (PRODH) as a reason for one of the PVS1 calls on a ClinVar benign-side variant.
     Setting it to `false` leaves PM2 not evaluated wherever there is no record, which on the benchmark costs 0.22 points of agreement and 2.9 points of pathogenic-side recall (`manuscript/acmg`, Section 3.4 and Figure 3A).

@@ -424,6 +424,20 @@ For gnomAD and for sources like it:
 
 A v1 `.osa` stores the value as JSON text and does not use the encoding, so the same build in v1 and in v2 can differ in the last digits of a Float.
 
+## How an allele is looked up
+
+A VCF record has one `REF` for all of its `ALT`s, so an allele beside a longer one is written with bases that it does not change: `164 GC G,GA` is a deletion of the `C` at 165, and `C>A` there.
+An allele-level database has a record for each change, with no more bases than the change takes.
+So each allele is looked up as if it had a record of its own: as the VCF wrote it and then, if the database has nothing, by the change alone.
+That is the allele without the bases that `REF` and `ALT` share at either end and, for an indel in a repeat, at the leftmost of its places.
+Moving an indel takes the reference sequence, so a run without one (`--sa-only`, or no `--fasta`) does not do it.
+A database of positions (`phylop`, `gerp`, `dann`, `custom_bed`) is asked for the first base that the allele changes.
+
+The ACMG classifier looks up the results of functional assays (`--functional-evidence`), the curated exceptions to BA1 and ClinVar's splice variants in the same way.
+
+What is found for an allele is therefore what is found for it once the record is split and normalized (`bcftools norm -m- -f reference.fa`).
+The consequence terms and the `ALLELE` subfield are still those of the record as the VCF wrote it, as in VEP ([VEP_DIVERGENCE.md](VEP_DIVERGENCE.md)).
+
 ## Pipe formats
 
 Each value is a pipe-delimited string. Multiple values for the same record

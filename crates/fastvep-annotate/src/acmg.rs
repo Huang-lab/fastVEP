@@ -2,13 +2,13 @@
 //! genotypes of a trio say, handed to [`fastvep_classification`].
 
 use crate::coverage::SourceCoverage;
+use crate::lookup::AlleleQuery;
 use crate::{clipped_span, hgvs_placement};
 use fastvep_cache::providers::SequenceProvider;
 use fastvep_classification::{
     classify, clinvar_partner_class, companion_rarity_in_result, extract_classification_input,
-    is_pure_insertion, reads_exon_edge, reads_hgvs_placement, same_splice_position_pathogenic,
-    AcmgConfig, AnnotatedAllele, CompanionVariant, FunctionalEvidence, FunctionalEvidenceIndex,
-    GenotypeInfo, LoadedSources,
+    reads_exon_edge, reads_hgvs_placement, same_splice_position_pathogenic, AcmgConfig,
+    AnnotatedAllele, CompanionVariant, FunctionalEvidenceIndex, GenotypeInfo, LoadedSources,
 };
 use fastvep_core::{Allele, Consequence, GeneAnnotation, SpliceContext};
 use fastvep_genome::Transcript;
@@ -37,10 +37,8 @@ pub struct Classifier<'a> {
 /// What the classification reads of a record, whichever allele and transcript it is about.
 struct Record<'v> {
     vf: &'v VariationFeature,
-    /// The alleles as the VCF wrote them: the ClinVar splice index is keyed by genomic coordinate.
-    query_alleles: Vec<(String, u64, String, String)>,
     /// One for each alternate allele.
-    functional: Vec<Option<FunctionalEvidence>>,
+    alleles: Vec<AlleleQuery<'v>>,
     sources: LoadedSources,
     proband: Option<GenotypeInfo>,
     mother: Option<GenotypeInfo>,
@@ -78,7 +76,7 @@ impl Classifier<'_> {
         }
         // Taken out of the record, so that the rest of it can be read beside them.
         let mut rows = std::mem::take(&mut vf.transcript_variations);
-        let record = self.record(vf);
+        let record = self.record(vf, sequence);
         let mut row_transcripts = RowTranscripts::new(transcripts);
         for row in &mut rows {
             let gene_annotations = record.gene_annotations(row);
@@ -110,12 +108,17 @@ impl Classifier<'_> {
         vf.transcript_variations = rows;
     }
 
-    fn record<'v>(&self, vf: &'v VariationFeature) -> Record<'v> {
+    fn record<'v>(
+        &self,
+        vf: &'v VariationFeature,
+        sequence: Option<&'v dyn SequenceProvider>,
+    ) -> Record<'v> {
         let (proband, mother, father) = trio_genotypes(vf, self.config, self.sample_names);
         Record {
             vf,
-            query_alleles: vf.query_alleles(),
-            functional: functional_by_alt(self.functional_evidence, vf),
+            alleles: (0..vf.alt_alleles.len())
+                .map(|alt| AlleleQuery::new(vf, alt, sequence))
+                .collect(),
             sources: self.coverage.sources_for(self.sources, vf),
             proband,
             mother,
@@ -134,8 +137,9 @@ impl Classifier<'_> {
         companion_variants: Vec<CompanionVariant>,
     ) -> Option<Box<serde_json::Value>> {
         let vf = record.vf;
+        let chromosome = &vf.position.chromosome;
         let alt = vf.alt_alleles.iter().position(|alt| *alt == aa.allele);
-        let written = alt.and_then(|i| record.query_alleles.get(i));
+        let allele = alt.map(|alt| &record.alleles[alt]);
         let input = extract_classification_input(AnnotatedAllele {
             consequences: &aa.consequences,
             impact: aa.impact,
@@ -151,28 +155,33 @@ impl Classifier<'_> {
             sources: record.sources,
             // `None` for an allele with no coordinate to look up, which is the "cannot tell" that
             // the classifier returns for an index that is not loaded
-            same_splice_position_pathogenic: written.and_then(
-                |(_, pos, ref_allele, alt_allele)| {
-                    same_splice_position_pathogenic(
-                        &aa.consequences,
-                        gene_annotations,
-                        aa.splice.intron_offset,
-                        *pos,
-                        ref_allele,
-                        alt_allele,
-                    )
-                },
-            ),
-            variant_coordinates: written.map(|(_, pos, ref_allele, alt_allele)| {
-                (
-                    vf.position.chromosome.to_string(),
-                    *pos,
-                    ref_allele.clone(),
-                    alt_allele.clone(),
+            same_splice_position_pathogenic: allele.and_then(|allele| {
+                let (pos, reference, alternate) = allele.change();
+                same_splice_position_pathogenic(
+                    &aa.consequences,
+                    gene_annotations,
+                    aa.splice.intron_offset,
+                    pos,
+                    reference,
+                    alternate,
                 )
             }),
-            is_pure_insertion: is_pure_insertion(&vf.ref_allele),
-            functional_evidence: alt.and_then(|i| record.functional[i].clone()),
+            variant_coordinates: allele.map(|allele| {
+                let (pos, reference, alternate) = allele.change();
+                (
+                    chromosome.to_string(),
+                    pos,
+                    reference.to_string(),
+                    alternate.to_string(),
+                )
+            }),
+            is_pure_insertion: allele.map(AlleleQuery::is_pure_insertion),
+            functional_evidence: allele.and_then(|allele| {
+                let curated = self.functional_evidence?;
+                allele.find(|pos, reference, alternate| {
+                    curated.get(chromosome, pos, reference, alternate).cloned()
+                })
+            }),
             allele_supplementary: &aa.supplementary,
             gene_annotations,
             proband_genotype: record.proband.clone(),
@@ -190,7 +199,11 @@ impl Classifier<'_> {
     /// then re-evaluate PM3/BP2 with companion data.
     ///
     /// Takes a slice of records, or a slice of borrows into a batch that holds more than them.
-    pub fn enrich_compound_het<V: BorrowMut<VariationFeature>>(&self, variants: &mut [V]) {
+    pub fn enrich_compound_het<V: BorrowMut<VariationFeature>>(
+        &self,
+        variants: &mut [V],
+        sequence: Option<&dyn SequenceProvider>,
+    ) {
         let Self {
             config: acmg_cfg,
             sample_names,
@@ -347,7 +360,7 @@ impl Classifier<'_> {
                 // Classify the allele again, with its companions
                 let vf: &VariationFeature = variants[info.vf_idx].borrow();
                 let row = &vf.transcript_variations[info.tv_idx];
-                let record = self.record(vf);
+                let record = self.record(vf, sequence);
                 let classification = self.classification(
                     &record,
                     row.gene_symbol.as_deref(),
@@ -543,32 +556,4 @@ pub fn splice_context(
         at_exon_edge: reads_exon_edge(consequences)
             .then(|| transcript.touches_splice_exon_edge(start, end)),
     }
-}
-
-/// Curated functional evidence for each ALT allele of a record, if the run was
-/// given a `--functional-evidence` file that names them.
-///
-/// Resolved for the whole record at once, before the mutable walk over
-/// `transcript_variations` begins, because that walk borrows the record and a
-/// per-allele lookup inside it would need the record again.
-///
-/// Keyed on the record's original VCF coordinates rather than fastVEP's
-/// normalised alleles: the curated file is written by a human reading a VCF, so
-/// that is the form the entry will be in. The result is positional, one slot
-/// per ALT, so one allele's curated result is never applied to its neighbours.
-fn functional_by_alt(
-    index: Option<&FunctionalEvidenceIndex>,
-    vf: &VariationFeature,
-) -> Vec<Option<FunctionalEvidence>> {
-    let empty = || vec![None; vf.alt_alleles.len()];
-    let (Some(index), Some(vcf)) = (index, vf.vcf_fields.as_ref()) else {
-        return empty();
-    };
-    (0..vf.alt_alleles.len())
-        .map(|i| {
-            index
-                .for_vcf_allele(&vcf.chrom, vcf.pos, &vcf.ref_allele, &vcf.alt, i)
-                .cloned()
-        })
-        .collect()
 }

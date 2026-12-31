@@ -203,29 +203,12 @@ impl FunctionalEvidenceIndex {
             .map_err(|e| format!("{}: {}", path.display(), e))
     }
 
-    /// Resolve the entry for one ALT allele of a VCF record.
+    /// Look up one variant, by the `POS`, `REF` and `ALT` that the file gives it. `chrom` may carry a
+    /// `chr` prefix or not.
     ///
-    /// Keyed on the record's *original* VCF coordinates, not fastVEP's
-    /// normalised ones: the curated file is written by a human reading a VCF,
-    /// so `chr1 55039878 CACTGCTGCT C` is what they will have typed, and
-    /// silently requiring the trimmed form would make entries fail to match
-    /// with no diagnostic.
-    ///
-    /// `alt_index` selects from a multi-allelic ALT column, so the curated
-    /// result for one allele of a site is not applied to its neighbours.
-    pub fn for_vcf_allele(
-        &self,
-        chrom: &str,
-        pos: u64,
-        reference: &str,
-        alt_column: &str,
-        alt_index: usize,
-    ) -> Option<&FunctionalEvidence> {
-        let alt = alt_column.split(',').nth(alt_index)?;
-        self.get(chrom, pos, reference, alt)
-    }
-
-    /// Look up one variant. `chrom` may carry a `chr` prefix or not.
+    /// The file is written by a human reading a VCF, so `chr1 55039878 CACTGCTGCT C` is what they
+    /// will have typed, and the caller asks for the variant in that form before any other: silently
+    /// requiring the trimmed one would make entries fail to match with no diagnostic.
     pub fn get(
         &self,
         chrom: &str,

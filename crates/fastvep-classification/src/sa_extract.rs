@@ -939,15 +939,6 @@ pub fn reads_exon_edge(consequences: &[Consequence]) -> bool {
     consequences.contains(&Consequence::SynonymousVariant)
 }
 
-/// True when the reference allele is the empty/"-" allele, i.e. the variant is
-/// a pure insertion or duplication. PVS1's canonical splice track consults this
-/// because inserting bases beside the ±1/±2 dinucleotide does not necessarily
-/// destroy it (a duplication of the acceptor's own base leaves the intron still
-/// ending in AG).
-pub fn is_pure_insertion(ref_allele: &fastvep_core::Allele) -> Option<bool> {
-    Some(*ref_allele == fastvep_core::Allele::Deletion)
-}
-
 /// The class a variant's ClinVar records give it as another variant's partner for PM3 and BP2, as
 /// `(pathogenic, likely_pathogenic)` (see [`ClinvarData::partner_class`]).
 ///

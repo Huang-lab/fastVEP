@@ -1424,7 +1424,7 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
 
             // Phase 2.5: Compound-het enrichment pass (sequential, after parallel annotation)
             let mut vfs: Vec<&mut VariationFeature> = batch.iter_mut().map(|(vf, _)| vf).collect();
-            classifier.enrich_compound_het(&mut vfs);
+            classifier.enrich_compound_het(&mut vfs, annotator.sequence);
         }
         let records = batch.len() as u64;
         let pieces = render_batch(
