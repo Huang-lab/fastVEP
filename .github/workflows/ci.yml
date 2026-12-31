@@ -58,6 +58,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
+      # `--locked`, here and in the test step: what is linted and tested is what
+      # Cargo.lock names, the file that advisories.yml checks. Without it, Cargo
+      # quietly resolves newer versions when Cargo.toml asks for something that
+      # the committed lock file does not have.
+      #
       # Clippy type-checks every target on the way to linting, so this
       # subsumes the `cargo check --workspace --all-targets` that used to run
       # ahead of it - that step only bought a second copy of the same errors.
@@ -68,7 +73,7 @@ jobs:
       # itself lives in `[workspace.lints]`, so a local `cargo clippy` and this
       # step disagree only about `-D`.
       - name: Lint (clippy, warnings are errors)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run all tests (unit + integration)
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
