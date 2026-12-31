@@ -1,7 +1,7 @@
 use fastvep_core::Consequence;
 
 use crate::config::AcmgConfig;
-use crate::sa_extract::ClassificationInput;
+use crate::sa_extract::{ClassificationInput, CompanionVariant};
 use crate::types::{EvidenceCriterion, EvidenceDirection, EvidenceStrength};
 
 /// Evaluate all benign supporting criteria: BP1, BP2, BP3, BP4, BP5, BP6, BP7.
@@ -152,19 +152,37 @@ fn evaluate_bp1(input: &ClassificationInput, config: &AcmgConfig) -> EvidenceCri
 ///    BP2 is an exclusion that holds only if nothing else explains what was seen.
 /// 2. Any inheritance: variant is in cis with a ClinVar pathogenic or likely pathogenic variant (phased).
 fn evaluate_bp2(input: &ClassificationInput, _config: &AcmgConfig) -> EvidenceCriterion {
-    let mut details = serde_json::Map::new();
+    let evidence = |verdict: Option<bool>, summary: String, details| EvidenceCriterion {
+        code: "BP2".to_string(),
+        direction: EvidenceDirection::Benign,
+        strength: EvidenceStrength::Supporting,
+        default_strength: EvidenceStrength::Supporting,
+        met: verdict == Some(true),
+        evaluated: verdict.is_some(),
+        summary,
+        details,
+    };
 
-    if input.companion_variants.is_empty() {
-        return EvidenceCriterion {
-            code: "BP2".to_string(),
-            direction: EvidenceDirection::Benign,
-            strength: EvidenceStrength::Supporting,
-            default_strength: EvidenceStrength::Supporting,
-            met: false,
-            evaluated: false,
-            summary: "No companion variants available for in-trans/in-cis analysis".to_string(),
-            details: serde_json::Value::Null,
+    let companions: Vec<&CompanionVariant> = input
+        .companion_variants
+        .found
+        .iter()
+        .filter(|companion| companion.clinvar.companion_class().is_some())
+        .collect();
+    let complete = input.companion_variants.complete;
+    if companions.is_empty() {
+        let (verdict, summary) = if complete {
+            (
+                Some(false),
+                "ClinVar calls no other variant of the gene in the proband pathogenic or likely pathogenic",
+            )
+        } else {
+            (
+                None,
+                "No companion variants available for in-trans/in-cis analysis",
+            )
         };
+        return evidence(verdict, summary.to_string(), serde_json::Value::Null);
     }
 
     let (dominant, recessive) = input.omim.as_ref().map_or((false, false), |o| {
@@ -172,105 +190,61 @@ fn evaluate_bp2(input: &ClassificationInput, _config: &AcmgConfig) -> EvidenceCr
         (inheritance.dominant, inheritance.recessive)
     });
     let is_dominant = dominant && !recessive;
+
+    // The names of the companions on the same chromosome (in cis) or on the other one.
+    let named = |in_trans: bool| -> Vec<&str> {
+        companions
+            .iter()
+            .filter(|c| c.phase.is_some_and(|phase| phase.in_trans == in_trans))
+            .map(|c| c.name.as_str())
+            .collect()
+    };
+    let (in_cis, in_trans) = (named(false), named(true));
+
+    let mut details = serde_json::Map::new();
     details.insert("is_dominant_gene".into(), serde_json::json!(dominant));
     details.insert("is_recessive_gene".into(), serde_json::json!(recessive));
-
-    // Check for in-cis with pathogenic (any inheritance pattern)
-    let in_cis_pathogenic: Vec<&crate::sa_extract::CompanionVariant> = input
-        .companion_variants
-        .iter()
-        .filter(|cv| cv.is_clinvar_pathogenic_or_likely() && cv.is_in_trans == Some(false))
-        .collect();
-
-    // Check for in-trans with pathogenic in dominant gene
-    let in_trans_pathogenic: Vec<&crate::sa_extract::CompanionVariant> = input
-        .companion_variants
-        .iter()
-        .filter(|cv| cv.is_clinvar_pathogenic_or_likely() && cv.is_in_trans == Some(true))
-        .collect();
-
-    details.insert(
-        "in_cis_pathogenic_count".into(),
-        serde_json::json!(in_cis_pathogenic.len()),
-    );
-    details.insert(
-        "in_trans_pathogenic_count".into(),
-        serde_json::json!(in_trans_pathogenic.len()),
-    );
-
-    // Collect HGVSc for reporting
-    let cis_ids: Vec<String> = in_cis_pathogenic
-        .iter()
-        .filter_map(|cv| cv.hgvsc.clone())
-        .collect();
-    let trans_ids: Vec<String> = in_trans_pathogenic
-        .iter()
-        .filter_map(|cv| cv.hgvsc.clone())
-        .collect();
-    if !cis_ids.is_empty() {
-        details.insert("in_cis_hgvsc".into(), serde_json::json!(cis_ids));
-    }
-    if !trans_ids.is_empty() {
-        details.insert("in_trans_hgvsc".into(), serde_json::json!(trans_ids));
+    for (phase, names) in [("in_cis", &in_cis), ("in_trans", &in_trans)] {
+        details.insert(
+            format!("{phase}_pathogenic_count"),
+            serde_json::json!(names.len()),
+        );
+        if !names.is_empty() {
+            details.insert(format!("{phase}_hgvsc"), serde_json::json!(names));
+        }
     }
 
-    // Trigger 1: In cis with pathogenic (any inheritance)
-    if !in_cis_pathogenic.is_empty() {
-        return EvidenceCriterion {
-            code: "BP2".to_string(),
-            direction: EvidenceDirection::Benign,
-            strength: EvidenceStrength::Supporting,
-            default_strength: EvidenceStrength::Supporting,
-            met: true,
-            evaluated: true,
-            summary: format!(
+    let (verdict, summary) = if !in_cis.is_empty() {
+        // Trigger 1: any inheritance
+        (
+            Some(true),
+            format!(
                 "Observed in cis (same haplotype) with ClinVar pathogenic variant ({} companion(s))",
-                in_cis_pathogenic.len()
+                in_cis.len()
             ),
-            details: serde_json::Value::Object(details),
-        };
-    }
-
-    // Trigger 2: In trans with pathogenic in a gene whose established diseases are dominant only
-    if is_dominant && !in_trans_pathogenic.is_empty() {
-        return EvidenceCriterion {
-            code: "BP2".to_string(),
-            direction: EvidenceDirection::Benign,
-            strength: EvidenceStrength::Supporting,
-            default_strength: EvidenceStrength::Supporting,
-            met: true,
-            evaluated: true,
-            summary: format!(
+        )
+    } else if is_dominant && !in_trans.is_empty() {
+        // Trigger 2: a gene whose established diseases are dominant only
+        (
+            Some(true),
+            format!(
                 "Observed in trans with ClinVar pathogenic variant in dominant gene ({} companion(s))",
-                in_trans_pathogenic.len()
+                in_trans.len()
             ),
-            details: serde_json::Value::Object(details),
-        };
-    }
-
-    // Check if we have any phased data at all (to determine if evaluated)
-    let has_phased_data = input
-        .companion_variants
-        .iter()
-        .any(|cv| cv.is_in_trans.is_some());
-
-    let summary = if has_phased_data {
-        "Phased companion variants do not meet BP2 criteria".to_string()
+        )
+    } else if companions.iter().any(|c| c.phase.is_none()) {
+        (
+            None,
+            "Companion variants are unphased; BP2 requires phased data to determine cis/trans"
+                .to_string(),
+        )
     } else {
-        "Companion variants are unphased; BP2 requires phased data to determine cis/trans"
-            .to_string()
+        (
+            complete.then_some(false),
+            "Phased companion variants do not meet BP2 criteria".to_string(),
+        )
     };
-
-    EvidenceCriterion {
-        code: "BP2".to_string(),
-        direction: EvidenceDirection::Benign,
-        strength: EvidenceStrength::Supporting,
-        default_strength: EvidenceStrength::Supporting,
-        met: false,
-        evaluated: has_phased_data,
-        summary,
-        details: serde_json::Value::Object(details),
-    }
+    evidence(verdict, summary, serde_json::Value::Object(details))
 }
 
 /// BP3: In-frame deletions/insertions in a repetitive region without a known function.
@@ -1587,28 +1561,21 @@ mod tests {
     }
     // ── BP2: the trans arm needs a gene whose established diseases are dominant and none recessive ──
 
-    use crate::sa_extract::{CompanionVariant, OmimData};
+    use crate::sa_extract::OmimData;
+    use crate::test_support::{companion, companions};
 
-    fn bp2_input(phenotypes: &[&str], companions: Vec<CompanionVariant>) -> ClassificationInput {
+    fn bp2_input(phenotypes: &[&str], found: Vec<CompanionVariant>) -> ClassificationInput {
         let mut input = minimal_input();
         input.omim = Some(OmimData {
             mim_number: None,
             phenotypes: Some(phenotypes.iter().map(|p| p.to_string()).collect()),
         });
-        input.companion_variants = companions;
+        input.companion_variants = companions(found);
         input
     }
 
     fn pathogenic_companion(in_trans: Option<bool>) -> CompanionVariant {
-        CompanionVariant {
-            is_clinvar_pathogenic: true,
-            is_clinvar_likely_pathogenic: false,
-            is_in_trans: in_trans,
-            proband_het: true,
-            hgvsc: None,
-            // BP2 does not read the companion's frequency; only PM3 does.
-            meets_pm2: None,
-        }
+        companion("Pathogenic", in_trans)
     }
 
     const AD: &str = "a dominant disease (ClinGen Definitive/AD, MONDO:0000001)";
@@ -1618,11 +1585,7 @@ mod tests {
     const XL: &str = "an X-linked disease (ClinGen Definitive/XL, MONDO:0000005)";
 
     fn likely_pathogenic_companion(in_trans: Option<bool>) -> CompanionVariant {
-        CompanionVariant {
-            is_clinvar_pathogenic: false,
-            is_clinvar_likely_pathogenic: true,
-            ..pathogenic_companion(in_trans)
-        }
+        companion("Likely_pathogenic", in_trans)
     }
 
     /// BP2 counts a Likely pathogenic partner as it does a Pathogenic one, as PM3's Table 1 does
@@ -1667,7 +1630,7 @@ mod tests {
             assert!(!evaluate_bp2(&input, &AcmgConfig::default()).met, "{name}");
         }
         let mut unknown = minimal_input();
-        unknown.companion_variants = vec![pathogenic_companion(Some(true))];
+        unknown.companion_variants = companions(vec![pathogenic_companion(Some(true))]);
         assert!(!evaluate_bp2(&unknown, &AcmgConfig::default()).met);
     }
 
@@ -1687,5 +1650,31 @@ mod tests {
             let r = evaluate_bp2(&input, &AcmgConfig::default());
             assert!(r.met, "{phenotypes:?}: {}", r.summary);
         }
+    }
+
+    /// "None" is an answer only from a search that asked about every variant of the gene, and a
+    /// companion of unknown phase may be in cis: neither is a criterion that is not met.
+    #[test]
+    fn test_bp2_is_evaluated_only_where_the_answer_is_known() {
+        let evaluated = |input: &ClassificationInput| {
+            let r = evaluate_bp2(input, &AcmgConfig::default());
+            assert!(!r.met, "{}", r.summary);
+            r.evaluated
+        };
+        let in_trans = pathogenic_companion(Some(true));
+        let unphased = pathogenic_companion(None);
+
+        assert!(!evaluated(&minimal_input()), "nobody looked");
+        assert!(evaluated(&bp2_input(&[AR], vec![])), "there is none");
+        assert!(evaluated(&bp2_input(&[AR], vec![in_trans.clone()])));
+        assert!(!evaluated(&bp2_input(&[AR], vec![unphased.clone()])));
+        assert!(!evaluated(&bp2_input(
+            &[AR],
+            vec![in_trans.clone(), unphased]
+        )));
+
+        let mut incomplete = bp2_input(&[AR], vec![in_trans]);
+        incomplete.companion_variants.complete = false;
+        assert!(!evaluated(&incomplete), "another one may be in cis");
     }
 }

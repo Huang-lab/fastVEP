@@ -1,16 +1,25 @@
 //! The trio of a run: which columns of the VCF its samples have, and what their genotypes say.
+//!
+//! What else the proband has in a gene is in [`companions`](crate::companions), and which chromosomes
+//! two of its alleles are on in [`phase`](crate::phase).
 
+use crate::companions::Companions;
 use anyhow::{bail, Result};
 use fastvep_classification::{GenotypeInfo, TrioConfig};
 use fastvep_io::sample::GenotypeCall;
 use fastvep_io::variant::VariationFeature;
 
-/// The samples of a trio, by the place of each among the samples of the VCF.
+/// The samples of a trio, by the place of each among the samples of the VCF, and the variants of the
+/// proband that the others of their genes are assessed against.
 #[derive(Debug)]
 pub struct Trio {
     proband: usize,
     mother: Option<usize>,
     father: Option<usize>,
+    /// What the genotype of a parent has to pass to say what the child has from that parent.
+    min_depth: u32,
+    min_gq: u32,
+    pub(crate) companions: Companions,
 }
 
 /// The genotypes of a trio at one record. `None` for a parent who is not in the trio, and for a
@@ -49,6 +58,9 @@ impl Trio {
                 .as_ref()
                 .map(|name| column("father", name))
                 .transpose()?,
+            min_depth: names.min_depth,
+            min_gq: names.min_gq,
+            companions: Companions::default(),
         };
         let parents = [trio.mother, trio.father];
         if parents.contains(&Some(trio.proband))
@@ -66,21 +78,28 @@ impl Trio {
 
     /// What the genotypes of the trio say at `vf`.
     pub(crate) fn calls(&self, vf: &VariationFeature) -> TrioCalls {
-        // the FORMAT column, and then one for each sample
-        let Some([format, samples @ ..]) = vf.vcf_fields.as_ref().map(|vcf| vcf.rest.as_slice())
-        else {
-            return TrioCalls::default();
-        };
-        let call = |column: Option<usize>| GenotypeCall::read(format, samples.get(column?)?);
         TrioCalls {
-            proband: call(Some(self.proband)),
-            mother: call(self.mother),
-            father: call(self.father),
+            proband: call(vf, self.proband),
+            mother: self.mother.and_then(|column| call(vf, column)),
+            father: self.father.and_then(|column| call(vf, column)),
         }
+    }
+
+    /// Whether the genotype of a parent is good enough to say what the child has from that parent.
+    pub(crate) fn relies_on(&self, genotype: &GenotypeInfo) -> bool {
+        genotype.passes_quality(self.min_depth, self.min_gq)
     }
 }
 
-/// What a genotype says of one allele of its record: `number` is 1 for the first alternate allele.
+/// The genotype call in the sample column numbered `column` of `vf`.
+fn call(vf: &VariationFeature, column: usize) -> Option<GenotypeCall> {
+    // the FORMAT column, and then one for each sample
+    let (format, samples) = vf.vcf_fields.as_ref()?.rest.split_first()?;
+    GenotypeCall::read(format, samples.get(column)?)
+}
+
+/// What a genotype says of the allele numbered `number` in it: 0 is the reference, and the alternate
+/// alleles count from 1.
 pub(crate) fn genotype_of(call: &GenotypeCall, number: u32) -> GenotypeInfo {
     let mut genotype = GenotypeInfo {
         depth: call.depth,
@@ -89,7 +108,7 @@ pub(crate) fn genotype_of(call: &GenotypeCall, number: u32) -> GenotypeInfo {
     };
     for allele in &call.alleles {
         match allele {
-            Some(allele) if *allele == number => genotype.copies += 1,
+            Some(it) if *it == number => genotype.copies += 1,
             Some(_) => genotype.others += 1,
             None => genotype.uncalled += 1,
         }
@@ -184,7 +203,7 @@ mod tests {
 
     #[test]
     fn a_genotype_is_counted_for_one_allele_of_the_record() {
-        let of = |genotype: &str, number| {
+        let of = |genotype: &str, number: u32| {
             let call = GenotypeCall::read("GT:DP:GQ", genotype).unwrap();
             let genotype = genotype_of(&call, number);
             assert_eq!(

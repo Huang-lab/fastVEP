@@ -8,10 +8,12 @@
 
 mod acmg;
 mod colocated;
+mod companions;
 pub mod coverage;
 mod hgvs_normalize;
 mod hgvsp;
 mod lookup;
+mod phase;
 pub mod pick;
 pub mod sv;
 mod trio;
@@ -453,7 +455,7 @@ impl AnnotationContext {
                 ..Default::default()
             });
 
-        let trio = acmg_config
+        let mut trio = acmg_config
             .and_then(|config| config.trio.as_ref())
             .map(|names| Trio::new(names, &vcf_parser.sample_names()))
             .transpose()?;
@@ -466,7 +468,7 @@ impl AnnotationContext {
             functional_evidence: self.functional_evidence.as_ref(),
             sources: self.loaded_sources(),
             coverage: &coverage,
-            trio: trio.as_ref(),
+            trio: None,
         });
         let annotator = VariantAnnotator {
             transcripts: &self.transcript_provider,
@@ -487,13 +489,12 @@ impl AnnotationContext {
             total_length: false,
             source: self.gff3_source.as_deref(),
         };
+        if let Some(trio) = &mut trio {
+            trio.find_companions(&annotator, variants.iter().map(Ok))?;
+        }
+        let annotator = annotator.for_trio(trio.as_ref());
         for vf in &mut variants {
             annotator.annotate(vf, &KnownVariants::default());
-        }
-
-        // The compound-het pass sees the variants of the text together, once each is annotated.
-        if let Some(classifier) = classifier.filter(|c| c.trio.is_some()) {
-            classifier.enrich_compound_het(&mut variants, annotator.sequence);
         }
 
         Ok(variants
@@ -518,7 +519,6 @@ pub fn annotate_sa_only_scaffold(vf: &mut VariationFeature) {
                 sv_allele: None,
                 consequences: vec![],
                 impact: fastvep_core::Impact::Modifier,
-                splice: Default::default(),
                 location: TranscriptLocation::default(),
                 protein_position: None,
                 amino_acids: None,
@@ -568,7 +568,6 @@ pub fn annotate_intergenic(vf: &mut VariationFeature) {
                 sv_allele: None,
                 consequences: vec![Consequence::IntergenicVariant],
                 impact: fastvep_core::Impact::Modifier,
-                splice: Default::default(),
                 location: TranscriptLocation::default(),
                 protein_position: None,
                 amino_acids: None,

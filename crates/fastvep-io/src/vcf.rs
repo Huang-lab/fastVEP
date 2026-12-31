@@ -39,6 +39,7 @@ pub struct VcfParser<R: Read> {
     /// Lines read so far, for a message that says where.
     line_no: u64,
     lenient: bool,
+    quiet: bool,
     skipped: u64,
     /// Records Ensembl VEP skips too (a structural variant of a type it has no class for, a
     /// deletion with no extent, a variant beyond `--max_sv_size`), which are told of and counted
@@ -87,6 +88,7 @@ impl<R: Read> VcfParser<R> {
             line_buf,
             line_no,
             lenient: false,
+            quiet: false,
             skipped: 0,
             declined: 0,
             options: ParseOptions::default(),
@@ -107,6 +109,12 @@ impl<R: Read> VcfParser<R> {
     /// worse of the two. What stops the run is still a file that cannot be read at all.
     pub fn lenient(mut self) -> Self {
         self.lenient = true;
+        self
+    }
+
+    /// Do not tell of the records that are skipped: for a reading of a file that is read again.
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
         self
     }
 
@@ -168,13 +176,13 @@ impl<R: Read> VcfParser<R> {
                 Ok(vf) => return Ok(Some(vf)),
                 Err(e) if e.downcast_ref::<Skipped>().is_some() => {
                     self.declined += 1;
-                    if self.declined <= SKIPPED_REPORTED {
+                    if self.declined <= SKIPPED_REPORTED && !self.quiet {
                         eprintln!("warning: skipped line {} of the VCF: {e}", self.line_no);
                     }
                 }
                 Err(e) if self.lenient => {
                     self.skipped += 1;
-                    if self.skipped <= SKIPPED_REPORTED {
+                    if self.skipped <= SKIPPED_REPORTED && !self.quiet {
                         let message = format!("{e:#}");
                         let shown: String = message.chars().take(240).collect();
                         eprintln!(

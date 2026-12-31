@@ -3,20 +3,19 @@
 
 use crate::coverage::SourceCoverage;
 use crate::lookup::AlleleQuery;
+use crate::phase::CarriedAllele;
 use crate::trio::{genotype_of, Trio, TrioCalls};
 use crate::{clipped_span, hgvs_placement};
 use fastvep_cache::providers::SequenceProvider;
 use fastvep_classification::{
-    classify, clinvar_partner_class, companion_rarity_in_result, extract_classification_input,
-    reads_exon_edge, reads_hgvs_placement, same_splice_position_pathogenic, AcmgConfig,
-    AnnotatedAllele, CompanionVariant, FunctionalEvidenceIndex, LoadedSources,
+    classify, extract_classification_input, reads_exon_edge, reads_hgvs_placement,
+    same_splice_position_pathogenic, AcmgConfig, AnnotatedAllele, FunctionalEvidenceIndex,
+    LoadedSources,
 };
 use fastvep_core::{Allele, Consequence, GeneAnnotation, SpliceContext};
 use fastvep_genome::Transcript;
 use fastvep_io::sample::GenotypeCall;
 use fastvep_io::variant::{AlleleAnnotation, TranscriptVariation, VariationFeature};
-use std::borrow::BorrowMut;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// What a run classifies its variants with.
@@ -43,6 +42,9 @@ struct Record<'v> {
     alleles: Vec<AlleleQuery<'v>>,
     sources: LoadedSources,
     calls: TrioCalls,
+    /// One for each alternate allele, `None` for one that the proband does not have beside another.
+    /// There are none in a run without a trio.
+    carried: Vec<Option<CarriedAllele>>,
 }
 
 impl<'v> Record<'v> {
@@ -74,16 +76,18 @@ impl Classifier<'_> {
         if vf.sv.is_some() {
             return;
         }
-        // Taken out of the record, so that the rest of it can be read beside them.
+        // Taken out of the record, and the alleles out of their row, so that the rest of each can be
+        // read beside them.
         let mut rows = std::mem::take(&mut vf.transcript_variations);
         let record = self.record(vf, sequence);
         let mut row_transcripts = RowTranscripts::new(transcripts);
         for row in &mut rows {
+            let mut alleles = std::mem::take(&mut row.allele_annotations);
             let gene_annotations = record.gene_annotations(row);
             let transcript = row_transcripts.of(&row.transcript_id);
-            for aa in &mut row.allele_annotations {
-                if let Some(transcript) = transcript {
-                    aa.splice = splice_context(
+            for aa in &mut alleles {
+                let splice = transcript.map(|transcript| {
+                    splice_context(
                         sequence,
                         &record.vf.position.chromosome,
                         transcript,
@@ -92,18 +96,17 @@ impl Classifier<'_> {
                         &record.vf.ref_allele,
                         &aa.allele,
                         &aa.consequences,
-                    );
-                }
+                    )
+                });
                 aa.acmg_classification = self.classification(
                     &record,
-                    row.gene_symbol.as_deref(),
-                    row.canonical,
-                    &gene_annotations,
+                    row,
                     aa,
-                    // found in a second pass, once every record is annotated
-                    Vec::new(),
+                    splice.unwrap_or_default(),
+                    &gene_annotations,
                 );
             }
+            row.allele_annotations = alleles;
         }
         vf.transcript_variations = rows;
     }
@@ -113,25 +116,34 @@ impl Classifier<'_> {
         vf: &'v VariationFeature,
         sequence: Option<&'v dyn SequenceProvider>,
     ) -> Record<'v> {
+        let alleles: Vec<_> = (0..vf.alt_alleles.len())
+            .map(|alt| AlleleQuery::new(vf, alt, sequence))
+            .collect();
+        let calls = self.trio.map(|trio| trio.calls(vf)).unwrap_or_default();
+        let carried = |trio| {
+            let changes = alleles.iter().map(AlleleQuery::change);
+            changes
+                .zip(1..)
+                .map(|(change, number)| CarriedAllele::new(trio, vf, number, change, &calls))
+                .collect()
+        };
         Record {
             vf,
-            alleles: (0..vf.alt_alleles.len())
-                .map(|alt| AlleleQuery::new(vf, alt, sequence))
-                .collect(),
+            carried: self.trio.map(carried).unwrap_or_default(),
+            alleles,
             sources: self.coverage.sources_for(self.sources, vf),
-            calls: self.trio.map(|trio| trio.calls(vf)).unwrap_or_default(),
+            calls,
         }
     }
 
-    /// The classification of one allele on one transcript, as the row carries it.
+    /// The classification of `aa`, an allele of `row`, as the row carries it.
     fn classification(
         &self,
         record: &Record<'_>,
-        gene_symbol: Option<&str>,
-        is_canonical: bool,
-        gene_annotations: &[&GeneAnnotation],
+        row: &TranscriptVariation,
         aa: &AlleleAnnotation,
-        companion_variants: Vec<CompanionVariant>,
+        splice: SpliceContext,
+        gene_annotations: &[&GeneAnnotation],
     ) -> Option<Box<serde_json::Value>> {
         let vf = record.vf;
         let chromosome = &vf.position.chromosome;
@@ -140,15 +152,20 @@ impl Classifier<'_> {
         // A genotype numbers the alternate alleles from 1, in the order of the record.
         let genotype =
             |call: &Option<GenotypeCall>| Some(genotype_of(call.as_ref()?, alt? as u32 + 1));
+        let companions = |trio: &Trio| {
+            let carried = record.carried[alt?].as_ref()?;
+            let gene = row.gene_symbol.as_deref()?;
+            Some(trio.companions(carried, chromosome, gene, &row.transcript_id))
+        };
         let input = extract_classification_input(AnnotatedAllele {
             consequences: &aa.consequences,
             impact: aa.impact,
-            gene_symbol,
-            is_canonical,
+            gene_symbol: row.gene_symbol.as_deref(),
+            is_canonical: row.canonical,
             amino_acids: aa.amino_acids.as_ref(),
             protein_position: aa.protein_position.map(|(first, _)| first),
             hgvs_c: aa.hgvsc.as_deref(),
-            splice: aa.splice,
+            splice,
             exon: aa.exon,
             protein_length: aa.protein_length,
             escapes_nmd: aa.escapes_nmd,
@@ -160,7 +177,7 @@ impl Classifier<'_> {
                 same_splice_position_pathogenic(
                     &aa.consequences,
                     gene_annotations,
-                    aa.splice.intron_offset,
+                    splice.intron_offset,
                     pos,
                     reference,
                     alternate,
@@ -187,173 +204,11 @@ impl Classifier<'_> {
             proband_genotype: genotype(&record.calls.proband),
             mother_genotype: genotype(&record.calls.mother),
             father_genotype: genotype(&record.calls.father),
-            companion_variants,
+            companion_variants: self.trio.and_then(companions).unwrap_or_default(),
         });
         serde_json::to_value(classify(&input, self.config))
             .ok()
             .map(Box::new)
-    }
-
-    /// Compound-het enrichment pass: after all variants are annotated,
-    /// group by gene and identify companion variant relationships,
-    /// then re-evaluate PM3/BP2 with companion data.
-    ///
-    /// Takes a slice of records, or a slice of borrows into a batch that holds more than them.
-    pub fn enrich_compound_het<V: BorrowMut<VariationFeature>>(
-        &self,
-        variants: &mut [V],
-        sequence: Option<&dyn SequenceProvider>,
-    ) {
-        let Some(trio) = self.trio else {
-            return;
-        };
-        // Collect per-gene variant info: (variant_index, gene_symbol, ClinVar P/LP flags, proband_het, is_phased, hgvsc, allele_indices for phase)
-        struct VariantGeneInfo {
-            vf_idx: usize,
-            tv_idx: usize,
-            aa_idx: usize,
-            is_clinvar_pathogenic: bool,
-            is_clinvar_likely_pathogenic: bool,
-            /// Whether the variant meets PM2's frequency threshold (`CompanionVariant::meets_pm2`)
-            meets_pm2: Option<bool>,
-            proband_het: bool,
-            is_phased: bool,
-            /// Proband's allele indices for phase comparison
-            proband_alleles: Vec<Option<u32>>,
-            hgvsc: Option<String>,
-        }
-
-        let mut gene_variants: HashMap<String, Vec<VariantGeneInfo>> = HashMap::new();
-
-        for (vf_idx, record) in variants.iter().enumerate() {
-            let vf: &VariationFeature = record.borrow();
-            // a structural variant has no classification to enrich (see the pass above)
-            if vf.sv.is_some() {
-                continue;
-            }
-            let proband = trio.calls(vf).proband;
-
-            for (tv_idx, tv) in vf.transcript_variations.iter().enumerate() {
-                let gene_sym = match tv.gene_symbol.as_deref() {
-                    Some(g) if !g.is_empty() && g != "-" => g.to_string(),
-                    _ => continue,
-                };
-
-                for (aa_idx, aa) in tv.allele_annotations.iter().enumerate() {
-                    // The class PM3 scores the partner by. It is read from the ClinVar record and not
-                    // from a met PP5 or PS4: those are off by default, and a met PP5 does not say
-                    // Pathogenic from Likely pathogenic.
-                    let (clinvar_p_from_sa, clinvar_lp_from_sa) =
-                        clinvar_partner_class(&aa.supplementary);
-
-                    // Whether it is rare enough to count as another variant's companion for PM3: the
-                    // verdict its own classification recorded (see `CompanionVariant::meets_pm2`).
-                    let meets_pm2 = companion_rarity_in_result(aa.acmg_classification.as_deref());
-
-                    let alt = vf.alt_alleles.iter().position(|alt| *alt == aa.allele);
-                    let proband_het = proband
-                        .as_ref()
-                        .zip(alt)
-                        .is_some_and(|(call, alt)| genotype_of(call, alt as u32 + 1).is_het());
-                    let is_phased = proband.as_ref().is_some_and(|call| call.phased);
-                    let proband_alleles = proband
-                        .as_ref()
-                        .map(|call| call.alleles.clone())
-                        .unwrap_or_default();
-
-                    gene_variants
-                        .entry(gene_sym.clone())
-                        .or_default()
-                        .push(VariantGeneInfo {
-                            vf_idx,
-                            tv_idx,
-                            aa_idx,
-                            is_clinvar_pathogenic: clinvar_p_from_sa,
-                            is_clinvar_likely_pathogenic: clinvar_lp_from_sa,
-                            meets_pm2,
-                            proband_het,
-                            is_phased,
-                            proband_alleles,
-                            hgvsc: aa.hgvsc.clone(),
-                        });
-                }
-            }
-        }
-
-        // For each gene with multiple het variants, build companion relationships and re-classify
-        for gene_infos in gene_variants.values() {
-            let het_variants: Vec<&VariantGeneInfo> =
-                gene_infos.iter().filter(|v| v.proband_het).collect();
-            if het_variants.len() < 2 {
-                continue;
-            }
-
-            // For each het variant, build companion list from other het variants in the gene
-            for info in &het_variants {
-                let companions: Vec<CompanionVariant> = het_variants
-                    .iter()
-                    .filter(|other| {
-                        other.vf_idx != info.vf_idx
-                            || other.tv_idx != info.tv_idx
-                            || other.aa_idx != info.aa_idx
-                    })
-                    .map(|other| {
-                        // Determine trans/cis from phase information
-                        let is_in_trans = if info.is_phased && other.is_phased {
-                            // Both phased: check if they're on different haplotypes
-                            // In a phased genotype like 0|1 vs 1|0, alleles at same index
-                            // come from the same parent. So het 0|1 and 1|0 means they're
-                            // on different haplotypes (trans).
-                            if info.proband_alleles.len() >= 2 && other.proband_alleles.len() >= 2 {
-                                let info_alt_on_first = info
-                                    .proband_alleles
-                                    .first()
-                                    .is_some_and(|a| a.is_some_and(|v| v > 0));
-                                let other_alt_on_first = other
-                                    .proband_alleles
-                                    .first()
-                                    .is_some_and(|a| a.is_some_and(|v| v > 0));
-                                // If alt alleles are on different haplotypes, they're in trans
-                                Some(info_alt_on_first != other_alt_on_first)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-
-                        CompanionVariant {
-                            is_clinvar_pathogenic: other.is_clinvar_pathogenic,
-                            is_clinvar_likely_pathogenic: other.is_clinvar_likely_pathogenic,
-                            is_in_trans,
-                            proband_het: other.proband_het,
-                            hgvsc: other.hgvsc.clone(),
-                            meets_pm2: other.meets_pm2,
-                        }
-                    })
-                    .collect();
-
-                if companions.is_empty() {
-                    continue;
-                }
-
-                // Classify the allele again, with its companions
-                let vf: &VariationFeature = variants[info.vf_idx].borrow();
-                let row = &vf.transcript_variations[info.tv_idx];
-                let record = self.record(vf, sequence);
-                let classification = self.classification(
-                    &record,
-                    row.gene_symbol.as_deref(),
-                    row.canonical,
-                    &record.gene_annotations(row),
-                    &row.allele_annotations[info.aa_idx],
-                    companions,
-                );
-                variants[info.vf_idx].borrow_mut().transcript_variations[info.tv_idx]
-                    .allele_annotations[info.aa_idx]
-                    .acmg_classification = classification;
-            }
-        }
     }
 }
 

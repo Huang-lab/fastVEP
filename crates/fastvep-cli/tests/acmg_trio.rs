@@ -159,6 +159,15 @@ fn world_of(
     tmp
 }
 
+/// Damage a database where its records are, as a bad disk or a bad copy does: it still opens, and every
+/// lookup in it fails.
+fn damage(database: &Path) {
+    let mut bytes = fs::read(database).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0xff;
+    fs::write(database, bytes).unwrap();
+}
+
 /// What a run is asked besides the files of the world.
 #[derive(Clone, Copy)]
 struct Asked<'a> {
@@ -257,6 +266,37 @@ fn through_the_library(dir: &Path, asked: &Asked<'_>) -> anyhow::Result<Vec<Row>
     let vcf = fs::read_to_string(dir.join("trio.vcf")).unwrap();
     let variants = ctx.annotate_vcf_text_with_acmg(&vcf, asked.pick().resolve(), Some(&acmg))?;
     Ok(rows(&variants))
+}
+
+/// What a run of the `fastvep` binary did.
+struct Ran {
+    ran: bool,
+    stdout: String,
+    stderr: String,
+}
+
+impl Ran {
+    fn variants(&self) -> Vec<Value> {
+        serde_json::from_str(&self.stdout).unwrap_or_else(|e| panic!("{e}: {}", self.stderr))
+    }
+}
+
+/// Run the binary on `input` in the world in `dir`, with its VCF on the standard input as well.
+fn binary(dir: &Path, input: &str, options: &[&str]) -> Ran {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_fastvep"))
+        .current_dir(dir)
+        .args(["annotate", "-i", input, "-o", "-", "--gff3", "genes.gff3"])
+        .args(["--fasta", "genome.fa", "--sa-dir", "sa"])
+        .args(["--output-format", "json", "--no-progress"])
+        .args(options)
+        .stdin(fs::File::open(dir.join("trio.vcf")).unwrap())
+        .output()
+        .unwrap();
+    Ran {
+        ran: run.status.success(),
+        stdout: String::from_utf8(run.stdout).unwrap(),
+        stderr: String::from_utf8(run.stderr).unwrap(),
+    }
 }
 
 fn rows(variants: &[Value]) -> Vec<Row> {
@@ -616,6 +656,292 @@ fn a_homozygote_scores_a_point_only_where_the_parents_are_said_not_to_be_related
     );
 }
 
+// ── Which variants are partners ────────────────────────────────────────────────────────────────
+
+/// A child with one heterozygous pathogenic variant has no compound heterozygote, however many
+/// transcripts the gene has and however often the VCF has the variant. The rows of the variant on
+/// the other transcripts were taken for other variants of the gene: with three transcripts it was
+/// PM3 at Moderate, with nine at Very Strong and Likely pathogenic, and phased it was BP2, in cis
+/// with itself.
+#[test]
+fn a_variant_is_not_its_own_partner() {
+    for child in ["0/1", "0|1"] {
+        for transcripts in [1, 3, 9] {
+            let once = trio_vcf(&[(165, child, "0/1", "0/0")]);
+            let twice = records(&[
+                (165, "A", child, "0/1", "0/0"),
+                (165, "A,G", child, "0/1", "0/0"),
+            ]);
+            for vcf in [once, twice] {
+                let tmp = world_of(
+                    &gff3(transcripts),
+                    &[(165, RARE)],
+                    &[(165, "Pathogenic")],
+                    &vcf,
+                );
+                each_way(tmp.path(), |which, all| {
+                    let alone = at(all, 165);
+                    assert_eq!(
+                        met_codes(alone),
+                        ["PM2_Supporting"],
+                        "{which}, {child}, {transcripts} transcripts: {alone}"
+                    );
+                });
+            }
+        }
+    }
+}
+
+/// The partner is one variant on each of the gene's transcripts, and scores once.
+#[test]
+fn a_partner_counts_once_however_many_transcripts_the_gene_has() {
+    for transcripts in [1, 3, 9] {
+        let tmp = world_of(
+            &gff3(transcripts),
+            &[(165, RARE), (168, RARE)],
+            &[(168, "Pathogenic")],
+            &trio_vcf(&[(165, "0|1", "0/1", "0/0"), (168, "1|0", "0/0", "0/1")]),
+        );
+        each_way(tmp.path(), |which, all| {
+            let assessed = at(all, 165);
+            assert_eq!(
+                (met_codes(assessed), pm3_points(all, 165)),
+                (vec!["PM2_Supporting".into(), "PM3".into()], 1.0),
+                "{which}, {transcripts} transcripts: {assessed}"
+            );
+            let partner = at(all, 168);
+            assert_eq!(
+                met_codes(partner),
+                ["PM2_Supporting"],
+                "{which}, {transcripts} transcripts: ClinVar has nothing on the other: {partner}"
+            );
+        });
+    }
+}
+
+/// SVI awards points to a proband and adds them up over probands ("each proband is awarded a point
+/// value", "the combined point value of all proband occurrences is then summed"). A child in whom
+/// the variant is in trans with two pathogenic ones is one proband, and one point.
+#[test]
+fn one_proband_is_one_observation_however_many_partners_it_has() {
+    let tmp = world(
+        &[(165, RARE), (168, RARE), (171, RARE)],
+        &[(168, "Pathogenic"), (171, "Pathogenic")],
+        &trio_vcf(&[
+            (165, "0|1", "0/1", "0/0"),
+            (168, "1|0", "0/0", "0/1"),
+            (171, "1|0", "0/0", "0/1"),
+        ]),
+    );
+    each_way(tmp.path(), |which, all| {
+        let assessed = at(all, 165);
+        assert_eq!(pm3_points(all, 165), 1.0, "{which}: {assessed}");
+        assert_eq!(
+            met_codes(assessed),
+            ["PM2_Supporting", "PM3"],
+            "{which}: {assessed}"
+        );
+    });
+}
+
+/// A gene can be hundreds of thousands of bases long, and what lies between two of its variants in
+/// the VCF of a genome is more than a batch of the CLI, which looked for partners in one batch: with
+/// 1,022 records between them the pair was found and with 1,023 it was not.
+#[test]
+fn a_pair_is_found_however_many_records_lie_between() {
+    for between in [0, 1_022, 1_023, 3_000] {
+        let mut vcf = trio_vcf(&[(165, "0|1", "0/1", "0/0")]);
+        for _ in 0..between {
+            vcf.push_str("1\t166\t.\tC\tG\t.\tPASS\t.\tGT\t0/0\t0/0\t0/0\n");
+        }
+        vcf.push_str("1\t168\t.\tC\tA\t.\tPASS\t.\tGT\t1|0\t0/0\t0/1\n");
+        let tmp = world(&[(165, RARE), (168, RARE)], &[(168, "Pathogenic")], &vcf);
+        each_way(tmp.path(), |which, all| {
+            assert_eq!(
+                pm3_points(all, 165),
+                1.0,
+                "{which}, {between} records between: {}",
+                at(all, 165)
+            );
+        });
+    }
+}
+
+/// A gene of another name inside an intron of `PM3TEST`, and one that begins within its second exon.
+fn with_neighbours() -> String {
+    let mut gff = gff3(1);
+    for (name, start, end) in [("NESTED", 240, 299), ("TWIN", 167, 220)] {
+        gff.push_str(&format!(
+            "1\ttest\tgene\t{start}\t{end}\t.\t+\t.\tID=gene:ENSG_{name};Name={name};gene_name={name};biotype=protein_coding\n\
+             1\ttest\tmRNA\t{start}\t{end}\t.\t+\t.\tID=transcript:ENST_{name};Parent=gene:ENSG_{name};biotype=protein_coding;tag=Ensembl_canonical\n\
+             1\ttest\texon\t{start}\t{end}\t.\t+\t.\tID=exon:E_{name};Parent=transcript:ENST_{name};rank=1\n\
+             1\ttest\tCDS\t{start}\t{end}\t.\t+\t0\tID=CDS:ENSP_{name};Parent=transcript:ENST_{name}\n"
+        ));
+    }
+    gff
+}
+
+/// A variant is pathogenic for the gene it does something to. One that is missense in a gene inside
+/// an intron of another is an `intron_variant` of the other, and no partner of the other's variants.
+#[test]
+fn a_partner_is_a_partner_in_the_gene_that_it_does_something_to() {
+    let tmp = world_of(
+        &with_neighbours(),
+        &[(165, RARE), (250, RARE)],
+        &[(250, "Pathogenic")],
+        &trio_vcf(&[(165, "0|1", "0/1", "0/0"), (250, "1|0", "0/0", "0/1")]),
+    );
+    each_way(tmp.path(), |which, all| {
+        let assessed = at(all, 165);
+        assert_eq!(
+            met_codes(assessed),
+            ["PM2_Supporting"],
+            "{which}: {assessed}"
+        );
+    });
+}
+
+/// A pick leaves a variant one row, and the partner's can be the row of another gene: `TWIN`, which
+/// has the canonical transcript, for a variant that is missense in both.
+#[test]
+fn a_partner_is_found_whichever_gene_the_pick_gives_it() {
+    let tmp = world_of(
+        &with_neighbours(),
+        &[(165, RARE), (168, RARE)],
+        &[(168, "Pathogenic")],
+        &trio_vcf(&[(165, "0|1", "0/1", "0/0"), (168, "1|0", "0/0", "0/1")]),
+    );
+    let asked = Asked {
+        pick: true,
+        distance: 0,
+        ..TRIO
+    };
+    each_way_asked(tmp.path(), &asked, |which, all| {
+        assert!(
+            all.iter().any(|r| r.position == 168 && r.gene == "TWIN"),
+            "{which}: the pick keeps the row of the other gene: {all:?}"
+        );
+        assert_eq!(pm3_points(all, 165), 1.0, "{which}: {}", at(all, 165));
+    });
+}
+
+/// That nothing was found is an answer only where ClinVar was asked. Without a ClinVar, and for a gene
+/// with a variant that it could not be read for, PM3 and BP2 are not evaluated.
+#[test]
+fn a_partner_that_could_not_be_looked_up_is_not_one_that_is_not_there() {
+    let trio = trio_vcf(&[(165, "0|1", "0/1", "0/0"), (168, "1|0", "0/0", "0/1")]);
+    let rare = [(165, RARE), (168, RARE)];
+    let evaluated =
+        |all: &[Row]| ["PM3", "BP2"].map(|code| criterion(at(all, 165), code)["evaluated"] == true);
+
+    // a ClinVar that has nothing of the pair, and the same run without one
+    let nothing_there = world(&rare, &[(171, "Pathogenic")], &trio);
+    each_way(nothing_there.path(), |which, all| {
+        assert_eq!(evaluated(all), [true, true], "{which}: {}", at(all, 165));
+    });
+    let no_clinvar = world(&rare, &[], &trio);
+    each_way(no_clinvar.path(), |which, all| {
+        assert_eq!(evaluated(all), [false, false], "{which}: {}", at(all, 165));
+    });
+
+    // one that opens, and fails at every lookup
+    let damaged = world(&rare, &[(168, "Pathogenic")], &trio);
+    each_way(damaged.path(), |which, all| {
+        assert_eq!(pm3_points(all, 165), 1.0, "{which}: {}", at(all, 165));
+    });
+    damage(&damaged.path().join("sa/clinvar.osa"));
+    each_way(damaged.path(), |which, all| {
+        assert_eq!(evaluated(all), [false, false], "{which}: {}", at(all, 165));
+    });
+}
+
+/// The VCF is read once for the partners and once for the variants, and one that comes through a pipe
+/// can be read once. The two runs write the same, and only the piped one says that it keeps a copy.
+#[test]
+fn a_trio_through_a_pipe_is_annotated_as_from_its_file() {
+    let vcf = trio_vcf(&[(165, "0|1", "0/1", "0/0"), (168, "1|0", "0/0", "0/1")]);
+    let tmp = world(&[(165, RARE), (168, RARE)], &[(168, "Pathogenic")], &vcf);
+    let run = |input: &str| {
+        let run = binary(tmp.path(), input, &["--acmg", "--proband", "child"]);
+        assert!(run.ran, "{input}: {}", run.stderr);
+        assert!(run.stderr.contains("The proband has 1 variant(s)"));
+        run
+    };
+    let from_the_file = run("trio.vcf");
+    assert!(!from_the_file.stderr.contains("Keeping a copy"));
+    let all = rows(&from_the_file.variants());
+    assert_eq!(pm3_points(&all, 165), 1.0, "{}", at(&all, 165));
+    // `/dev/stdin` is the same stream by a name that looks like a file's
+    for input in ["-", "/dev/stdin"] {
+        let piped = run(input);
+        assert!(piped.stderr.contains("Keeping a copy"), "{}", piped.stderr);
+        assert_eq!(piped.stdout, from_the_file.stdout, "{input}");
+    }
+}
+
+/// A partner that the VCF has in two records is one partner, and a record that cannot be read is told of
+/// once, though the VCF is read twice.
+#[test]
+fn what_the_vcf_has_twice_is_counted_once_and_what_is_read_twice_is_told_once() {
+    let mut vcf = trio_vcf(&[(165, "0|1", "0/0", "0/0"), (168, "0|1", "0/0", "0/0")]);
+    vcf.push_str("1\t168\t.\tC\tA,G\t.\tPASS\t.\tGT\t0|1\t0/0\t0/0\n");
+    vcf.push_str("1\tnowhere\t.\tC\tA\t.\tPASS\t.\tGT\t0|1\t0/0\t0/0\n");
+    let tmp = world(&[(165, RARE)], &[(168, "Pathogenic")], &vcf);
+    let run = binary(tmp.path(), "trio.vcf", &["--acmg", "--proband", "child"]);
+    assert!(run.ran, "{}", run.stderr);
+    assert_eq!(
+        run.stderr.matches("skipped line").count(),
+        1,
+        "{}",
+        run.stderr
+    );
+    let all = rows(&run.variants());
+    let bp2 = criterion(at(&all, 165), "BP2");
+    assert_eq!(bp2["details"]["in_cis_pathogenic_count"], 1, "{bp2}");
+}
+
+/// The variants that a run with a proband writes are those of a run without one, each once and in the
+/// order of the VCF, with the same rows apart from the classification. 2,100 records are two batches
+/// and a part of one, and one in fifty is a partner of the others.
+#[test]
+fn a_run_with_a_proband_writes_every_variant_once() {
+    let genome = reference();
+    let mut vcf = trio_vcf(&[]);
+    let mut pathogenic = Vec::new();
+    for i in 0..2_100_u64 {
+        let position = 161 + i / 35;
+        let carried = i % 50 == 0 && genome[position as usize - 1..].starts_with('C');
+        if carried {
+            pathogenic.push((position, "Pathogenic"));
+        }
+        vcf.push_str(&format!(
+            "1\t{position}\tv{i}\t{}\t{}\t.\tPASS\t.\tGT\t{}\t0/0\t0/0\n",
+            &genome[position as usize - 1..position as usize],
+            if genome[position as usize - 1..].starts_with('A') {
+                "G"
+            } else {
+                "A"
+            },
+            if carried { "0/1" } else { "0/0" },
+        ));
+    }
+    assert!(pathogenic.len() > 5, "{pathogenic:?}");
+    let tmp = world(&[(165, RARE)], &pathogenic, &vcf);
+    let variants = |options: &[&str]| {
+        let run = binary(tmp.path(), "trio.vcf", options);
+        assert!(run.ran, "{}", run.stderr);
+        let mut variants = run.variants();
+        let rows = variants
+            .iter_mut()
+            .flat_map(|v| v["transcript_consequences"].as_array_mut().unwrap());
+        rows.for_each(|row| drop(row.as_object_mut().unwrap().remove("acmg")));
+        variants
+    };
+    let without = variants(&["--acmg"]);
+    assert_eq!(without.len(), 2_100);
+    assert_eq!(variants(&["--acmg", "--proband", "child"]), without);
+}
+
 // ── What a genotype says of one allele ─────────────────────────────────────────────────────────
 
 /// A record of a cohort has the alternate alleles of everybody in it. The child has `A` and nobody
@@ -790,5 +1116,223 @@ fn a_sample_that_the_vcf_does_not_have_is_an_error() {
                 "{error}"
             );
         }
+    }
+}
+
+/// The options that name the samples say when they do nothing: a run with `--mother` alone was a run
+/// with no trio, and so was one without `--acmg`.
+#[test]
+fn an_option_of_the_trio_that_does_nothing_says_so() {
+    let vcf = trio_vcf(&[(165, "0/1", "0/0", "0/0")]);
+    let tmp = world(&[(165, RARE)], &[], &vcf);
+    let run = |options| binary(tmp.path(), "trio.vcf", options);
+    let mother_alone = run(&["--acmg", "--mother", "mother"]);
+    assert!(!mother_alone.ran);
+    assert!(mother_alone.stderr.contains("there is no --proband"));
+    let without_acmg = run(&["--proband", "child"]);
+    assert!(without_acmg.ran);
+    let said = "--proband is read by --acmg, which is not set";
+    assert!(
+        without_acmg.stderr.contains(said),
+        "{}",
+        without_acmg.stderr
+    );
+}
+
+// ── Which chromosome of the child a variant is on ──────────────────────────────────────────────
+
+/// What the change at `position` has from its partner: PM3's points, and whether BP2 is met.
+fn of_the_pair(all: &[Row], position: u64) -> (f64, bool) {
+    let assessed = at(all, position);
+    (points(assessed), met(assessed, "BP2"))
+}
+
+const IN_TRANS: (f64, bool) = (1.0, false);
+const IN_CIS: (f64, bool) = (0.0, true);
+const PHASE_UNKNOWN: (f64, bool) = (0.5, false);
+
+/// The change at 165 assessed against a pathogenic one at 168, for the child, the mother and the
+/// father at each.
+fn check_pair(
+    how: &str,
+    asked: &Asked<'_>,
+    at_165: [&str; 3],
+    at_168: [&str; 3],
+    expected: (f64, bool),
+) {
+    let ([a, b, c], [d, e, f]) = (at_165, at_168);
+    let tmp = world(
+        &[(165, RARE), (168, RARE)],
+        &[(168, "Pathogenic")],
+        &trio_vcf(&[(165, a, b, c), (168, d, e, f)]),
+    );
+    each_way_asked(tmp.path(), asked, |which, all| {
+        assert_eq!(
+            of_the_pair(all, 165),
+            expected,
+            "{which}, {how}: {}",
+            at(all, 165)
+        );
+    });
+}
+
+/// Phased genotypes say on which chromosome each allele is, among the genotypes of one phase set
+/// (VCF 4.3, `PS`). Read-backed phasing gives each stretch of the genome a set of its own, and two
+/// genotypes of different sets were compared as if one set had both.
+#[test]
+fn phased_genotypes_are_compared_within_a_phase_set() {
+    let none = "./.";
+    for (how, at_165, at_168, expected) in [
+        ("one set", "0|1:30:99:165", "1|0:30:99:165", IN_TRANS),
+        ("one set", "0|1:30:99:165", "0|1:30:99:165", IN_CIS),
+        ("two sets", "0|1:30:99:165", "1|0:30:99:168", PHASE_UNKNOWN),
+        ("two sets", "0|1:30:99:165", "0|1:30:99:168", PHASE_UNKNOWN),
+        ("no set is one set", "0|1:30:99", "1|0:30:99:.", IN_TRANS),
+        ("no set is one set", "0|1", "0|1", IN_CIS),
+        (
+            "one has a set",
+            "0|1:30:99:165",
+            "0|1:30:99:.",
+            PHASE_UNKNOWN,
+        ),
+        (
+            "one is not phased",
+            "0|1:30:99:165",
+            "0/1:30:99:165",
+            PHASE_UNKNOWN,
+        ),
+    ] {
+        check_pair(
+            how,
+            &TRIO,
+            [at_165, none, none],
+            [at_168, none, none],
+            expected,
+        );
+    }
+}
+
+/// The parents say which chromosome of the child an allele is on, where its genotype does not: each
+/// parent gave the child one.
+#[test]
+fn the_parents_say_which_chromosome_an_allele_came_on() {
+    let (het, hom, reference) = ("0/1:30:99", "1/1:30:99", "0/0:30:99");
+    for (how, at_165, at_168, expected) in [
+        (
+            "one from each",
+            [het, reference],
+            [reference, het],
+            IN_TRANS,
+        ),
+        (
+            "both from the mother",
+            [het, reference],
+            [het, reference],
+            IN_CIS,
+        ),
+        (
+            "both from the father",
+            [reference, het],
+            [reference, het],
+            IN_CIS,
+        ),
+        // a homozygous mother gave the child her allele, so the reference came from the father
+        (
+            "a homozygous parent",
+            [hom, het],
+            [reference, het],
+            IN_TRANS,
+        ),
+        // either parent can have given it
+        (
+            "both parents have one",
+            [het, het],
+            [reference, het],
+            PHASE_UNKNOWN,
+        ),
+        // it arose in the child, on either chromosome
+        (
+            "one is de novo",
+            [reference, reference],
+            [reference, het],
+            PHASE_UNKNOWN,
+        ),
+        // the mother lacks the partner, and so it is not from her
+        (
+            "the call of one parent is poor",
+            [het, reference],
+            [reference, "0/1:3:5"],
+            IN_TRANS,
+        ),
+        (
+            "the calls of both parents are poor",
+            [het, reference],
+            ["0/0:3:5", "0/1:3:5"],
+            PHASE_UNKNOWN,
+        ),
+        (
+            "no depth or quality",
+            ["0/1", "0/0"],
+            ["0/0", "0/1"],
+            PHASE_UNKNOWN,
+        ),
+    ] {
+        let ([m, f], [n, g]) = (at_165, at_168);
+        check_pair(how, &TRIO, [het, m, f], [het, n, g], expected);
+    }
+}
+
+/// One parent is enough for SVI where that parent has one of the two: "if only one parent is tested
+/// and found to carry one allele, variants can be counted as in trans". A parent who has neither
+/// gave the child the chromosome without them.
+#[test]
+fn one_parent_who_has_one_of_the_two_puts_them_in_trans() {
+    let (het, reference) = ("0/1:30:99", "0/0:30:99");
+    let mother_only = Asked {
+        father: None,
+        ..TRIO
+    };
+    for (how, at_165, at_168, expected) in [
+        ("she has the partner", reference, het, IN_TRANS),
+        ("she has the variant", het, reference, IN_TRANS),
+        ("she has neither", reference, reference, IN_CIS),
+        ("she has both", het, het, PHASE_UNKNOWN),
+        ("her call is poor", reference, "0/1:3:5", PHASE_UNKNOWN),
+    ] {
+        check_pair(
+            how,
+            &mother_only,
+            [het, at_165, "./."],
+            [het, at_168, "./."],
+            expected,
+        );
+    }
+}
+
+/// A child who has both alternate alleles of a record has one on each chromosome, whether the
+/// genotype is phased or not, and whether the VCF has them in one record or in two. Unphased they
+/// were a pair of unknown phase, and phased (`1|2`) they were read as in cis.
+#[test]
+fn two_alleles_at_one_position_are_in_trans() {
+    let one_record = |child: &str| records(&[(168, "A,G", child, "0/1:30:99", "0/2:30:99")]);
+    let two_records = records(&[
+        (168, "A", "1/0", "0/1", "0/0"),
+        (168, "G", "0/1", "0/0", "0/1"),
+    ]);
+    for vcf in [
+        one_record("1/2:30:99"),
+        one_record("1|2:30:99"),
+        one_record("2|1:30:99:168"),
+        two_records,
+    ] {
+        let tmp = world(&[(168, RARE)], &[(168, "Pathogenic")], &vcf);
+        each_way(tmp.path(), |which, all| {
+            let assessed = in_gene(all, 168, "G", "PM3TEST");
+            assert_eq!(
+                (points(assessed), met(assessed, "BP2")),
+                IN_TRANS,
+                "{which}: {assessed}"
+            );
+        });
     }
 }

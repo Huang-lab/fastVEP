@@ -1,7 +1,7 @@
 use crate::known::{AlleleKnown, KnownCells};
 use fastvep_core::{
-    Allele, Consequence, GeneAnnotation, GenomicPosition, Impact, SpliceContext, Strand,
-    StructuralVariant, TranscriptLocation, VariantType,
+    Allele, Consequence, GeneAnnotation, GenomicPosition, Impact, Strand, StructuralVariant,
+    TranscriptLocation, VariantType,
 };
 use std::sync::Arc;
 
@@ -133,15 +133,6 @@ pub struct AlleleAnnotation {
     /// The exon the change starts in, as `(rank, total)`, for the ACMG last-exon
     /// test. The `EXON` cell is `location.exon`.
     pub exon: Option<(u32, u32)>,
-    /// Where this allele sits against the transcript's exons and introns, for
-    /// the ACMG criteria and for nothing else.
-    ///
-    /// Filled in by the classification pass, for the rows `--pick` kept, the way
-    /// `hgvsc` is filled in only under `--hgvs`: finding it walks the
-    /// transcript's exons and, for an indel, the reference. It is stored here and
-    /// not recomputed because the compound-heterozygote pass classifies a row a
-    /// second time, long after the transcript models are out of reach.
-    pub splice: SpliceContext,
     pub distance: Option<i64>,
     /// Full-length peptide of the transcript, in residues. `None` for
     /// non-coding transcripts.

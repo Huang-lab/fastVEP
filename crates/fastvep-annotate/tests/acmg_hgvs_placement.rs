@@ -52,29 +52,16 @@ fn write(path: &Path, contents: &str) {
 
 /// Annotate `records` (`POS REF ALT` rows) through the library entry point.
 fn annotate(records: &[(u64, String, String)]) -> Vec<Value> {
-    annotate_over(
-        GFF3,
-        ACMG_CONFIG,
-        PickFlags::default(),
-        &vcf_text(records, None),
-    )
+    annotate_over(GFF3, ACMG_CONFIG, PickFlags::default(), &vcf_text(records))
 }
 
 /// The VCF the fixture's tests send. With `proband_gt` the records carry a FORMAT
 /// column and one sample, `P`, holding that genotype.
-fn vcf_text(records: &[(u64, String, String)], proband_gt: Option<&str>) -> String {
+fn vcf_text(records: &[(u64, String, String)]) -> String {
     let mut vcf =
-        String::from("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO");
-    if proband_gt.is_some() {
-        vcf.push_str("\tFORMAT\tP");
-    }
-    vcf.push('\n');
+        String::from("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
     for (pos, r, a) in records {
-        vcf.push_str(&format!("1\t{pos}\t.\t{r}\t{a}\t.\tPASS\t."));
-        if let Some(gt) = proband_gt {
-            vcf.push_str(&format!("\tGT:DP:GQ\t{gt}:30:99"));
-        }
-        vcf.push('\n');
+        vcf.push_str(&format!("1\t{pos}\t.\t{r}\t{a}\t.\tPASS\t.\n"));
     }
     vcf
 }
@@ -311,7 +298,7 @@ fn lib_pick_keeping_the_second_model_places_the_change_against_that_model() {
         pick: true,
         ..Default::default()
     };
-    let vcf = vcf_text(&[repeat_insertion()], None);
+    let vcf = vcf_text(&[repeat_insertion()]);
     let out = annotate_over(&two_model_gff3("B"), ACMG_CONFIG, pick, &vcf);
     let rows = out[0]["transcript_consequences"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "--pick keeps one row: {}", out[0]);
@@ -338,7 +325,7 @@ fn lib_pick_keeping_the_first_model_places_the_change_against_that_model() {
         pick: true,
         ..Default::default()
     };
-    let vcf = vcf_text(&[repeat_insertion()], None);
+    let vcf = vcf_text(&[repeat_insertion()]);
     let out = annotate_over(&two_model_gff3("A"), ACMG_CONFIG, pick, &vcf);
     let rows = out[0]["transcript_consequences"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "--pick keeps one row: {}", out[0]);
@@ -358,7 +345,7 @@ fn lib_flag_pick_places_each_row_against_its_own_model() {
         flag_pick: true,
         ..Default::default()
     };
-    let vcf = vcf_text(&[repeat_insertion()], None);
+    let vcf = vcf_text(&[repeat_insertion()]);
     let out = annotate_over(&two_model_gff3("B"), ACMG_CONFIG, pick, &vcf);
     let rows = out[0]["transcript_consequences"].as_array().unwrap();
     assert_eq!(rows.len(), 2, "--flag-pick keeps both rows: {}", out[0]);
@@ -404,35 +391,4 @@ fn lib_pvs1_still_fires_for_a_deletion_that_removes_a_whole_exon() {
         "PVS1 stood down for a deletion that spans an exon: {pvs1}"
     );
     assert!(met(v, "PVS1"), "{pvs1}");
-}
-
-/// The compound-heterozygote pass classifies a variant a second time once its
-/// companions are known, from the splice context stored on the allele. A pass
-/// that rebuilt the input without it would hand the placed variant back its
-/// PVS1, so this runs two heterozygous variants of one gene and checks both that
-/// the second pass happened and that the placement survived it.
-#[test]
-fn lib_compound_het_second_pass_keeps_the_placement() {
-    let seq = reference();
-    // Exon 2 holds the second variant, a missense at its fifth codon.
-    let missense = (170u64, seq[169..170].to_string(), "A".to_string());
-    let vcf = vcf_text(&[repeat_insertion(), missense], Some("0/1"));
-    let config = format!("{ACMG_CONFIG}[trio]\nproband = \"P\"\n");
-    let out = annotate_over(GFF3, &config, PickFlags::default(), &vcf);
-
-    let dup = &out[0];
-    let bp2 = criterion(dup, "BP2");
-    assert!(
-        !bp2["summary"]
-            .as_str()
-            .unwrap()
-            .contains("No companion variants available"),
-        "the companion pass did not run for this variant: {bp2}"
-    );
-    let pvs1 = criterion(dup, "PVS1");
-    assert!(!met(dup, "PVS1"), "{pvs1}");
-    assert_eq!(
-        pvs1["details"]["hgvs_placement"],
-        serde_json::json!({"kind": "intronic", "offset": 8})
-    );
 }

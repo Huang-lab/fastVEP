@@ -41,7 +41,7 @@ that drove each call in `details.pp3_source` / `details.ps1_path` /
 | PS4 | Strong | Prevalence in affected vs controls | **NotEvaluated by default** — requires case-control statistics. Optional legacy proxy via `use_clinvar_stars_as_ps4_proxy` |
 | PM1 | Moderate | Mutational hotspot / functional domain | ClinVar protein-position density. Capped against PP3 per Pejaver 2022 |
 | PM2 | Supporting* | Absent / extremely rare in population | gnomAD raw AF, **inheritance-aware** (not recessive-only: AF ≤ 0.00004; recessive-only: AF ≤ 0.00007, which equals the Hearing Loss VCEP's recessive threshold; SVI PM2 v1.0 gives no frequency) |
-| PM3 | Supporting/Moderate/Strong/VeryStrong | In trans with pathogenic (recessive) | **SVI PM3 v1.0 points-based**: P / LP companion × phasing × hom-occurrence → 0.5 / 1.0 / 2.0 / 4.0 thresholds |
+| PM3 | Supporting/Moderate | In trans with pathogenic (recessive) | **SVI PM3 v1.0 points-based**: the points of one proband, by its P / LP companion and the phase, or by its homozygosity → 0.5 / 1.0 thresholds |
 | PM4 | Moderate | Protein length change | Consequence (in-frame indel, stop-loss) |
 | PM5 | Moderate | Novel missense at known pathogenic position | ClinVar protein-position index (different alt AA) |
 | PM6 | Moderate | De novo, parentage assumed (`parentage_confirmed = false`) | VCF genotype (proband + both parents) + DP/GQ thresholds. Mutually exclusive with PS2 |
@@ -136,22 +136,21 @@ A gene whose established diseases fall under more than one mode of inheritance i
 
 ### PM3 v1.0 Points Scoring (SVI)
 
-| Observation | Points |
+| The proband | Points |
 |-------------|--------|
-| Confirmed in-trans + co-occurring **Pathogenic** | 1.0 |
-| Confirmed in-trans + co-occurring **Likely Pathogenic** | 0.5 |
-| Phase unknown + Pathogenic | 0.5 |
-| Phase unknown + Likely Pathogenic | 0.25 |
-| Homozygous proband observation | 0.5 (capped at 1.0 total) |
+| Confirmed in trans with a **Pathogenic** or **Likely pathogenic** companion | 1.0 |
+| Phase unknown, with a Pathogenic one | 0.5 |
+| Phase unknown, with a Likely pathogenic one | 0.25 |
+| Homozygous | 0.5 (1.0 with `pm3_non_consanguineous`) |
 
-| Total points | Strength |
-|--------------|----------|
-| ≥ 0.5 | PM3_Supporting |
-| ≥ 1.0 | PM3 (Moderate) |
-| ≥ 2.0 | PM3_Strong |
-| ≥ 4.0 | PM3_VeryStrong |
+| Points | Strength |
+|--------|----------|
+| 0.5 | PM3_Supporting |
+| 1.0 | PM3 (Moderate) |
 
+A run has one proband, and with several companions it has the points of the one that is worth most.
 In-cis companions are excluded from PM3 (those count toward BP2).
+The benchmark has no proband, so neither criterion is met in it.
 
 ### BA1 Exception List (Ghosh 2018)
 

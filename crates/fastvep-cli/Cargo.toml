@@ -32,9 +32,10 @@ serde_json = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
 mimalloc = { workspace = true }
+# A VCF that comes through a pipe and has to be read twice (`--proband`) is kept in an unnamed file.
+tempfile = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 fastvep-sa = { workspace = true }
 # Building a bgzipped + tabix-indexed GFF3 fixture in-process, so the
 # region-restricted load path is covered without an htslib dependency.

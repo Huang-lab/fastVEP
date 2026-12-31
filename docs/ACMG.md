@@ -1016,7 +1016,7 @@ The gene-disease validity gate degrades the other way round, and deliberately: w
 | **PS4** | Strong | Prevalence in affected >> controls | Case-control statistics (NotEvaluated by default; ClinVar review-stars proxy is invalid per SVI, opt in via `use_clinvar_stars_as_ps4_proxy`) | No (Partial in proxy mode) |
 | **PM1** | Moderate | Mutational hotspot / critical domain **without benign variation** - both halves of Richards 2015's wording are tested, so a window that also holds benign ClinVar missense does not count. NotEvaluated where the gene has no established gene-disease relationship: a cluster of assertions in an uncurated gene is not evidence of a critical region | ClinVar protein density (both directions) + ClinGen GDV | Yes (with .oga) |
 | **PM2** | Supporting* | Absent/rare in population databases - inheritance-aware: AD/unknown fires at AF ≤ 0.00004 (published VCEP practice and a sweep; see "Choosing the PM2 threshold for dominant genes"), recessive-only at AF ≤ 0.00007 (equal to the Hearing Loss VCEP's recessive threshold, swept for the ACMG manuscript and flat; SVI v1.0 lowers PM2 to Supporting and gives no frequency). NotEvaluated wherever BA1/BS1/BS2 are: absence is only evidence when the database could have seen the variant | gnomAD AF + QC flags + inheritance (ClinGen's curated mode, or the words of an OMIM phenotype) | Yes |
-| **PM3** | Supporting → Very Strong* | In trans with pathogenic (recessive); points-based per SVI v1.0 Table 1 (in-trans/P or LP=1.0pt, unphased/P=0.5pt, unphased/LP=0.25pt, hom=0.5pt or 1.0pt if `pm3_non_consanguineous`); allele must meet the PM2 rarity threshold | Phased VCF + ClinVar + gnomAD | Yes (with trio) |
+| **PM3** | Supporting, Moderate* | In trans with pathogenic (recessive); points-based per SVI v1.0 Table 1 (in-trans/P or LP=1.0pt, unphased/P=0.5pt, unphased/LP=0.25pt, hom=0.5pt or 1.0pt if `pm3_non_consanguineous`), given once for the one proband of a run; both alleles must meet the PM2 rarity threshold | VCF genotypes + ClinVar + gnomAD | Yes (with a proband) |
 | **PM4** | Moderate | Protein length change (in-frame/stop-loss). Not applied where HGVS places the change wholly inside an intron beyond ±2: no exon base is edited, so the protein is unchanged | Consequence type + HGVS placement | Yes |
 | **PM5** | Moderate | Different pathogenic missense at same residue | ClinVar protein index | Yes (with .oga) |
 | **PM6** | Moderate | De novo, in neither parent, with the parentage assumed (`parentage_confirmed = false`) | Trio VCF genotypes | Yes (with both parents) |
@@ -1038,7 +1038,7 @@ The gene-disease validity gate degrades the other way round, and deliberately: w
 | **BS3** | Strong | Functional studies show no damage. Read from `--functional-evidence`; suppresses PP3/BP4/BP7 for that variant | Curated TSV | Yes (with file) |
 | **BS4** | Strong | Lack of segregation | Pedigree data | No |
 | **BP1** | Supporting | Missense in a gene where primarily truncating variants cause disease. Requires both the constraint signature (high pLI, low misZ) **and** a mutation spectrum without an established missense mechanism (< `bp1_max_pathogenic_missense` pathogenic missense in the ClinVar protein index) | pLI + misZ + ClinVar protein index | Yes |
-| **BP2** | Supporting | In trans/cis with pathogenic | Phased VCF + ClinVar | Yes (with trio) |
+| **BP2** | Supporting | In cis with pathogenic, or in trans with it in a gene whose diseases are dominant only | VCF genotypes + ClinVar | Yes (with a proband) |
 | **BP3** | Supporting | In-frame indel in repeat region. Not applied where HGVS places the change wholly inside an intron beyond ±2 | Consequence + HGVS placement + RepeatMasker | Yes (with .osi) |
 | **BP4** | Supporting-Very Strong | Computational evidence (benign) - REVEL **missense-only** with Very Strong band at ≤ 0.003 (Pejaver 2022) + SpliceAI ≤ 0.1 → Supporting (Walker 2023). BP4-splice is withheld from PVS1-territory consequences, from deep-exonic missense, and from in-frame indels / stop-lost / protein-altering variants, for which no calibrated benign predictor exists - except where HGVS places the change wholly inside an intron beyond ±2, which makes it as splice-assessable as any other intronic variant. A splice BP4 is also set aside beside a PP3 met from REVEL (reconciliation rule below). | REVEL + SpliceAI + HGVS placement | Yes |
 | **BP5** | Supporting | Alternate molecular basis in case | Case-level analysis | No |
@@ -1102,16 +1102,18 @@ So enabling the flag makes fastVEP more faithful to the guideline and less conco
 
 ### PM3 Strength Grading (SVI v1.0 Points)
 
-PM3 sums points across compound-het / homozygous observations and maps the total to a strength tier.
+PM3 gives the proband points for what is on the other chromosome, and the points decide the strength.
+The recommendation gives them to a proband ("each proband is awarded a point value") and sums them over probands.
+A run has one proband, so it has one observation: a proband with several companions has the points of the one that is worth most, and not their sum.
 The assessed allele must meet the PM2 rarity threshold. If the frequency evidence is insufficient to evaluate PM2, PM3 is not evaluated either.
 
-| Scenario | Points |
+| The proband | Points |
 |---|---|
-| Confirmed in-trans + Pathogenic or Likely Pathogenic companion | 1.0 |
-| Phase unknown + Pathogenic | 0.5 |
-| Phase unknown + Likely Pathogenic | 0.25 |
-| Homozygous occurrence (proband hom-alt) | 0.5 |
-| Homozygous occurrence, parents known not to be consanguineous (`pm3_non_consanguineous = true`) | 1.0 |
+| Confirmed in trans with a Pathogenic or Likely pathogenic companion | 1.0 |
+| Phase unknown, with a Pathogenic one | 0.5 |
+| Phase unknown, with a Likely pathogenic one | 0.25 |
+| Homozygous | 0.5 |
+| Homozygous, parents known not to be consanguineous (`pm3_non_consanguineous = true`) | 1.0 |
 
 The points are those of Table 1 of the ClinGen SVI recommendation, which is marked "updated April 21, 2025".
 Two rows of that table are not scored, and that is deliberate.
@@ -1126,14 +1128,16 @@ The setting changes only the points: a homozygote at a common allele still earns
 
 Every row needs the variant and the companion to meet PM2, as set out below.
 
-| Total points | PM3 strength |
+| Points | PM3 strength |
 |---|---|
-| ≥ 0.5 | `PM3_Supporting` |
-| ≥ 1.0 | `PM3` (Moderate) |
-| ≥ 2.0 | `PM3_Strong` |
-| ≥ 4.0 | `PM3_Very_Strong` |
+| 0.5 | `PM3_Supporting` |
+| 1.0 | `PM3` (Moderate) |
+
+`PM3_Strong` takes 2.0 points and `PM3_VeryStrong` 4.0, which are two and four probands with a companion confirmed in trans.
+A run never gives them: whoever has other probands adds their points to those that `details.total_points` reports.
 
 In-cis companions are excluded (they count toward BP2 instead).
+How a companion is found, and what says which chromosome it is on, is in [Compound Heterozygote Detection](#compound-heterozygote-detection-pm3--bp2).
 A companion is Pathogenic or Likely pathogenic by its own ClinVar record.
 `Likely_pathogenic` (ClinVar's spelling) is Likely pathogenic, a record that names both (`Pathogenic/Likely_pathogenic`) is read as Pathogenic, and a conflicting record is neither.
 A met PP5 or PS4 is not read, because PP5 does not say Pathogenic from Likely pathogenic and both are off by default.
@@ -1141,12 +1145,12 @@ BP2 counts a companion of either class.
 Requires recessive inheritance in the gene's disease annotation: ClinGen's curated `AR` or `SD` on an established curation, or the words of an OMIM phenotype.
 
 The ClinGen SVI recommendation (v1.0, "Allele Frequency") makes PM3 "contingent on the allele frequency of the variant being assessed and the variant presumably on the other allele both being sufficiently rare (meets PM2 threshold)", to avoid applying it to "high frequency variants that are likely to occur in trans with P/LP variants based on frequency".
-So the variant has to pass the test PM2 applies, the same function with the same thresholds (4e-5 or 7e-5 by gene inheritance, or a per-gene `pm2_af_threshold`), and a companion scores only if its own PM2 was met.
+So the variant has to pass the test PM2 applies, the same function with the same thresholds (4e-5 or 7e-5 by gene inheritance, or a per-gene `pm2_af_threshold`), and a companion scores only if it passes the same test.
 A common allele is homozygous in a recessive gene because it is common, so a homozygous proband at an allele frequency of 0.3 is no evidence, and earns `BA1` and no `PM3`.
-Where PM2 itself cannot be assessed (gnomAD rejected the site, the record has no frequency, or no gnomAD database is loaded) PM3 is reported as not evaluated, and a companion in that state is not counted.
+Where PM2 itself cannot be assessed (gnomAD rejected the site, the record has no frequency, or no gnomAD database is loaded) PM3 is reported as not evaluated.
+A companion in that state is not counted, and PM3 is reported as not evaluated if it rests on that one.
 A companion left out for its frequency is named in `details.breakdown` (`skipped(c.1521_1523del): too frequent (does not meet PM2)`), and the variant's own test is in `details.pm2_rarity`.
-A gene with an AD and an AR disease is read as the cautious reading for PM2's threshold (the AD one), and PM3's frequency test follows it in the call for the gene as a whole; the entry for the recessive disease in `per_disorder` applies the recessive threshold to the variant.
-A companion's PM2 is read once, from its own call for the gene as a whole, so in such a gene a companion between the two thresholds is left out in every entry.
+A gene with an AD and an AR disease is read as the cautious reading for PM2's threshold (the AD one), and PM3's frequency test follows it in the call for the gene as a whole; the entry for the recessive disease in `per_disorder` applies the recessive threshold, to the variant and to its companion.
 
 ### Anti-Double-Counting (Reconciliation Pass)
 
@@ -1313,10 +1317,37 @@ Its points depend on whether the patient's phenotype is the gene's and how speci
 And it lowers the strength by one level for a recessive condition with no second pathogenic variant in the gene.
 
 ### Compound Heterozygote Detection (PM3 / BP2)
-After individual variant classification, a second pass groups variants by gene:
-- **PM3** (Supporting → Very Strong): In a recessive-inheritance gene, the proband is het or hom for the variant. Companions in trans / phase-unknown contribute points (1.0 in trans for Pathogenic or Likely pathogenic; 0.5 / 0.25 for Pathogenic / Likely pathogenic with the phase unknown), and a homozygous occurrence adds 0.5 (1.0 with `pm3_non_consanguineous`). The assessed allele must meet PM2's rarity threshold, for a homozygote as much as for a compound heterozygote. Total points ≥ 0.5 / 1.0 / 2.0 / 4.0 map to `PM3_Supporting` / `PM3` / `PM3_Strong` / `PM3_Very_Strong`. Phase-aware: uses phased genotypes (VCF `|` separator) when available.
-- **BP2** (Supporting): Variant is in cis with a ClinVar pathogenic variant, or in trans with pathogenic in a gene whose established diseases are dominant and none recessive.
-  Requires phased data.
+
+PM3 and BP2 ask what else the proband has in the gene.
+The other variant, the companion, is one that the proband has beside another allele (a heterozygous call) and that ClinVar calls Pathogenic or Likely pathogenic.
+Companions are looked for in the whole VCF before any variant is classified, so it does not matter how far apart the two are in the file.
+The VCF is read twice for that, and one that comes through a pipe is copied to the temporary directory first.
+
+A variant is a companion in the gene that it does most to: one whose protein it changes, or if there is none one that it is synonymous or beside a splice site in, or that it lies in, or the nearest.
+A missense variant of a gene that lies in an intron of another is no companion of the variants of the other.
+
+What says which chromosomes the two are on is read in this order, and `details.breakdown` names it for each companion in trans.
+
+| Evidence | The two are |
+|---|---|
+| Two alleles of one genotype (`1/2`), or two substitutions of one base | in trans |
+| Genotypes of the proband that were phased together (`0\|1` and `1\|0`, with the same phase set `PS` or none) | in trans if the alleles are on different sides, in cis if they are on the same |
+| Genotypes of the parents | in trans if the two can only be from different parents, in cis if they can only be from the same one |
+| One parent tested, who has one of the two and not the other | in trans ("if only one parent is tested and found to carry one allele, variants can be counted as in trans", ClinGen SVI PM3 v1.0) |
+
+The genotype of a parent is read where it passes the quality thresholds of the trio.
+Where nothing in the table applies, and where the phased genotypes contradict those of the parents, the phase is unknown.
+
+- **PM3** (Supporting or Moderate): in a gene with a recessive disease, the companion is in trans or its phase is unknown, or the proband is homozygous for the variant ([points](#pm3-strength-grading-svi-v10-points)).
+- **BP2** (Supporting): the companion is in cis, or in trans in a gene whose established diseases are dominant and none recessive.
+  A companion of unknown phase does not decide it.
+
+A variant can meet both, if the proband has a companion on each chromosome.
+Both are evaluated and not met for a variant with no companion, and not evaluated if companions could not be looked for: with no ClinVar loaded, or one that could not be read for a variant of the gene.
+
+Two things are for the user to see to.
+PM3 is evidence only from an affected proband ("this evidence should only be applied if the individual is affected"), which a VCF does not say.
+And the proband's own genotypes are taken as they are, whatever their depth, quality or `FILTER`, so filter the VCF before a run.
 
 ## Output Format
 
@@ -1410,6 +1441,10 @@ crates/fastvep-classification/src/
 VCF Input
   |
   v
+Search for Companions (if a proband is named)
+  |  The whole VCF: what the proband has beside another allele and ClinVar calls pathogenic
+  |  Then the VCF from its top again, for the variants
+  v
 Consequence Prediction (fastvep-consequence)
   |
   v
@@ -1420,18 +1455,11 @@ Supplementary Annotation (fastvep-sa)
 Gene-Level Annotation (fastvep-sa .oga)
   |  OMIM, gnomAD gene constraints, ClinVar protein index
   v
-Sample Genotype Extraction (if trio configured)
-  |  Parse FORMAT/GT/DP/GQ from VCF sample columns
-  v
-ACMG Classification Pass (fastvep-classification)
+ACMG Classification (fastvep-classification)
   |  1. extract_classification_input() -> ClassificationInput
   |  2. evaluate_all_criteria() -> Vec<EvidenceCriterion>
   |  3. combine() -> (AcmgClassification, triggered_rule)
   |  4. Store AcmgResult as serde_json::Value on AlleleAnnotation
-  v
-Compound-Het Enrichment Pass (if trio configured)
-  |  Group variants by gene, detect companion relationships
-  |  Re-evaluate PM3/BP2 with companion data
   v
 Output (JSON / VCF CSQ / TSV)
 ```
@@ -1440,8 +1468,10 @@ Output (JSON / VCF CSQ / TSV)
 
 | File | Role |
 |---|---|
-| `crates/fastvep-annotate/src/lib.rs` | Web engine: loads .oga, runs gene annotation pass, ACMG classification, compound-het enrichment |
-| `crates/fastvep-cli/src/pipeline/annotate.rs` | CLI batch: same pipeline with parallel variant processing |
+| `crates/fastvep-annotate/src/variant.rs` | `VariantAnnotator`: annotates one variant, for the command line and the web servers |
+| `crates/fastvep-annotate/src/acmg.rs` | `Classifier`: what the classification reads of a variant, and the result on each of its rows |
+| `crates/fastvep-annotate/src/trio.rs`, `companions.rs`, `phase.rs` | The samples of a trio, the companions of PM3 and BP2, and which chromosome each is on |
+| `crates/fastvep-annotate/src/lib.rs`, `crates/fastvep-cli/src/pipeline/annotate.rs` | The two callers: they load the gene models and the databases, and read the VCF |
 | `crates/fastvep-io/src/variant.rs` | `AlleleAnnotation.acmg_classification: Option<serde_json::Value>` |
 | `crates/fastvep-io/src/output.rs` | ACMG in JSON, VCF CSQ (`ACMG`, `ACMG_CRITERIA`), TSV |
 | `crates/fastvep-web/src/handlers.rs` | Web API `acmg` request field |
@@ -1459,7 +1489,7 @@ Output (JSON / VCF CSQ / TSV)
 8. **BP7 exon-edge / deep-intronic extension** uses optional `at_exon_edge` / `intronic_offset` fields. Both pipelines populate them from the transcript's exon coordinates; a caller of the classification crate that does not gets the legacy synonymous-only rule.
 9. **BP3** requires a RepeatMasker interval `.osi`. Build it from the UCSC track - see [Building the RepeatMasker track](#building-the-repeatmasker-track-bp3). Without one BP3 reports `evaluated: false` rather than assuming a variant is not in a repeat.
 10. **PS2 and PM6** need the genotypes of the proband and of both parents, and **PM3 and BP2** the genotypes of the proband. A single sample of a VCF can be the proband.
-11. Compound heterozygote detection (PM3/BP2) works per-batch in the CLI; variants in different batches within the same gene may not be cross-referenced
+11. **PM3 counts one proband, and a companion is one that ClinVar calls Pathogenic or Likely pathogenic.** So it is at most Moderate, and a second variant that ClinVar does not have, such as a new frameshift, is no companion whatever fastVEP calls it.
 12. **A gene with several disorders is classified once for each mode of inheritance, not once for each disorder, and no disorder is chosen for you.**
     A gene whose established ClinGen curations fall under more than one mode of inheritance (128 genes of the ClinVar benchmark, 87,599 of its 673,278 scored variants) is also classified against each, and the result carries a `per_disorder` list: in JSON an array of entries, each naming the diseases it was made against with their MONDO identifiers, and in a VCF run with `--acmg` a last CSQ column, `ACMG_DISORDERS` (see [Genes with more than one mode of inheritance](#genes-with-more-than-one-mode-of-inheritance)).
     The call for the gene as a whole reads the modes together, which is the cautious reading for PM2's threshold, BS2's arm and BP2's trans arm (PM3 asks only that one established disease be recessive), and is unchanged by the list.

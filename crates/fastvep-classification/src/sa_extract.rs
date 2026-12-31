@@ -215,26 +215,31 @@ impl ClinvarData {
         })
     }
 
-    /// Which of the two classes a partner variant is scored by, as `(pathogenic, likely_pathogenic)`.
+    /// The class that a companion variant counts by for PM3 and BP2, or `None` when ClinVar calls it
+    /// neither Pathogenic nor Likely pathogenic.
     ///
-    /// PM3 scores a Pathogenic partner and a Likely pathogenic one differently when the phase is
+    /// PM3 scores a Pathogenic companion and a Likely pathogenic one differently when the phase is
     /// unknown (ClinGen SVI PM3 v1.0, Table 1), so `has_pathogenic`, which is true for both, is not
     /// enough. ClinVar's VCF writes the term with an underscore, `Likely_pathogenic`, and that is
     /// what the database stores; the comparison here is on the words, so the spelling does not
     /// matter. A conflicting-classifications record is neither. A term that names both classes
     /// (`Pathogenic/Likely_pathogenic`) is read as Pathogenic, which is the term's upper bound; the
     /// two scores are equal once the phase is confirmed.
-    pub fn partner_class(&self) -> (bool, bool) {
-        let (mut pathogenic, mut likely) = (false, false);
+    pub fn companion_class(&self) -> Option<CompanionClass> {
+        let mut class = None;
         for term in self.significance.iter().flatten() {
             let term = term.to_lowercase().replace('_', " ");
             if term.contains("conflicting") {
                 continue;
             }
-            likely |= term.contains("likely pathogenic");
-            pathogenic |= term.replace("likely pathogenic", "").contains("pathogenic");
+            if term.replace("likely pathogenic", "").contains("pathogenic") {
+                return Some(CompanionClass::Pathogenic);
+            }
+            if term.contains("likely pathogenic") {
+                class = Some(CompanionClass::LikelyPathogenic);
+            }
         }
-        (pathogenic, likely && !pathogenic)
+        class
     }
 
     /// Maximum of the ClinVar-distributed population allele frequencies
@@ -698,37 +703,72 @@ impl GenotypeInfo {
     }
 }
 
-/// Information about another variant in the same gene for compound-het analysis.
-#[derive(Debug, Clone)]
-pub struct CompanionVariant {
-    /// Whether the companion variant is ClinVar pathogenic
-    pub is_clinvar_pathogenic: bool,
-    /// Whether the companion variant is ClinVar likely pathogenic (and not also pathogenic).
-    /// PM3 v1.0 scores an LP companion below a P one when the phase is unknown.
-    pub is_clinvar_likely_pathogenic: bool,
-    /// Whether variants are in trans (different haplotypes). None = unphased.
-    pub is_in_trans: Option<bool>,
-    /// Whether proband is heterozygous for the companion variant
-    pub proband_het: bool,
-    /// HGVSc of the companion variant for reporting
-    pub hgvsc: Option<String>,
-    /// Whether the companion itself meets the PM2 frequency threshold: `Some(true)` when the
-    /// test was made and the variant is rare enough, `Some(false)` when it was made and the variant
-    /// is too frequent, `None` when it could not be made. PM3 counts a companion only for
-    /// `Some(true)`: ClinGen SVI PM3 v1.0 wants "the variant presumably on the other allele"
-    /// sufficiently rare as well as the assessed one (see `evaluate_pm3`).
-    /// Read it with [`companion_rarity_in_result`](crate::companion_rarity_in_result) from the
-    /// companion's own classification.
-    pub meets_pm2: Option<bool>,
+/// The two classes of a variant that another one of its gene is assessed against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompanionClass {
+    Pathogenic,
+    LikelyPathogenic,
 }
 
-impl CompanionVariant {
-    /// Whether ClinVar calls the companion Pathogenic or Likely pathogenic. BP2 counts either, as
-    /// PM3's Table 1 does ("Pathogenic or Likely pathogenic variant"); PM3 scores the two apart
-    /// when the phase is unknown.
-    pub fn is_clinvar_pathogenic_or_likely(&self) -> bool {
-        self.is_clinvar_pathogenic || self.is_clinvar_likely_pathogenic
+/// Which chromosomes of the proband two variants of a gene are on, and what says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Phase {
+    /// One on each chromosome, or (`false`, in cis) both on one.
+    pub in_trans: bool,
+    pub evidence: PhaseEvidence,
+}
+
+/// What says which chromosomes two variants are on, for the reader of the classification: a phased
+/// genotype and the genotype of one parent are not the same grade of evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaseEvidence {
+    /// They are two alleles of one place, which a chromosome has one of.
+    OnePlace,
+    /// The proband's genotypes, phased together.
+    PhasedGenotypes,
+    /// What each parent can have given the child.
+    Parents,
+    /// One parent was tested and has one of the two, which ClinGen counts as in trans.
+    OneParent,
+}
+
+impl PhaseEvidence {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::OnePlace => "two alleles of one place",
+            Self::PhasedGenotypes => "phased genotypes",
+            Self::Parents => "genotypes of the parents",
+            Self::OneParent => "one parent tested, who has one of the two",
+        }
     }
+}
+
+/// Another variant of the gene that the proband has one copy of, beside the one copy of the assessed
+/// one: what PM3 and BP2 ask about.
+#[derive(Debug, Clone)]
+pub struct CompanionVariant {
+    /// What the evidence calls it: its HGVSc, or the change to the genome where it has none.
+    pub name: String,
+    /// `None` when nothing says which chromosomes the two are on.
+    pub phase: Option<Phase>,
+    /// Its ClinVar record, for its [class](ClinvarData::companion_class).
+    pub clinvar: ClinvarData,
+    /// Its gnomAD record, for its frequency. PM3 holds the variant on the other allele to PM2's
+    /// threshold as well as the assessed one (ClinGen SVI PM3 v1.0, "Allele Frequency").
+    pub gnomad: Option<GnomadData>,
+    /// Which databases could answer for it: `gnomad: None` is not absence from one that could not.
+    pub sources: LoadedSources,
+}
+
+/// The other variants of the gene that ClinVar calls Pathogenic or Likely pathogenic, as far as they
+/// were looked for.
+#[derive(Debug, Clone, Default)]
+pub struct CompanionVariants {
+    pub found: Vec<CompanionVariant>,
+    /// Whether ClinVar was asked about each of the proband's variants of the gene, so that what is not
+    /// in `found` is not there. The default, `false`, is a run without a proband or without ClinVar,
+    /// and a gene with a variant that ClinVar could not be read for.
+    pub complete: bool,
 }
 
 /// All data needed for ACMG-AMP classification, extracted from pipeline annotations.
@@ -873,8 +913,8 @@ pub struct ClassificationInput {
     pub mother_genotype: Option<GenotypeInfo>,
     /// Father genotype information (from trio VCF)
     pub father_genotype: Option<GenotypeInfo>,
-    /// Other variants in the same gene that the proband carries (for compound-het)
-    pub companion_variants: Vec<CompanionVariant>,
+    /// The proband's other variants of the gene, for one that the proband has one copy of.
+    pub companion_variants: CompanionVariants,
     /// Curated functional-assay result for this variant, if the run was given a
     /// `--functional-evidence` file that lists it.
     ///
@@ -959,19 +999,24 @@ pub fn reads_exon_edge(consequences: &[Consequence]) -> bool {
     consequences.contains(&Consequence::SynonymousVariant)
 }
 
-/// The class a variant's ClinVar records give it as another variant's partner for PM3 and BP2, as
-/// `(pathogenic, likely_pathogenic)` (see [`ClinvarData::partner_class`]).
-///
-/// The databases store ClinVar's own spelling, `Likely_pathogenic`. The rule was once a match on
-/// `Likely pathogenic`, with a space: a Likely pathogenic partner scored as Pathogenic, and nothing
-/// failed.
-pub fn clinvar_partner_class(allele_supplementary: &[(String, String)]) -> (bool, bool) {
-    allele_supplementary
+/// The gnomAD record among what the databases hold for an allele, and `sources` as reading it leaves
+/// them: a record that is there and cannot be read is not a variant that gnomAD lacks, which is what
+/// PM2 would take a plain `None` for.
+pub fn gnomad_record(
+    allele_supplementary: &[(String, String)],
+    sources: LoadedSources,
+) -> (Option<GnomadData>, LoadedSources) {
+    let Some((_, json)) = allele_supplementary
         .iter()
-        .filter(|(key, _)| key == "clinvar")
-        .filter_map(|(_, json)| serde_json::from_str::<ClinvarData>(json).ok())
-        .map(|clinvar| clinvar.partner_class())
-        .fold((false, false), |(p, lp), (cp, clp)| (p || cp, lp || clp))
+        .rev()
+        .find(|(key, _)| key == "gnomad")
+    else {
+        return (None, sources);
+    };
+    match serde_json::from_str(json) {
+        Ok(record) => (Some(record), sources),
+        Err(_) => (None, sources.without_answer(Source::Gnomad)),
+    }
 }
 
 /// One allele on one transcript, as the annotation pass has it: what [`extract_classification_input`]
@@ -1006,7 +1051,7 @@ pub struct AnnotatedAllele<'a> {
     pub proband_genotype: Option<GenotypeInfo>,
     pub mother_genotype: Option<GenotypeInfo>,
     pub father_genotype: Option<GenotypeInfo>,
-    pub companion_variants: Vec<CompanionVariant>,
+    pub companion_variants: CompanionVariants,
 }
 
 /// Extract classification input from pipeline annotation data.
@@ -1025,7 +1070,7 @@ pub fn extract_classification_input(allele: AnnotatedAllele<'_>) -> Classificati
         exon,
         protein_length,
         escapes_nmd,
-        mut sources,
+        sources,
         same_splice_position_pathogenic,
         variant_coordinates,
         is_pure_insertion,
@@ -1037,7 +1082,7 @@ pub fn extract_classification_input(allele: AnnotatedAllele<'_>) -> Classificati
         father_genotype,
         companion_variants,
     } = allele;
-    let mut gnomad = None;
+    let (gnomad, sources) = gnomad_record(allele_supplementary, sources);
     let mut clinvar = None;
     let mut revel = None;
     let mut splice_ai = None;
@@ -1047,14 +1092,6 @@ pub fn extract_classification_input(allele: AnnotatedAllele<'_>) -> Classificati
 
     for (key, json_str) in allele_supplementary {
         match key.as_str() {
-            "gnomad" => {
-                gnomad = serde_json::from_str(json_str).ok();
-                // A record that is there and cannot be read is not a variant that gnomAD lacks,
-                // which is what PM2 would take a plain `None` for.
-                if gnomad.is_none() {
-                    sources = sources.without_answer(Source::Gnomad);
-                }
-            }
             "clinvar" => {
                 clinvar = serde_json::from_str(json_str).ok();
             }
@@ -1261,45 +1298,38 @@ mod tests {
         assert!(c.has_pathogenic());
     }
 
-    fn class_of(terms: &[&str]) -> (bool, bool) {
+    fn class_of(terms: &[&str]) -> Option<CompanionClass> {
         ClinvarData {
             significance: Some(terms.iter().map(|t| t.to_string()).collect()),
             ..Default::default()
         }
-        .partner_class()
+        .companion_class()
     }
 
-    /// PM3 scores a Likely pathogenic partner below a Pathogenic one when the phase is unknown. The
+    const PATHOGENIC: Option<CompanionClass> = Some(CompanionClass::Pathogenic);
+    const LIKELY: Option<CompanionClass> = Some(CompanionClass::LikelyPathogenic);
+
+    /// PM3 scores a Likely pathogenic companion below a Pathogenic one when the phase is unknown. The
     /// database stores ClinVar's own spelling, `Likely_pathogenic`; a match on `likely pathogenic`
     /// with a space let that fall through as Pathogenic.
     #[test]
-    fn test_partner_class_reads_the_spelling_the_database_stores() {
-        assert_eq!(class_of(&["Pathogenic"]), (true, false));
-        assert_eq!(class_of(&["Likely_pathogenic"]), (false, true));
-        assert_eq!(
-            class_of(&["Likely pathogenic"]),
-            (false, true),
-            "with a space too"
-        );
-        assert_eq!(
-            class_of(&["Likely_pathogenic,_low_penetrance"]),
-            (false, true)
-        );
-        assert_eq!(class_of(&["Pathogenic,_low_penetrance"]), (true, false));
+    fn test_companion_class_reads_the_spelling_the_database_stores() {
+        assert_eq!(class_of(&["Pathogenic"]), PATHOGENIC);
+        assert_eq!(class_of(&["Likely_pathogenic"]), LIKELY);
+        assert_eq!(class_of(&["Likely pathogenic"]), LIKELY, "with a space too");
+        assert_eq!(class_of(&["Likely_pathogenic,_low_penetrance"]), LIKELY);
+        assert_eq!(class_of(&["Pathogenic,_low_penetrance"]), PATHOGENIC);
     }
 
     #[test]
-    fn test_partner_class_of_several_terms_and_of_none() {
+    fn test_companion_class_of_several_terms_and_of_none() {
         // one record per condition: a Pathogenic one makes the variant Pathogenic
-        assert_eq!(
-            class_of(&["Likely_pathogenic", "Pathogenic"]),
-            (true, false)
-        );
+        assert_eq!(class_of(&["Likely_pathogenic", "Pathogenic"]), PATHOGENIC);
         // the two-class term is read at its upper bound
-        assert_eq!(class_of(&["Pathogenic/Likely_pathogenic"]), (true, false));
+        assert_eq!(class_of(&["Pathogenic/Likely_pathogenic"]), PATHOGENIC);
         assert_eq!(
             class_of(&["Likely_pathogenic", "Uncertain_significance"]),
-            (false, true)
+            LIKELY
         );
         for terms in [
             &["Conflicting_classifications_of_pathogenicity"][..],
@@ -1309,30 +1339,9 @@ mod tests {
             &["Benign"],
             &[],
         ] {
-            assert_eq!(class_of(terms), (false, false), "{terms:?}");
+            assert_eq!(class_of(terms), None, "{terms:?}");
         }
-        assert_eq!(ClinvarData::default().partner_class(), (false, false));
-    }
-
-    #[test]
-    fn test_clinvar_partner_class_reads_the_clinvar_record_only() {
-        let supplementary = |key: &str, json: &str| vec![(key.to_string(), json.to_string())];
-        let lp = r#"{"significance":["Likely_pathogenic"],"reviewStatus":"criteria_provided,_single_submitter"}"#;
-        assert_eq!(
-            clinvar_partner_class(&supplementary("clinvar", lp)),
-            (false, true)
-        );
-        // another source's JSON, however it is worded, is not ClinVar's verdict
-        assert_eq!(
-            clinvar_partner_class(&supplementary("other", lp)),
-            (false, false)
-        );
-        // a record that does not parse says nothing, and is not an error
-        assert_eq!(
-            clinvar_partner_class(&supplementary("clinvar", "{")),
-            (false, false)
-        );
-        assert_eq!(clinvar_partner_class(&[]), (false, false));
+        assert_eq!(ClinvarData::default().companion_class(), None);
     }
 
     #[test]
@@ -1464,7 +1473,7 @@ mod tests {
             proband_genotype: None,
             mother_genotype: None,
             father_genotype: None,
-            companion_variants: vec![],
+            companion_variants: CompanionVariants::default(),
         }
     }
 

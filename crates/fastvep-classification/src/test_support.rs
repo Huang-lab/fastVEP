@@ -16,7 +16,10 @@
 //! the situation the criteria were written for. A test of what a missing source does
 //! overrides `sources`.
 
-use crate::sa_extract::{ClassificationInput, GenotypeInfo};
+use crate::sa_extract::{
+    ClassificationInput, ClinvarData, CompanionVariant, CompanionVariants, GenotypeInfo,
+    GnomadData, Phase, PhaseEvidence,
+};
 use crate::sources::LoadedSources;
 use fastvep_core::Impact;
 
@@ -61,7 +64,7 @@ pub(crate) fn minimal_input() -> ClassificationInput {
         proband_genotype: None,
         mother_genotype: None,
         father_genotype: None,
-        companion_variants: vec![],
+        companion_variants: CompanionVariants::default(),
         functional_evidence: None,
     }
 }
@@ -74,5 +77,34 @@ pub(crate) fn genotype(copies: u32, others: u32) -> GenotypeInfo {
         uncalled: 0,
         depth: Some(30),
         quality: Some(50),
+    }
+}
+
+/// A companion that ClinVar calls `significance` and gnomAD has at a frequency of 1e-5, which meets
+/// PM2: in trans, in cis (`Some(false)`), or of unknown phase.
+pub(crate) fn companion(significance: &str, in_trans: Option<bool>) -> CompanionVariant {
+    CompanionVariant {
+        name: "c.1521_1523del".to_string(),
+        phase: in_trans.map(|in_trans| Phase {
+            in_trans,
+            evidence: PhaseEvidence::PhasedGenotypes,
+        }),
+        clinvar: ClinvarData {
+            significance: Some(vec![significance.to_string()]),
+            ..Default::default()
+        },
+        gnomad: Some(GnomadData {
+            all_af: Some(1e-5),
+            ..Default::default()
+        }),
+        sources: LoadedSources::all(),
+    }
+}
+
+/// All the companions there are.
+pub(crate) fn companions(found: Vec<CompanionVariant>) -> CompanionVariants {
+    CompanionVariants {
+        found,
+        complete: true,
     }
 }
