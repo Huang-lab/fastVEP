@@ -1015,7 +1015,7 @@ pub fn extract_classification_input(allele: AnnotatedAllele<'_>) -> Classificati
         exon,
         protein_length,
         escapes_nmd,
-        sources,
+        mut sources,
         same_splice_position_pathogenic,
         variant_coordinates,
         is_pure_insertion,
@@ -1039,6 +1039,11 @@ pub fn extract_classification_input(allele: AnnotatedAllele<'_>) -> Classificati
         match key.as_str() {
             "gnomad" => {
                 gnomad = serde_json::from_str(json_str).ok();
+                // A record that is there and cannot be read is not a variant that gnomAD lacks,
+                // which is what PM2 would take a plain `None` for.
+                if gnomad.is_none() {
+                    sources = sources.without_answer(Source::Gnomad);
+                }
             }
             "clinvar" => {
                 clinvar = serde_json::from_str(json_str).ok();
@@ -1474,6 +1479,33 @@ mod tests {
             father_genotype: None,
             companion_variants: vec![],
         }
+    }
+
+    /// gnomAD having no record of a variant is evidence for PM2, and a record that does not parse is
+    /// not that: the count here is a string. PM2 is not evaluated, and says why.
+    #[test]
+    fn a_gnomad_record_that_does_not_parse_is_not_a_variant_that_gnomad_lacks() {
+        let pm2 = |record: Option<&str>| {
+            let supplementary: Vec<(String, String)> = record
+                .map(|json| ("gnomad".to_string(), json.to_string()))
+                .into_iter()
+                .collect();
+            let input = extract_classification_input(AnnotatedAllele {
+                consequences: &[Consequence::MissenseVariant],
+                sources: LoadedSources::all(),
+                allele_supplementary: &supplementary,
+                ..bare_allele()
+            });
+            let result = crate::classify(&input, &crate::AcmgConfig::default());
+            let pm2 = result.criteria.iter().find(|c| c.code.starts_with("PM2"));
+            pm2.expect("PM2 is always reported").clone()
+        };
+        assert!(pm2(None).met, "gnomAD has no record of it");
+        assert!(!pm2(Some(r#"{"allAf":0.2,"allAn":100000,"allAc":20000}"#)).met);
+
+        let unread = pm2(Some(r#"{"allAf":0.2,"allAn":100000,"allAc":"20000"}"#));
+        assert!(!unread.met && !unread.evaluated, "{unread:?}");
+        assert!(unread.summary.contains("could not be read"), "{unread:?}");
     }
 
     /// Build a `ClassificationInput` through the real entry point, varying only
