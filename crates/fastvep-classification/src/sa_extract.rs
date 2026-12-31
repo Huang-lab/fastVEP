@@ -951,10 +951,9 @@ pub fn is_pure_insertion(ref_allele: &fastvep_core::Allele) -> Option<bool> {
 /// The class a variant's ClinVar records give it as another variant's partner for PM3 and BP2, as
 /// `(pathogenic, likely_pathogenic)` (see [`ClinvarData::partner_class`]).
 ///
-/// Both annotation loops call this with the allele's supplementary annotations, so that the CLI and
-/// the library read a partner's class by one rule. They once had a copy each, which matched
-/// `Likely pathogenic` with a space against a database that stores `Likely_pathogenic`: a Likely
-/// pathogenic partner scored as Pathogenic in both, and nothing failed.
+/// The databases store ClinVar's own spelling, `Likely_pathogenic`. The rule was once a match on
+/// `Likely pathogenic`, with a space: a Likely pathogenic partner scored as Pathogenic, and nothing
+/// failed.
 pub fn clinvar_partner_class(allele_supplementary: &[(String, String)]) -> (bool, bool) {
     allele_supplementary
         .iter()
@@ -964,35 +963,71 @@ pub fn clinvar_partner_class(allele_supplementary: &[(String, String)]) -> (bool
         .fold((false, false), |(p, lp), (cp, clp)| (p || cp, lp || clp))
 }
 
+/// One allele on one transcript, as the annotation pass has it: what [`extract_classification_input`]
+/// reads. What the databases hold is still the JSON they gave.
+#[derive(Debug, Clone)]
+pub struct AnnotatedAllele<'a> {
+    pub consequences: &'a [Consequence],
+    pub impact: Impact,
+    pub gene_symbol: Option<&'a str>,
+    pub is_canonical: bool,
+    pub amino_acids: Option<&'a (String, String)>,
+    /// The first residue the change reaches.
+    pub protein_position: Option<u64>,
+    /// `None` for a run without `--hgvs`: BA1 then has no name to look up in its exception list.
+    pub hgvs_c: Option<&'a str>,
+    pub splice: SpliceContext,
+    /// The exon the change is in, and how many the transcript has.
+    pub exon: Option<(u32, u32)>,
+    pub protein_length: Option<u64>,
+    pub escapes_nmd: Option<bool>,
+    pub sources: LoadedSources,
+    /// See [`ClassificationInput::same_splice_position_pathogenic`]. The caller has it, because the
+    /// ClinVar splice index is keyed by genomic coordinate.
+    pub same_splice_position_pathogenic: Option<bool>,
+    pub variant_coordinates: Option<(String, u64, String, String)>,
+    pub is_pure_insertion: Option<bool>,
+    pub functional_evidence: Option<crate::functional::FunctionalEvidence>,
+    /// `(JSON key, JSON)` of each database that has a record for the allele or its position.
+    pub allele_supplementary: &'a [(String, String)],
+    /// What the gene-level databases hold for the transcript's gene.
+    pub gene_annotations: &'a [&'a GeneAnnotation],
+    pub variant_supplementary: &'a [SupplementaryAnnotation],
+    pub proband_genotype: Option<GenotypeInfo>,
+    pub mother_genotype: Option<GenotypeInfo>,
+    pub father_genotype: Option<GenotypeInfo>,
+    pub companion_variants: Vec<CompanionVariant>,
+}
+
 /// Extract classification input from pipeline annotation data.
 ///
 /// Parses the pre-serialized JSON strings from supplementary annotations into typed structs.
-#[allow(clippy::too_many_arguments)]
-pub fn extract_classification_input(
-    consequences: &[Consequence],
-    impact: Impact,
-    gene_symbol: Option<&str>,
-    is_canonical: bool,
-    amino_acids: Option<&(String, String)>,
-    protein_position: Option<u64>,
-    hgvs_c: Option<&str>,
-    splice: SpliceContext,
-    exon: Option<(u32, u32)>,
-    protein_length: Option<u64>,
-    escapes_nmd: Option<bool>,
-    sources: LoadedSources,
-    same_splice_position_pathogenic: Option<bool>,
-    variant_coordinates: Option<(String, u64, String, String)>,
-    is_pure_insertion: Option<bool>,
-    functional_evidence: Option<crate::functional::FunctionalEvidence>,
-    allele_supplementary: &[(String, String)],
-    gene_annotations: &[&GeneAnnotation],
-    variant_supplementary: &[SupplementaryAnnotation],
-    proband_genotype: Option<GenotypeInfo>,
-    mother_genotype: Option<GenotypeInfo>,
-    father_genotype: Option<GenotypeInfo>,
-    companion_variants: Vec<CompanionVariant>,
-) -> ClassificationInput {
+pub fn extract_classification_input(allele: AnnotatedAllele<'_>) -> ClassificationInput {
+    let AnnotatedAllele {
+        consequences,
+        impact,
+        gene_symbol,
+        is_canonical,
+        amino_acids,
+        protein_position,
+        hgvs_c,
+        splice,
+        exon,
+        protein_length,
+        escapes_nmd,
+        sources,
+        same_splice_position_pathogenic,
+        variant_coordinates,
+        is_pure_insertion,
+        functional_evidence,
+        allele_supplementary,
+        gene_annotations,
+        variant_supplementary,
+        proband_genotype,
+        mother_genotype,
+        father_genotype,
+        companion_variants,
+    } = allele;
     let mut gnomad = None;
     let mut clinvar = None;
     let mut revel = None;
@@ -1412,6 +1447,35 @@ mod tests {
         assert_eq!(c.max_pop_af(), Some(0.0113));
     }
 
+    /// An allele with nothing to say: the tests below name what they vary.
+    fn bare_allele() -> AnnotatedAllele<'static> {
+        AnnotatedAllele {
+            consequences: &[],
+            impact: Impact::Modifier,
+            gene_symbol: Some("TEST"),
+            is_canonical: true,
+            amino_acids: None,
+            protein_position: None,
+            hgvs_c: None,
+            splice: SpliceContext::default(),
+            exon: None,
+            protein_length: None,
+            escapes_nmd: None,
+            sources: LoadedSources::default(),
+            same_splice_position_pathogenic: None,
+            variant_coordinates: None,
+            is_pure_insertion: None,
+            functional_evidence: None,
+            allele_supplementary: &[],
+            gene_annotations: &[],
+            variant_supplementary: &[],
+            proband_genotype: None,
+            mother_genotype: None,
+            father_genotype: None,
+            companion_variants: vec![],
+        }
+    }
+
     /// Build a `ClassificationInput` through the real entry point, varying only
     /// the PVS1 tree inputs. Everything else is inert.
     fn extract(
@@ -1431,31 +1495,16 @@ mod tests {
             })
             .unwrap_or_default();
         let refs: Vec<&GeneAnnotation> = gene_anns.iter().collect();
-        extract_classification_input(
-            &[Consequence::StopGained],
-            Impact::High,
-            Some("TEST"),
-            true,
-            None,
+        extract_classification_input(AnnotatedAllele {
+            consequences: &[Consequence::StopGained],
+            impact: Impact::High,
             protein_position,
-            None,
-            SpliceContext::default(), // these unit tests are not splice-site cases
-            exon,
             protein_length,
             escapes_nmd,
-            LoadedSources::default(), // no source is open in these unit tests
-            None,                     // same_splice_position_pathogenic: resolved by the caller
-            None,                     // variant_coordinates: these unit tests are transcript-level
-            None,
-            None,
-            &[],
-            &refs,
-            &[],
-            None,
-            None,
-            None,
-            vec![],
-        )
+            exon,
+            gene_annotations: &refs,
+            ..bare_allele()
+        })
     }
 
     /// A gene record with one pathogenic missense variant at `pos`, so that two
@@ -1799,31 +1848,13 @@ mod tests {
     fn the_keys_that_name_a_source_are_the_keys_the_extraction_reads() {
         use crate::sources::Source;
         let extract = |allele: &[(String, String)], genes: &[&GeneAnnotation]| {
-            extract_classification_input(
-                &[Consequence::MissenseVariant],
-                Impact::Moderate,
-                Some("TEST"),
-                true,
-                None,
-                None,
-                None,
-                SpliceContext::default(),
-                None,
-                None,
-                None,
-                LoadedSources::default(),
-                None,
-                None,
-                None,
-                None,
-                allele,
-                genes,
-                &[],
-                None,
-                None,
-                None,
-                vec![],
-            )
+            extract_classification_input(AnnotatedAllele {
+                consequences: &[Consequence::MissenseVariant],
+                impact: Impact::Moderate,
+                allele_supplementary: allele,
+                gene_annotations: genes,
+                ..bare_allele()
+            })
         };
         let allele_keys: &[(&str, Source, &str)] = &[
             ("gnomad", Source::Gnomad, "{}"),
@@ -1909,31 +1940,12 @@ mod tests {
     #[test]
     fn test_splice_context_reaches_the_input() {
         let extract_splice = |splice| {
-            extract_classification_input(
-                &[Consequence::SynonymousVariant],
-                Impact::Low,
-                Some("TEST"),
-                true,
-                None,
-                None,
-                None,
+            extract_classification_input(AnnotatedAllele {
+                consequences: &[Consequence::SynonymousVariant],
+                impact: Impact::Low,
                 splice,
-                None,
-                None,
-                None,
-                LoadedSources::default(),
-                None,
-                None,
-                None,
-                None,
-                &[],
-                &[],
-                &[],
-                None,
-                None,
-                None,
-                vec![],
-            )
+                ..bare_allele()
+            })
         };
         let worked_out = extract_splice(SpliceContext {
             intron_offset: Some(8),

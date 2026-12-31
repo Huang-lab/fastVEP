@@ -3,8 +3,8 @@
 //!
 //! The interval can reach an exon that the point does not, so a long insertion in an intron has
 //! terms for the coding sequence beside the intron's own. The option is off by default, so that the
-//! rows are VEP's, and both per-variant loops (the CLI's and the library's, which the web server
-//! runs) read the same way when it is on.
+//! rows are VEP's, and the CLI and the library, which the web server runs, read the same way when it
+//! is on.
 
 use std::path::{Path, PathBuf};
 
@@ -81,7 +81,7 @@ fn cli(as_point: bool) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The same by the library loop.
+/// The same by the library.
 fn library(as_point: bool) -> Vec<(String, String)> {
     let dir = TempDir::new().unwrap();
     let (gff3, fasta) = (dir.path().join("genes.gff3"), dir.path().join("genome.fa"));
@@ -147,7 +147,7 @@ fn an_insertion_reaches_the_exon_by_its_interval_and_not_by_its_point() {
 }
 
 #[test]
-fn the_library_loop_reads_an_insertion_as_the_cli_does_with_and_without_the_option() {
+fn the_library_reads_an_insertion_as_the_cli_does_with_and_without_the_option() {
     for as_point in [false, true] {
         let (cli, library) = (cli(as_point), library(as_point));
         assert_eq!(cli.len(), 3, "{cli:?}");

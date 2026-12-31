@@ -14,7 +14,7 @@ Where the code is:
 | `fastvep-consequence` | `sv_predictor` | the terms of one variant against one transcript |
 | `fastvep-annotate` | `sv` | which transcripts a variant is paired with, the rows of one that has none, and tandem repeats read as bases |
 
-Both per-variant loops (`fastvep annotate` and the library that the web server runs) call `fastvep_annotate::sv`, so a structural variant has one answer whichever way it is asked.
+`fastvep annotate` and the library that the web server runs annotate a variant with one `VariantAnnotator`, so a structural variant has one answer whichever way it is asked.
 `crates/fastvep-cli/tests/loop_parity.rs` holds them to it.
 
 ## 1. Which records are structural variants
@@ -253,7 +253,7 @@ These look wrong, or surprising, and fastVEP does what VEP does, because the row
 - `validation/run_sv_world.py`: the same comparison on a world that nothing was fitted to.
   It runs `gen_world.py` for each seed it is given, runs the pinned VEP image and the binary over the world, and compares the rows, their order and the 23 columns as the golden does.
   Eight seeds besides the golden's own (11, 23, 37, 41, 59, 73, 97 and 131) are 139,860 rows and 3,216,780 cells of VEP 116.3: every row is in both tools and in the same order, and every cell is VEP's but for the ones of divergence 11 (5 to 7 for each seed, all of a tandem repeat with several alleles), and the golden's seed run again gives its 17,284 rows and the same 5 cells.
-- `tests/loop_parity.rs`: the two loops write the same rows for it.
+- `tests/loop_parity.rs`: the command line and the library write the same rows for it.
 - The unit tests of `fastvep-core::sv`, `fastvep-io::sv_record` and `fastvep-consequence::sv_predictor`: the class of each notation, the interval of each record, the INFO values that Perl reads in its own way (`KEY=` is a value, a count of 0 is false, a length past the largest number is that number), the tandem repeats, and each term's rule on a transcript made for it.
 - `tests/gff3_tabix_region_cache.rs`: a structural variant is read from a tabix GFF3 for the span it covers and for its mates, and a record that reaches past what the index addresses does not empty its contig; `crates/fastvep-web/tests/bounds.rs`: a record that lists more repeat alleles than a request may hold is refused.
 - `the_ranks_and_impacts_are_those_of_release_116_3` in `fastvep-core`: every rank and impact of the 41 terms, from `Utils/Constants.pm`.

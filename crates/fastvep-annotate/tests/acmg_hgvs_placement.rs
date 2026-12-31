@@ -1,12 +1,10 @@
 //! The library and web path's copy of the placement regressions in
 //! `fastvep-cli/tests/acmg_hgvs_placement.rs`.
 //!
-//! `AnnotationContext::annotate_vcf_text_with_acmg` carries its own per-variant
-//! loop, separate from the CLI batch pipeline's, and both feed one classifier.
-//! Nothing structurally keeps the two in step, and the placement is worked out
-//! *after* `--pick` has deleted rows, by looking each survivor's transcript up
-//! again - a step that exists once per loop. So each loop needs its own test of
-//! the whole chain: parse the variant, predict, pick, place, classify.
+//! The placement is worked out after `--pick` has chosen the rows, by looking
+//! each one's transcript up again, so what is tested is the whole chain: parse
+//! the variant, predict, pick, place, classify. Here through
+//! `AnnotationContext::annotate_vcf_text_with_acmg`, there through the CLI.
 //!
 //! The fixture is the CLI test's: three forward-strand exons, exon 1 ending
 //! `GTAT` and intron 1 opening `GTATGTAT`, so a `GTAT` duplication there is a

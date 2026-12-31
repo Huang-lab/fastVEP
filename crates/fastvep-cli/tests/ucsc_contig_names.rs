@@ -10,8 +10,8 @@
 //! The gene is one transcript with three exons on the contig `KI270728.1`, and a missense change
 //! at 165 (`GCC` to `GAC`, Ala to Asp). The reference is the same sequence under the name of the
 //! gene model and under the other one, and the VCF is in each, so every pairing of the three
-//! names is run: through the CLI's loop, through the library's (which the web server runs), and
-//! through a cache built by `fastvep cache`.
+//! names is run: through the CLI, through the library (which the web server runs), and through a
+//! cache built by `fastvep cache`.
 
 use fastvep_cli::pipeline::{run_annotate, AnnotateConfig, PickFlags};
 use serde_json::Value;
@@ -223,7 +223,7 @@ fn a_cache_built_over_a_ucsc_named_fasta_is_in_its_names_and_answers_both() {
     }
 }
 
-/// The library's loop, the one the web server runs.
+/// The library, which the web server runs.
 #[test]
 fn the_library_matches_the_two_spellings_too() {
     for (gff3_contig, fasta_contig, vcf_contig) in [

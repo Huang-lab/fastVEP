@@ -1,6 +1,6 @@
 //! `--flag-pick*` and `--pick-allele*`: VEP's pick family beyond `--pick`.
 //!
-//! Driven through `run_annotate` rather than `apply_pick`, for the reason
+//! Driven through `run_annotate` rather than `flag_winners`, for the reason
 //! `appris_pick_tier.rs` gives at length: the unit tests build
 //! `TranscriptVariation` by hand, so they cannot see a flag that never reaches
 //! the writer, a `PICK` column missing from the header, or a field list that
@@ -206,7 +206,7 @@ fn write_single_transcript_gff3(dir: &Path) -> PathBuf {
 
 #[test]
 fn a_variant_with_one_transcript_is_still_flagged() {
-    // This shipped wrong. `apply_pick` was gated on a `len > 1` check written
+    // This shipped wrong. The pick was gated on a `len > 1` check written
     // for the reducing modes, so a variant overlapping exactly one transcript
     // got a declared `PICK` column and an empty value in it - and an empty
     // column reads as "this entry lost the pick", not "no pick ran". A client

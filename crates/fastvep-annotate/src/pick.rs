@@ -1,17 +1,11 @@
 //! `--pick`: choosing one consequence per variant, in VEP's order.
 //!
-//! This lives in `fastvep-annotate` rather than in the CLI because both
-//! drivers need it and they had already drifted: the CLI ran this hierarchy
-//! while `annotate_vcf_text` (the web server's path) kept "canonical, or the
-//! first transcript seen", which returns two rows for a single-gene variant
-//! and puts a non-canonical one first. One implementation, one behaviour.
-//!
-//! The scoring is that one implementation: it is written against [`PickRow`], and everything that
-//! picks goes through it. What a pick *keeps* is decided by [`pick_winners`], which the library
-//! applies to finished rows ([`apply_pick`]) and the CLI, when it reduces, applies to what the
-//! predictor said before any row is built (see [`PredictedRow`]). That is two ways of reaching one
-//! answer, so `tests/loop_parity.rs` holds the CLI to the library's and `tests/pick_before_rows.rs`
-//! holds a reducing run to the rows its flagging counterpart marks.
+//! The scoring is written against [`PickRow`], and everything that picks goes through it. What a pick
+//! chooses is decided by [`pick_winners`]. A pick that deletes the rows it does not choose asks it of
+//! what the predictor said, before any row is built (see [`PredictedRow`]), and builds the winners
+//! only; a pick that flags asks it of the finished rows ([`flag_winners`]). That is two ways of
+//! reaching one answer, so `fastvep-cli/tests/pick_before_rows.rs` holds a reducing run to the rows
+//! that its flagging counterpart marks.
 
 use std::collections::HashMap;
 
@@ -204,7 +198,7 @@ pub struct PickRequest {
 }
 
 impl PickRequest {
-    /// Attach a resolved hierarchy, giving something [`apply_pick`] can run.
+    /// Attach a resolved hierarchy, giving something [`pick_winners`] can run.
     pub fn plan<'a>(&self, order: &'a [PickCriterion]) -> PickPlan<'a> {
         PickPlan {
             scope: self.scope,
@@ -288,8 +282,8 @@ impl PickFlags {
 
 /// What a pick reads of one transcript's row.
 ///
-/// Two things are a row. [`TranscriptVariation`] is the finished one, which [`apply_pick`]
-/// reduces or flags. [`PredictedRow`] is the predictor's answer for one transcript, borrowed and
+/// Two things are a row. [`TranscriptVariation`] is the finished one, which [`flag_winners`]
+/// flags. [`PredictedRow`] is the predictor's answer for one transcript, borrowed and
 /// not yet a row, so that a run can settle the pick *before* it builds any rows and build only
 /// the ones it keeps. A variant of a run with `--distance 500000` has hundreds of transcripts
 /// around it and the pick keeps a few tens; building the rest to delete them was most of what
@@ -390,14 +384,13 @@ pub fn row_alleles(
 /// would say, read as the row a pick can choose from before that row is built.
 ///
 /// It answers every question of [`PickRow`] as the [`TranscriptVariation`] built from the same
-/// prediction does: the ids, the canonical flag and the biotype are the prediction's, the MANE,
-/// APPRIS, TSL and CCDS attributes are the transcript's, and a prediction whose transcript could
-/// not be found has none of them.
+/// prediction does: the ids, the canonical flag and the biotype are the prediction's, and the MANE,
+/// APPRIS, TSL and CCDS attributes are the transcript's.
 pub enum PredictedRow<'a> {
     /// A transcript predicted in full.
     Built {
         prediction: &'a TranscriptConsequence,
-        transcript: Option<&'a Transcript>,
+        transcript: &'a Transcript,
     },
     /// A transcript the change is beside: every allele in `alleles` has the one answer `flank`
     /// for it, which is all a pick can ask, so nothing has been built for it. The ids, the
@@ -411,10 +404,9 @@ pub enum PredictedRow<'a> {
 }
 
 impl PredictedRow<'_> {
-    fn transcript(&self) -> Option<&Transcript> {
+    fn transcript(&self) -> &Transcript {
         match self {
-            Self::Built { transcript, .. } => *transcript,
-            Self::Flank { transcript, .. } => Some(transcript),
+            Self::Built { transcript, .. } | Self::Flank { transcript, .. } => transcript,
         }
     }
 }
@@ -439,17 +431,16 @@ impl PickRow for PredictedRow<'_> {
         }
     }
     fn has_mane_select(&self) -> bool {
-        self.transcript().is_some_and(|t| t.mane_select.is_some())
+        self.transcript().mane_select.is_some()
     }
     fn has_mane_plus_clinical(&self) -> bool {
-        self.transcript()
-            .is_some_and(|t| t.mane_plus_clinical.is_some())
+        self.transcript().mane_plus_clinical.is_some()
     }
     fn appris(&self) -> Option<&str> {
-        self.transcript().and_then(|t| t.appris.as_deref())
+        self.transcript().appris.as_deref()
     }
     fn tsl(&self) -> Option<u8> {
-        self.transcript().and_then(|t| t.tsl)
+        self.transcript().tsl
     }
     fn biotype(&self) -> &str {
         match self {
@@ -458,7 +449,7 @@ impl PickRow for PredictedRow<'_> {
         }
     }
     fn has_ccds(&self) -> bool {
-        self.transcript().is_some_and(|t| t.ccds.is_some())
+        self.transcript().ccds.is_some()
     }
     fn allele_count(&self) -> usize {
         match self {
@@ -501,54 +492,29 @@ impl PickRow for PredictedRow<'_> {
     }
 }
 
-/// Run a pick over one variant's transcript variations, in place.
+/// Set `pick` on the alleles of `rows` that `plan` chooses, and keep every row: VEP's `--flag_pick*`.
 ///
-/// The entry point for finished rows: the library's loop, and the CLI's for a flagging pick, which
-/// keeps every row. A reducing pick in the CLI is settled before the rows exist, with
-/// [`pick_winners`] on [`PredictedRow`]s, and applied by what it builds; the two are held to one
-/// answer by the tests named in the module header.
-///
-/// There used to be a `has_transcripts_to_pick` gate here, returning early
-/// unless the record held more than one row and at least one real transcript.
-/// It was written for the reducing modes, where collapsing a set of
-/// per-allele scaffold rows loses an alt, and it was wrong for the flagging
-/// ones in a way that a `PICK is 1` filter turns into missing variants: a
-/// variant overlapping exactly *one* transcript failed `len > 1`, so
-/// `--flag-pick*` declared the column and left it empty on the only entry
-/// there was. Ensembl VEP 115.1 flags that entry (measured on a
-/// single-transcript GFF3: `PICK=1` for all three `--flag_pick*` forms), and
-/// so does this now. The scaffold hazard the gate existed for is handled
-/// where it belongs, in [`pick_winners`], for all three scopes at once.
-pub fn apply_pick(tvs: &mut Vec<TranscriptVariation>, plan: &PickPlan<'_>) {
-    let winners = pick_winners(tvs, plan);
-    match plan.mode {
-        PickMode::Reduce => {
-            // Nothing to keep means nothing was a candidate, which is not the
-            // same as "every row lost": a site whose only rows are scaffolds
-            // must come through untouched.
-            if !winners.is_empty() {
-                retain_winners(tvs, &winners);
-            }
-        }
-        PickMode::Flag => {
-            for &(ti, ai) in &winners {
-                tvs[ti].allele_annotations[ai].pick = true;
-            }
-            // A variant that no transcript is beside has only placeholder rows (its
-            // `intergenic_variant`), and Ensembl flags them: they are the rows of the variant, and
-            // the filter that `--flag_pick` is for (`PICK is 1`) would leave the variant out of the
-            // answer without a word if they were not, as it did for 6,940 of the 50,284 variants
-            // of chromosome 22 of GIAB HG002 (7,001 rows). Every allele's row is flagged. For
-            // `--flag_pick_allele` and `--flag_pick_allele_gene` that is Ensembl's, row for row
-            // (VEP 116.3 over that chromosome); for `--flag_pick` Ensembl flags the first row only,
-            // and this flags every allele's as it does for the winning transcript above, which is
-            // divergence 10 of docs/VEP_DIVERGENCE.md.
-            if winners.is_empty() {
-                for tv in tvs.iter_mut().filter(|tv| tv.is_featureless()) {
-                    for aa in &mut tv.allele_annotations {
-                        aa.pick = true;
-                    }
-                }
+/// Every record is flagged, one that overlaps a single transcript too. A gate on "more than one row"
+/// once left the declared column empty on the only entry there was, which a `PICK is 1` filter turns
+/// into a missing variant. Ensembl VEP 115.1 flags that entry (measured on a single-transcript GFF3:
+/// `PICK=1` for all three `--flag_pick*` forms).
+pub fn flag_winners(rows: &mut [TranscriptVariation], plan: &PickPlan<'_>) {
+    let winners = pick_winners(rows, plan);
+    for &(row, allele) in &winners {
+        rows[row].allele_annotations[allele].pick = true;
+    }
+    // A variant that no transcript is beside has only placeholder rows (its `intergenic_variant`), and
+    // Ensembl flags them: they are the rows of the variant, and the filter that `--flag_pick` is for
+    // (`PICK is 1`) would leave the variant out of the answer without a word if they were not, as it
+    // did for 6,940 of the 50,284 variants of chromosome 22 of GIAB HG002 (7,001 rows). Every allele's
+    // row is flagged. For `--flag_pick_allele` and `--flag_pick_allele_gene` that is Ensembl's, row for
+    // row (VEP 116.3 over that chromosome); for `--flag_pick` Ensembl flags the first row only, and
+    // this flags every allele's as it does for the winning transcript above, which is divergence 10
+    // of docs/VEP_DIVERGENCE.md.
+    if winners.is_empty() {
+        for row in rows.iter_mut().filter(|row| row.is_featureless()) {
+            for aa in &mut row.allele_annotations {
+                aa.pick = true;
             }
         }
     }
@@ -560,10 +526,7 @@ pub fn apply_pick(tvs: &mut Vec<TranscriptVariation>, plan: &PickPlan<'_>) {
 /// scaffold row (`transcript_id` `-`) is never a candidate, so no pick chooses
 /// it among transcripts and none deletes it, because it carries an alt allele
 /// that nothing else in the record reports. A variant with nothing but scaffold
-/// rows has no winner here, and [`apply_pick`] flags those rows itself.
-///
-/// Public for the caller that settles the pick on [`PredictedRow`]s, before the rows exist, and
-/// then builds only the winners.
+/// rows has no winner here, and [`flag_winners`] flags those rows itself.
 pub fn pick_winners<R: PickRow>(rows: &[R], plan: &PickPlan<'_>) -> Vec<(usize, usize)> {
     match plan.scope {
         PickScope::Variant => {
@@ -670,39 +633,6 @@ fn grouped_winners<R: PickRow>(rows: &[R], plan: &PickPlan<'_>) -> Vec<(usize, u
     }
 
     groups.into_iter().map(|g| g.best).collect()
-}
-
-/// Drop every (transcript, allele) pair that is not a winner, keeping the
-/// original transcript and allele order.
-///
-/// A transcript left with no alleles is dropped, and a scaffold row is kept
-/// untouched: it was never in a group, and deleting it would delete an allele
-/// nothing else reports.
-fn retain_winners(tvs: &mut Vec<TranscriptVariation>, winners: &[(usize, usize)]) {
-    // Sorted, so that asking whether a pair won is a search, and not a scan of every winner for
-    // every pair of every row.
-    let mut winners = winners.to_vec();
-    winners.sort_unstable();
-    let mut out: Vec<TranscriptVariation> = Vec::with_capacity(winners.len());
-    for (ti, mut tv) in std::mem::take(tvs).into_iter().enumerate() {
-        if tv.is_featureless() {
-            out.push(tv);
-            continue;
-        }
-        let anns = std::mem::take(&mut tv.allele_annotations);
-        let kept: Vec<_> = anns
-            .into_iter()
-            .enumerate()
-            .filter(|(ai, _)| winners.binary_search(&(ti, *ai)).is_ok())
-            .map(|(_, aa)| aa)
-            .collect();
-        if kept.is_empty() {
-            continue;
-        }
-        tv.allele_annotations = kept;
-        out.push(tv);
-    }
-    *tvs = out;
 }
 
 /// Index of the best transcript variation under VEP's default `--pick_order`.
@@ -848,6 +778,49 @@ mod pick_tests {
     use fastvep_core::{Allele, Consequence, Impact, Strand, TranscriptLocation};
     use fastvep_io::variant::AlleleAnnotation;
     use std::sync::Arc;
+
+    /// A pick of either kind over finished rows. A run that reduces picks before the rows exist and
+    /// builds the winners only; this takes the others out of rows that a test has made.
+    fn apply_pick(tvs: &mut Vec<TranscriptVariation>, plan: &PickPlan<'_>) {
+        if plan.mode == PickMode::Flag {
+            return flag_winners(tvs, plan);
+        }
+        let winners = pick_winners(tvs, plan);
+        // no candidate is not the same as every row having lost: a site whose only rows are
+        // scaffolds comes through untouched
+        if !winners.is_empty() {
+            retain_winners(tvs, &winners);
+        }
+    }
+
+    /// Drop every (transcript, allele) pair that is not a winner, in the order there was. A scaffold
+    /// row is kept: deleting it would delete an allele that nothing else reports.
+    fn retain_winners(tvs: &mut Vec<TranscriptVariation>, winners: &[(usize, usize)]) {
+        // Sorted, so that asking whether a pair won is a search, and not a scan of every winner for
+        // every pair of every row.
+        let mut winners = winners.to_vec();
+        winners.sort_unstable();
+        let mut out: Vec<TranscriptVariation> = Vec::with_capacity(winners.len());
+        for (ti, mut tv) in std::mem::take(tvs).into_iter().enumerate() {
+            if tv.is_featureless() {
+                out.push(tv);
+                continue;
+            }
+            let anns = std::mem::take(&mut tv.allele_annotations);
+            let kept: Vec<_> = anns
+                .into_iter()
+                .enumerate()
+                .filter(|(ai, _)| winners.binary_search(&(ti, *ai)).is_ok())
+                .map(|(_, aa)| aa)
+                .collect();
+            if kept.is_empty() {
+                continue;
+            }
+            tv.allele_annotations = kept;
+            out.push(tv);
+        }
+        *tvs = out;
+    }
 
     // Each argument is an independent coordinate or flag with no natural
     // grouping; bundling them would only move the list to the call site.

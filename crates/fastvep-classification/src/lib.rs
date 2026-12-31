@@ -27,8 +27,8 @@ pub use disease::{ClingenTag, DiseaseEntry, DisorderContext, Inheritance, ModeOf
 pub use functional::{FunctionalCriterion, FunctionalEvidence, FunctionalEvidenceIndex};
 pub use sa_extract::{
     clinvar_partner_class, extract_classification_input, is_pure_insertion, reads_exon_edge,
-    reads_hgvs_placement, same_splice_position_pathogenic, ClassificationInput, CompanionVariant,
-    GenotypeInfo,
+    reads_hgvs_placement, same_splice_position_pathogenic, AnnotatedAllele, ClassificationInput,
+    CompanionVariant, GenotypeInfo,
 };
 pub use sources::{LoadedSources, Source, SourceInfo, SourceScope, REFERENCE_STACK};
 pub use types::{

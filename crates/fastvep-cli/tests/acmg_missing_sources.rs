@@ -280,8 +280,8 @@ fn a_run_without_acmg_has_nothing_to_warn_about() {
     assert_eq!(variants.len(), 1);
 }
 
-/// The library behind both web servers has a per-variant loop of its own, and the two loops feed
-/// one classifier, so the library gets the test the command line did.
+/// The library behind both web servers loads its databases and says which there are by itself, so it
+/// gets the test the command line did.
 #[test]
 fn the_library_path_that_the_web_servers_use_reads_the_loaded_sources_as_the_command_line_does() {
     let fixture = Fixture::new(&[100]).with_gnomad_record(200, 0.2, 200_000);

@@ -151,8 +151,7 @@ fn annotate(phenotypes: &[&str], af: f64, ac: u64, format: &str, acmg: bool) -> 
     fs::read_to_string(Path::new(&out)).unwrap()
 }
 
-/// The same world through the library's own per-variant loop, which is the one
-/// the web server runs.
+/// The same world through the library, which the web server runs.
 fn annotate_with_the_library(phenotypes: &[&str], af: f64, ac: u64) -> String {
     let tmp = world(phenotypes, af, ac);
     let dir = tmp.path();
@@ -341,11 +340,10 @@ fn a_run_without_acmg_has_the_columns_it_always_had() {
     assert_eq!(names.len(), 49, "the 49 fields every reader already parses");
 }
 
-/// The CLI and the library each carry their own per-allele loop, and nothing
-/// structurally keeps them in step: the same gene and variant have to come out
-/// with the same call for the gene and the same call for each of its modes.
+/// The same gene and variant come out of the library with the same call for the
+/// gene, and the same call for each of its modes, as out of the CLI.
 #[test]
-fn the_library_loop_classifies_each_disorder_as_the_cli_does() {
+fn the_library_classifies_each_disorder_as_the_cli_does() {
     let phenotypes = [AD_DISEASE, AR_DISEASE];
     let cli = acmg_of(&annotate(&phenotypes, 5e-5, 70, "json", true));
     let library = acmg_of(&annotate_with_the_library(&phenotypes, 5e-5, 70));

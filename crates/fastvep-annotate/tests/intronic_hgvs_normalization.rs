@@ -13,8 +13,7 @@
 //! fastVEP returned two on all 168. Genome-wide over a 20,241-variant HG002
 //! sample that was 1,390 of 1,538 disagreeing HGVSc rows.
 //!
-//! These tests go through `hgvsc_shifted`, which is the intronic path
-//! both annotation loops call, so a regression in either one fails here.
+//! These tests go through `hgvsc_shifted`, which is the path of a run.
 
 use anyhow::{anyhow, Result};
 use fastvep_annotate::hgvsc_shifted;
@@ -419,7 +418,7 @@ fn wide_transcript(strand: Strand) -> Transcript {
 // exon's end walked over the splice junction into the next exon.
 // ---------------------------------------------------------------------------
 
-/// Annotate a one-base deletion the way both per-variant loops do.
+/// Annotate a one-base deletion the way a run does.
 fn hgvsc_for_deletion(reference: &str, tr: &Transcript, pos: u64, base: u8) -> Option<String> {
     let reference = MemRef(reference.to_string());
     let genomic_ref = Allele::Sequence(vec![base]);

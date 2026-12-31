@@ -1,6 +1,5 @@
 //! The structural variants of a run: which transcripts Ensembl VEP pairs a variant with, and what
-//! it says of each pair. Both per-variant loops (`fastvep annotate` and the library the web server
-//! runs) call this, so that a structural variant gets one answer whichever way it is asked.
+//! it says of each pair.
 //!
 //! The rules are in `fastvep_consequence::sv_predictor`; what is here is the lookup they need that
 //! only a transcript provider can do, and the rows of a variant that no transcript is near.
@@ -55,8 +54,7 @@ pub fn paired_transcripts<'a>(
 }
 
 /// The transcripts a variant is annotated against, and for a structural variant what Ensembl VEP says
-/// of each. Both per-variant loops ask this, so that a variant is paired with the same transcripts
-/// whichever way it is asked.
+/// of each.
 pub struct Overlap<'a> {
     /// The transcripts, in the order of the rows: for a small variant those within `--distance` of
     /// it, and for a structural variant those it is paired with ([`paired_transcripts`]).

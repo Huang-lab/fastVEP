@@ -115,12 +115,12 @@ fn the_lookup_allocates_per_distinct_allele_and_not_per_transcript() {
     let mut answered_few = 0;
     let mut answered_many = 0;
     let on_few = allocations_during(|| {
-        answered_few = supplementary_for_alleles(&few, &providers, None, false)
+        answered_few = supplementary_for_alleles(&few, &providers, None)
             .by_allele
             .len();
     });
     let on_many = allocations_during(|| {
-        answered_many = supplementary_for_alleles(&many, &providers, None, false)
+        answered_many = supplementary_for_alleles(&many, &providers, None)
             .by_allele
             .len();
     });

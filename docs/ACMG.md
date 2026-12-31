@@ -1132,11 +1132,10 @@ Every row needs the variant and the companion to meet PM2, as set out below.
 | ≥ 4.0 | `PM3_Very_Strong` |
 
 In-cis companions are excluded (they count toward BP2 instead).
-A companion is Pathogenic or Likely pathogenic by its own ClinVar record, and the CLI and the web server read the record by one rule.
+A companion is Pathogenic or Likely pathogenic by its own ClinVar record.
 `Likely_pathogenic` (ClinVar's spelling) is Likely pathogenic, a record that names both (`Pathogenic/Likely_pathogenic`) is read as Pathogenic, and a conflicting record is neither.
 A met PP5 or PS4 is not read, because PP5 does not say Pathogenic from Likely pathogenic and both are off by default.
 BP2 counts a companion of either class.
-Both loops once read `Likely_pathogenic` as Pathogenic, so a Likely pathogenic companion of unknown phase scored 0.5 points and not 0.25.
 Requires recessive inheritance in the gene's disease annotation: ClinGen's curated `AR` or `SD` on an established curation, or the words of an OMIM phenotype.
 
 The ClinGen SVI recommendation (v1.0, "Allele Frequency") makes PM3 "contingent on the allele frequency of the variant being assessed and the variant presumably on the other allele both being sufficiently rare (meets PM2 threshold)", to avoid applying it to "high frequency variants that are likely to occur in trans with P/LP variants based on frequency".
@@ -1548,7 +1547,7 @@ Output (JSON / VCF CSQ / TSV)
     The either-callset rule is deliberate, as the conservative direction for a guard against trusting a frequency, and where the filter is AC0 and the combined count is positive, 741 of the benchmark's variants lose PM2 this way against the exomes without the flags, and 11 calls move, 9 of them on ClinVar pathogenic-side variants.
     On this benchmark the joint release is the better-measured source for classification, with about 4,600 calls in direction for each added opposite-direction call where the manuscript's knee rule (Section 2.5) is at about a hundred, and what it gives up is the flags, whose protection a benchmark of ClinVar's classified variants cannot measure.
     The benchmark of the manuscript still reads the exomes, because every other number in it was measured on them; `ACMG_SETUP.md` says which to build.
-    A second gnomAD database in the annotation directory used to answer in place of the first without a message, the later path winning; both annotation loops now record a source that two databases answer, and the command line says so at the end of the run.
+    A second gnomAD database in the annotation directory used to answer in place of the first without a message, the later path winning; a source that two databases answer is now recorded, and the command line says so at the end of the run.
     The extraction of the benchmark's 24,350 regions from gnomAD's public files took about 6 hours on one machine, limited by the network (the last 19 chromosomes took 4 hours 46 minutes at about 10 MB/s), and the 24 databases total 610 MB, against 369 MB for the exomes (`manuscript/acmg`, Section 3.8).
 
 29. **BS2's arm for homozygotes and hemizygotes is not set aside beside BS1 and BA1, and on the X chromosome it counts the same frequency twice.**

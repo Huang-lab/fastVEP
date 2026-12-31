@@ -1,10 +1,7 @@
 //! The HGVSc normalisation path: 3'-shifting an indel over the genome, and
 //! naming a shifted insertion as the duplication it is.
 //!
-//! [`hgvsc_shifted`] is the entry point, and both annotation loops call
-//! it. They used to carry a copy each - the CLI's shifted, the library's did
-//! not - so the same intronic duplication came out normalised from
-//! `fastvep annotate` and unnormalised from the server.
+//! [`hgvsc_shifted`] is the entry point.
 
 use fastvep_cache::providers::SequenceProvider;
 
@@ -935,11 +932,6 @@ pub fn intronic_ins_as_dup(
 /// block that is contiguous in the mRNA and not in the DNA the description is
 /// numbered against: `c.71_81del` for BRCA1 `c.70_80del`, where the eleventh
 /// base named is the first base of the next exon.
-///
-/// Both annotation loops call this. They had drifted: the CLI's copy shifted and
-/// converted to `dup`, the library's did neither, so the same intronic
-/// duplication came out normalised from `fastvep annotate` and unnormalised from
-/// the server and the web UI.
 ///
 /// `genomic_ref` and `genomic_alt` are the alleles as the VCF carried them;
 /// `hgvs_ref` and `hgvs_alt` are the same pair in transcript orientation. The

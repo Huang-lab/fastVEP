@@ -791,10 +791,10 @@ crates/
                        # Source parsers: ClinVar, gnomAD (incl. v4.1 joint), dbSNP, COSMIC,
                        # 1000G, TOPMed, MitoMap, PhyloP, GERP, DANN, REVEL, SpliceAI,
                        # PrimateAI, dbNSFP, plus user-supplied custom_vcf / custom_bed.
-  fastvep-annotate/     # Shared annotation engine (AnnotationContext, used by both web servers; the
-                       #   `fastvep annotate` loop is in fastvep-cli and calls the same helpers):
-                       #   variant overlap, consequence prediction, HGVS, SA/gene SA
-                       #   provider loading, and the pick (the --pick criteria)
+  fastvep-annotate/     # The annotation of a variant (VariantAnnotator, which `fastvep annotate`
+                       #   and AnnotationContext, used by both web servers, both run):
+                       #   variant overlap, consequence prediction, HGVS, SA/gene SA,
+                       #   the pick (the --pick criteria), and the ACMG inputs
   fastvep-classification/ # ACMG-AMP variant classification engine (Richards 2015 +
                        #   ClinGen SVI). 28 criteria, trio/compound-het support,
                        #   configurable thresholds via TOML

@@ -1,19 +1,21 @@
 //! Shared annotation engine for fastVEP.
 //!
-//! Provides [`AnnotationContext`] which loads transcript models, reference sequences,
-//! and supplementary annotation sources, then annotates VCF variants against them.
-//!
-//! Used by both `fastvep-web` (production HTTP server) and `fastvep-cli` (embedded web server).
-//! The CLI batch pipeline (`run_annotate`) has its own streaming implementation but shares
-//! the same underlying crates.
+//! [`VariantAnnotator`] annotates one variant, and it is the only thing here that does. The command
+//! line (`fastvep annotate`) loads its data itself, reads the VCF in batches and runs it on many
+//! threads. [`AnnotationContext`] loads the transcript models, the reference sequence and the
+//! supplementary databases once and answers one VCF text after another with it, which is what
+//! `fastvep-web` (the production HTTP server) and `fastvep web` (the command line's own) serve.
 
+mod acmg;
 mod colocated;
 pub mod coverage;
 mod hgvs_normalize;
 mod hgvsp;
 pub mod pick;
 pub mod sv;
+mod variant;
 
+pub use acmg::{splice_context, Classifier, RowTranscripts};
 pub use colocated::known_cells;
 pub use coverage::{
     describe_chromosomes, expected_chromosomes, normalize_chromosome, SourceCoverage,
@@ -26,6 +28,7 @@ pub use hgvs_normalize::{
     HgvsAllele, ShiftedHgvsc,
 };
 pub use hgvsp::{hgvsp_for_allele, HgvspRequest};
+pub use variant::{KnownVariants, VariantAnnotator};
 
 use anyhow::{Context, Result};
 use fastvep_cache::annotation::{AnnotationProvider, AnnotationValue};
@@ -36,16 +39,15 @@ use fastvep_cache::providers::{
     FastaSequenceProvider, IndexedTranscriptProvider, SequenceProvider, TranscriptProvider,
 };
 use fastvep_consequence::ConsequencePredictor;
-use fastvep_core::{Allele, Consequence, SpliceContext, TranscriptLocation};
-use fastvep_genome::Transcript;
+use fastvep_core::{Allele, Consequence, TranscriptLocation};
+use fastvep_io::known::KnownFlags;
 use fastvep_io::output;
 use fastvep_io::variant::{AlleleAnnotation, TranscriptVariation, VariationFeature};
-use fastvep_io::vcf::VcfParser;
-use pick::{apply_pick, PickRequest, DEFAULT_PICK_ORDER};
+use fastvep_io::vcf::{VcfParser, DEFAULT_MAX_SV_SIZE};
+use pick::{PickRequest, DEFAULT_PICK_ORDER};
 use rayon::prelude::*;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 
 /// Pre-loaded annotation context shared by web and CLI.
 ///
@@ -442,12 +444,6 @@ impl AnnotationContext {
         pick: Option<PickRequest>,
         acmg_config: Option<&fastvep_classification::AcmgConfig>,
     ) -> Result<Vec<serde_json::Value>> {
-        // Computed once: PM2 and BP3 must tell "no record" from "no database", and only the
-        // context knows which sources are open.
-        let sources = self.loaded_sources();
-        // And which chromosomes the gnomAD databases hold: a variant on another has no record
-        // because there is nothing to hold one, which PM2 must not read as absence.
-        let coverage = self.coverage();
         let mut vcf_parser =
             VcfParser::new(vcf_text.as_bytes())?.with_options(fastvep_io::vcf::ParseOptions {
                 insertion_as_point: self.sv_insertion_as_point,
@@ -464,560 +460,40 @@ impl AnnotationContext {
 
         let mut variants = vcf_parser.read_all()?;
 
-        // gnomAD stores left-aligned, parsimonious alleles, so its queries are
-        // normalized against the reference (see the SA block below). Whether that
-        // applies depends only on the loaded context, not on the variant, so it
-        // is resolved once here instead of re-scanning every provider for every
-        // variant.
-        let has_gnomad = self.seq_provider.is_some()
-            && self.sa_providers.iter().any(|sa| sa.json_key() == "gnomad");
-
-        let functional_evidence = self.functional_evidence.as_ref();
-
+        let coverage = self.coverage();
+        let classifier = acmg_config.map(|config| Classifier {
+            config,
+            functional_evidence: self.functional_evidence.as_ref(),
+            sources: self.loaded_sources(),
+            coverage: &coverage,
+            sample_names: &sample_names,
+        });
+        let annotator = VariantAnnotator {
+            transcripts: &self.transcript_provider,
+            sequence: self.seq_provider.as_deref().map(|sp| sp as _),
+            predictor: &self.predictor,
+            distance: self.distance,
+            max_sv_size: Some(DEFAULT_MAX_SV_SIZE),
+            sa_providers: &self.sa_providers,
+            gene_providers: &self.gene_providers,
+            classifier,
+            pick: pick.map(|request| request.plan(DEFAULT_PICK_ORDER)),
+            hgvs: self.hgvs,
+            // the JSON of a context has one switch for the three descriptions
+            hgvsg: self.hgvs,
+            intergenic_hgvsg: self.hgvs,
+            // a context has no variation cache to know a variant from
+            known: KnownFlags::default(),
+            total_length: false,
+            source: self.gff3_source.as_deref(),
+        };
         for vf in &mut variants {
-            // A structural variant is paired with its transcripts, and predicted, as Ensembl VEP
-            // does it (`sv`): by the window of each of its positions and by the class it was given.
-            // `fastvep annotate` asks the same function.
-            if let Some(sequence) = self.seq_provider.as_deref() {
-                sv::expand_tandem_repeat(
-                    vf,
-                    sequence as &dyn SequenceProvider,
-                    Some(fastvep_io::vcf::DEFAULT_MAX_SV_SIZE),
-                );
-            }
-            let sv::Overlap {
-                transcripts: overlapping,
-                predictions: sv_run,
-            } = sv::overlap(&self.transcript_provider, vf, self.distance);
-            let is_sv = vf.sv.is_some();
-            let chrom = &vf.position.chromosome;
-
-            if is_sv && sv_run.is_none() {
-                // no transcript is paired with it: one `intergenic_variant` for each of its alleles
-                sv::annotate_sv_intergenic(vf);
-            } else if !is_sv && overlapping.is_empty() {
-                // The variant's own HGVSg is there whether or not a transcript is (VEP's
-                // intergenic output ends in the function that writes it), and the transcript
-                // rows of this loop have it under `hgvs`, so these do.
-                let hgvsg = if self.hgvs {
-                    hgvsg_per_alt(
-                        self.seq_provider
-                            .as_deref()
-                            .map(|sp| sp as &dyn SequenceProvider),
-                        chrom,
-                        vf.position.start,
-                        vf.position.end,
-                        &vf.ref_allele,
-                        &vf.alt_alleles,
-                    )
-                } else {
-                    Vec::new()
-                };
-                annotate_intergenic(vf);
-                if self.hgvs {
-                    for tv in &mut vf.transcript_variations {
-                        for aa in &mut tv.allele_annotations {
-                            aa.hgvsg = vf
-                                .alt_alleles
-                                .iter()
-                                .position(|alt| *alt == aa.allele)
-                                .and_then(|i| hgvsg[i].clone());
-                        }
-                    }
-                }
-            } else {
-                let consequences: Vec<fastvep_consequence::TranscriptConsequence> = match sv_run {
-                    // one for each transcript, in the order they were found in, which is the
-                    // order of `overlapping`
-                    Some(predictions) => predictions.into_iter().map(|p| p.consequence).collect(),
-                    None => {
-                        self.predictor
-                            .predict(
-                                &vf.position,
-                                &vf.ref_allele,
-                                &vf.alt_alleles,
-                                &overlapping,
-                                None,
-                            )
-                            .transcript_consequences
-                    }
-                };
-
-                // The reference an HGVS description is written against: the genome's, where the
-                // VCF has `N` and where its REF is not the reference's (`reference_for_hgvs`).
-                // Read only for a run that writes a description, as `fastvep annotate` does: it is
-                // a read of the FASTA for every record.
-                let hgvs_ref = if self.hgvs && !is_sv {
-                    reference_for_hgvs(
-                        self.seq_provider
-                            .as_deref()
-                            .map(|sp| sp as &dyn SequenceProvider),
-                        chrom,
-                        vf.position.start,
-                        vf.position.end,
-                        &vf.ref_allele,
-                    )
-                } else {
-                    std::borrow::Cow::Borrowed(&vf.ref_allele)
-                };
-
-                // HGVSg is the variant's, the same on every transcript row, and
-                // reading the reference to place it is not free: made once per
-                // record, as `fastvep annotate` does.
-                let hgvsg_by_alt = if self.hgvs && !is_sv {
-                    hgvsg_per_alt(
-                        self.seq_provider
-                            .as_deref()
-                            .map(|sp| sp as &dyn SequenceProvider),
-                        chrom,
-                        vf.position.start,
-                        vf.position.end,
-                        &hgvs_ref,
-                        &vf.alt_alleles,
-                    )
-                } else {
-                    Vec::new()
-                };
-
-                for (i, tc) in consequences.iter().enumerate() {
-                    // `predict` returns one consequence per transcript it was
-                    // handed, in that order, so index `i` is the match. The
-                    // scan is the fallback for a predictor that ever stops
-                    // promising that; without it the lookup cost grew with the
-                    // square of the transcripts overlapping the variant.
-                    let transcript: Option<&Transcript> = overlapping
-                        .get(i)
-                        .copied()
-                        .filter(|t| t.stable_id == tc.transcript_id)
-                        .or_else(|| {
-                            overlapping
-                                .iter()
-                                .copied()
-                                .find(|t| t.stable_id == tc.transcript_id)
-                        });
-
-                    // No row for `*` or a placeholder, as in VEP (see the same filter in
-                    // `fastvep annotate`).
-                    // Sized for the alleles there are: collecting a filtered iterator starts a `Vec` at four
-                    // elements, and an `AlleleAnnotation` is over 600 bytes, so every transcript row of a one-ALT
-                    // record asked for 2.5 KB and used 0.6 KB of it.
-                    let mut allele_annotations: Vec<AlleleAnnotation> =
-                        Vec::with_capacity(tc.allele_consequences.len());
-                    allele_annotations.extend(
-                        tc.allele_consequences
-                            .iter()
-                            .filter(|ac| ac.allele != Allele::Missing)
-                            .map(|ac| {
-                                let mut ann = AlleleAnnotation {
-                                    allele: ac.allele.clone(),
-                                    sv_allele: ac.sv_allele,
-                                    consequences: ac.consequences.clone(),
-                                    impact: ac.impact,
-                                    location: ac.location,
-                                    protein_position: ac.protein_range(),
-                                    amino_acids: ac.amino_acids.clone(),
-                                    codons: ac.codons.clone(),
-                                    exon: ac.exon,
-                                    splice: Default::default(),
-                                    distance: ac.distance,
-                                    protein_length: ac.protein_length,
-                                    escapes_nmd: ac.escapes_nmd,
-                                    hgvsc: None,
-                                    hgvsp: None,
-                                    hgvsg: None,
-                                    hgvs_offset: None,
-                                    existing_variation: vec![],
-                                    sift: None,
-                                    polyphen: None,
-                                    supplementary: Vec::new(),
-                                    acmg_classification: None,
-                                    pick: false,
-                                };
-
-                                // How far the HGVS description moved 3' from the VCF's
-                                // own position
-                                let mut shift = 0u64;
-
-                                // none of a structural variant's rows has an HGVS description
-                                if self.hgvs && !is_sv {
-                                    ann.hgvsg = vf
-                                        .alt_alleles
-                                        .iter()
-                                        .position(|alt| *alt == ac.allele)
-                                        .and_then(|i| hgvsg_by_alt[i].clone());
-                                    // An ALT that is not plain bases (`N`) has no HGVSc, as
-                                    // in Ensembl (`return undef if variation_feature_seq =~
-                                    // m/[^ACGT\-]/`).
-                                    if let Some(tr) =
-                                        transcript.filter(|_| ac.allele.is_plain_bases())
-                                    {
-                                        let versioned_tid = match tr.version {
-                                            Some(v) => format!("{}.{}", tc.transcript_id, v),
-                                            None => tc.transcript_id.to_string(),
-                                        };
-                                        // Read the way HGVS reads it: clipped of
-                                        // the bases the pair repeats at either end,
-                                        // and facing the transcript. A multi-allelic
-                                        // record is trimmed once for the whole site,
-                                        // so an allele that reaches here as a
-                                        // replacement may still be a plain deletion.
-                                        let provider = self
-                                            .seq_provider
-                                            .as_deref()
-                                            .map(|sp| sp as &dyn SequenceProvider);
-                                        let hv = hgvs_allele_on_transcript(
-                                            provider,
-                                            chrom,
-                                            tr,
-                                            vf.position.start,
-                                            vf.position.end,
-                                            &hgvs_ref,
-                                            &ac.allele,
-                                            // `zip`: a pair with one end mapped is a variant with
-                                            // one end in an exon and the other in an intron, which
-                                            // has no cDNA span at all. Collapsing it to a point
-                                            // names one base of a change that covers seventeen.
-                                            // (The `cDNA_position` cell says `601-?` for it.)
-                                            ac.cdna_start
-                                                .zip(ac.cdna_end)
-                                                .map(|(a, b)| (a.min(b), a.max(b))),
-                                        );
-                                        if let Some(hv) = hv {
-                                            // Every indel is 3'-shifted over the genome,
-                                            // so it routes through `hgvsc_shifted`
-                                            // whether or not both its ends are exonic:
-                                            // the shift crosses splice sites, and the
-                                            // description has to follow it there.
-                                            // Without a reference there is no walk to
-                                            // make, so those fall to the cDNA renderer
-                                            // below, which shifts on the spliced sequence
-                                            // instead - not the same answer across a
-                                            // splice site, but the only one available.
-                                            // `hgvsc_shifted` also returns `None` for a
-                                            // variant it cannot place at all, and that
-                                            // falls the same way.
-                                            let shifted =
-                                                (is_shiftable_indel(&hv.hgvs_ref, &hv.hgvs_alt)
-                                                    && provider.is_some())
-                                                .then(|| {
-                                                    hgvsc_shifted_outcome(
-                                                        provider,
-                                                        chrom,
-                                                        tr,
-                                                        &versioned_tid,
-                                                        hv.start,
-                                                        hv.end,
-                                                        hv.anchor_start,
-                                                        &hv.genomic_ref,
-                                                        &hv.genomic_alt,
-                                                        &hv.hgvs_ref,
-                                                        &hv.hgvs_alt,
-                                                        tr.cdna_coding_start,
-                                                        tr.cdna_coding_end,
-                                                        hv.shift,
-                                                    )
-                                                });
-                                            ann.hgvsc = match (shifted, tr.cdna_coding_start) {
-                                                (Some(ShiftedHgvsc::Written(h, moved)), _) => {
-                                                    shift = moved;
-                                                    Some(h)
-                                                }
-                                                // A description the 3'-rule carries off the end of the transcript, or one for a
-                                                // change that is not a plain overlap of it: Ensembl writes nothing, and the cDNA
-                                                // renderer below must not write what Ensembl would not.
-                                                (Some(ShiftedHgvsc::NoDescription), _) => None,
-                                                (
-                                                    Some(ShiftedHgvsc::CannotRender) | None,
-                                                    Some(coding_start),
-                                                ) => match hv.cdna {
-                                                    Some((cs, ce)) => fastvep_hgvs::hgvsc_with_seq(
-                                                        &versioned_tid,
-                                                        cs,
-                                                        ce,
-                                                        &hv.hgvs_ref,
-                                                        &hv.hgvs_alt,
-                                                        coding_start,
-                                                        tr.cdna_coding_end,
-                                                        tr.spliced_seq.as_deref(),
-                                                        tr.codon_table_start_phase,
-                                                    ),
-                                                    // Not "is this intronic": a variant
-                                                    // with one end in an exon and the
-                                                    // other in an intron has no exonic
-                                                    // cDNA pair, and `intron_at` reads
-                                                    // its first base only.
-                                                    None => hgvsc_shifted_with_shift(
-                                                        provider,
-                                                        chrom,
-                                                        tr,
-                                                        &versioned_tid,
-                                                        hv.start,
-                                                        hv.end,
-                                                        hv.anchor_start,
-                                                        &hv.genomic_ref,
-                                                        &hv.genomic_alt,
-                                                        &hv.hgvs_ref,
-                                                        &hv.hgvs_alt,
-                                                        Some(coding_start),
-                                                        tr.cdna_coding_end,
-                                                        hv.shift,
-                                                    )
-                                                    .map(|(h, moved)| {
-                                                        shift = moved;
-                                                        h
-                                                    }),
-                                                },
-                                                (Some(ShiftedHgvsc::CannotRender) | None, None) => {
-                                                    match hv.cdna {
-                                                        Some((cs, ce)) => {
-                                                            fastvep_hgvs::hgvsc_noncoding(
-                                                                &versioned_tid,
-                                                                cs,
-                                                                ce,
-                                                                &hv.hgvs_ref,
-                                                                &hv.hgvs_alt,
-                                                                tr.spliced_seq.as_deref(),
-                                                            )
-                                                        }
-                                                        None => hgvsc_shifted_with_shift(
-                                                            provider,
-                                                            chrom,
-                                                            tr,
-                                                            &versioned_tid,
-                                                            hv.start,
-                                                            hv.end,
-                                                            hv.anchor_start,
-                                                            &hv.genomic_ref,
-                                                            &hv.genomic_alt,
-                                                            &hv.hgvs_ref,
-                                                            &hv.hgvs_alt,
-                                                            None,
-                                                            None,
-                                                            hv.shift,
-                                                        )
-                                                        .map(|(h, moved)| {
-                                                            shift = moved;
-                                                            h
-                                                        }),
-                                                    }
-                                                }
-                                            };
-                                        }
-
-                                        // HGVSp
-                                        ann.hgvsp = hgvsp_for_allele(&HgvspRequest {
-                                            predictor: &self.predictor,
-                                            transcript: tr,
-                                            provider,
-                                            chrom,
-                                            start: vf.position.start,
-                                            end: vf.position.end,
-                                            ref_allele: &vf.ref_allele,
-                                            alt_allele: &ac.allele,
-                                            location: &ac.location,
-                                            consequences: &ac.consequences,
-                                            amino_acids: ac
-                                                .amino_acids
-                                                .as_ref()
-                                                .map(|(r, a)| (r.as_str(), a.as_str())),
-                                            coding_sequence_kept: ac.coding_sequence_kept,
-                                        });
-                                    }
-                                }
-
-                                // VEP's HGVS_OFFSET: the distance the description moved,
-                                // signed by the strand, and only when there is one.
-                                if shift > 0 && (ann.hgvsc.is_some() || ann.hgvsp.is_some()) {
-                                    let strand = transcript.map_or(1, |t| t.strand.as_int());
-                                    ann.hgvs_offset = Some(shift as i64 * i64::from(strand));
-                                }
-
-                                ann
-                            }),
-                    );
-
-                    if allele_annotations.is_empty() {
-                        continue;
-                    }
-
-                    // Collect every transcript here; `pick` runs as a single
-                    // post-pass below so it can compare all candidates, the
-                    // same way `fastvep annotate --pick` does.
-                    vf.transcript_variations.push(TranscriptVariation {
-                        transcript_id: tc.transcript_id.clone(),
-                        gene_id: tc.gene_id.clone(),
-                        gene_symbol: tc.gene_symbol.clone(),
-                        biotype: tc.biotype.clone(),
-                        allele_annotations,
-                        canonical: tc.canonical,
-                        strand: tc.strand,
-                        source: self.gff3_source.clone(),
-                        protein_id: transcript.and_then(|t| t.protein_id.clone()),
-                        mane_select: transcript.and_then(|t| t.mane_select.clone()),
-                        mane_plus_clinical: transcript.and_then(|t| t.mane_plus_clinical.clone()),
-                        tsl: transcript.and_then(|t| t.tsl),
-                        appris: transcript.and_then(|t| t.appris.clone()),
-                        ccds: transcript.and_then(|t| t.ccds.clone()),
-                        gencode_primary: transcript.map(|t| t.gencode_primary).unwrap_or(false),
-                        symbol_source: transcript.and_then(|t| t.gene.symbol_source.clone()),
-                        hgnc_id: transcript.and_then(|t| t.gene.hgnc_id.clone()),
-                        flags: transcript.map(|t| t.flags.clone()).unwrap_or_default(),
-                    });
-                }
-            }
-
-            // Apply the pick before SA/ACMG so those passes only run on the
-            // surviving transcripts, and before `compute_most_severe` so the
-            // summary term describes the transcripts actually reported.
-            // Shares `pick::` with `fastvep annotate --pick`: this path used to
-            // keep "canonical, or the first transcript seen", which returned a
-            // non-canonical first row next to the canonical one for a
-            // single-gene variant.
-            if let Some(request) = pick {
-                apply_pick(
-                    &mut vf.transcript_variations,
-                    &request.plan(DEFAULT_PICK_ORDER),
-                );
-            }
-
-            // Supplementary annotation: query SA providers once per unique
-            // allele, then attach the result to each (transcript, allele)
-            // slot. SA results don't depend on the transcript, so this avoids
-            // the T× amplification across overlapping transcripts.
-            if !self.sa_providers.is_empty() {
-                attach_supplementary(
-                    vf,
-                    &self.sa_providers,
-                    self.seq_provider
-                        .as_ref()
-                        .map(|sp| &**sp as &dyn SequenceProvider),
-                    has_gnomad,
-                );
-            }
-
-            // Gene-level annotation pass (OMIM, gnomAD gene constraints, etc.)
-            if !self.gene_providers.is_empty() {
-                use fastvep_cache::annotation::GeneAnnotationProvider;
-                // Borrowed from the rows: a `String` per row, to find out that its gene was met, is a
-                // `String` per transcript of the window.
-                let mut seen_genes: std::collections::HashSet<&str> =
-                    std::collections::HashSet::new();
-                for tv in &vf.transcript_variations {
-                    if let Some(gene_sym) = tv.gene_symbol.as_deref() {
-                        if seen_genes.insert(gene_sym) {
-                            for gp in &self.gene_providers {
-                                if let Ok(Some(json)) = gp.annotate_gene(gene_sym) {
-                                    vf.gene_annotations.push(fastvep_core::GeneAnnotation {
-                                        gene_symbol: gene_sym.to_string(),
-                                        json_key: gp.json_key().to_string(),
-                                        json_string: json,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // ACMG-AMP classification pass (after all SA annotations are attached)
-            //
-            // ACMG-AMP (Richards 2015) is a classification of a sequence change. A structural
-            // variant has the terms of a sequence change in a row (`frameshift_variant` for a
-            // deletion inside an exon, `start_lost` for an inversion over a start codon), and PVS1
-            // would read them as what they are for a base, so it is not given a classification: the
-            // criteria for copy number variants are another document's (Riggs 2020).
-            if let Some(acmg_cfg) = acmg_config.filter(|_| vf.sv.is_none()) {
-                // Parse sample genotypes if trio config is present
-                let trio_genotypes = extract_trio_genotypes(vf, acmg_cfg, &sample_names);
-
-                let functional_by_alt = resolve_functional_by_alt(functional_evidence, vf);
-                // Resolved here rather than inside the classifier: the ClinVar
-                // splice index is keyed by genomic coordinate, and
-                // `extract_classification_input` is handed a transcript-level
-                // view that carries none.
-                let query_alleles = vf.query_alleles();
-                let mut row_transcripts = RowTranscripts::new(&overlapping);
-                let sources = coverage.sources_for(sources, vf);
-
-                for tv in &mut vf.transcript_variations {
-                    let gene_sym = tv.gene_symbol.as_deref().unwrap_or("");
-                    let gene_anns: Vec<&fastvep_core::GeneAnnotation> = vf
-                        .gene_annotations
-                        .iter()
-                        .filter(|ga| ga.gene_symbol == gene_sym)
-                        .collect();
-                    let transcript = row_transcripts.of(&tv.transcript_id);
-                    for aa in &mut tv.allele_annotations {
-                        let alt_idx = vf.alt_alleles.iter().position(|a| *a == aa.allele);
-                        if let Some(tr) = transcript {
-                            aa.splice = splice_context(
-                                self.seq_provider
-                                    .as_deref()
-                                    .map(|sp| sp as &dyn SequenceProvider),
-                                &vf.position.chromosome,
-                                tr,
-                                vf.position.start,
-                                vf.position.end,
-                                &vf.ref_allele,
-                                &aa.allele,
-                                &aa.consequences,
-                            );
-                        }
-                        let input = fastvep_classification::extract_classification_input(
-                            &aa.consequences,
-                            aa.impact,
-                            tv.gene_symbol.as_deref(),
-                            tv.canonical,
-                            aa.amino_acids.as_ref(),
-                            aa.protein_position.map(|(s, _)| s),
-                            aa.hgvsc.as_deref(),
-                            aa.splice,
-                            aa.exon,
-                            aa.protein_length,
-                            aa.escapes_nmd,
-                            sources,
-                            splice_ps1_evidence(aa, &gene_anns, &query_alleles, alt_idx),
-                            alt_idx
-                                .and_then(|i| query_alleles.get(i))
-                                .map(|(_, pos, r, a)| {
-                                    (
-                                        vf.position.chromosome.to_string(),
-                                        *pos,
-                                        r.clone(),
-                                        a.clone(),
-                                    )
-                                }),
-                            fastvep_classification::is_pure_insertion(&vf.ref_allele),
-                            alt_idx.and_then(|i| functional_by_alt[i].clone()),
-                            &aa.supplementary,
-                            &gene_anns,
-                            &vf.supplementary_annotations,
-                            trio_genotypes.0.clone(),
-                            trio_genotypes.1.clone(),
-                            trio_genotypes.2.clone(),
-                            vec![], // companion_variants populated in second pass
-                        );
-                        let result = fastvep_classification::classify(&input, acmg_cfg);
-                        aa.acmg_classification = serde_json::to_value(&result).ok().map(Box::new);
-                    }
-                }
-            }
-
-            vf.compute_most_severe();
+            annotator.annotate(vf, &KnownVariants::default());
         }
 
-        // Compound-het enrichment pass: re-evaluate PM3/BP2 with companion variant data
-        if let Some(acmg_cfg) = acmg_config {
-            if acmg_cfg.trio.is_some() {
-                enrich_compound_het(
-                    &mut variants,
-                    acmg_cfg,
-                    &sample_names,
-                    functional_evidence,
-                    sources,
-                    &coverage,
-                );
-            }
+        // The compound-het pass sees the variants of the text together, once each is annotated.
+        if let Some(classifier) = classifier.filter(|c| c.config.trio.is_some()) {
+            classifier.enrich_compound_het(&mut variants);
         }
 
         Ok(variants
@@ -1152,9 +628,8 @@ pub fn intronic_or_exonic_cdna(
 /// Supplementary-annotation lookups that failed, counted per source.
 ///
 /// A provider error and a provider miss used to be the same thing at the call
-/// site - both per-variant loops wrote `if let Ok(Some(ann))`, so a source that
-/// *could not answer* produced a record indistinguishable from one it simply had
-/// nothing for. That is the silent wrong answer this codebase is most exposed
+/// site, which was `if let Ok(Some(ann))`, so a source that *could not answer*
+/// produced a record indistinguishable from one it simply had nothing for. That is the silent wrong answer this codebase is most exposed
 /// to. A `.osa2` chunk whose JSON blob exceeds the decompression limit fails
 /// every lookup in its megabase of the genome, and the only visible effect was a
 /// missing column: on a dense converted SpliceAI database, 295 of 300 variants
@@ -1222,9 +697,8 @@ impl SaLookupErrors {
     }
 }
 
-/// The process-wide collector, shared by both annotation pipelines for the same
-/// reason the SA caches are shared: the providers are reached from deep inside
-/// two independent per-variant loops.
+/// The process-wide collector: the providers are reached from deep inside the annotation of a
+/// variant, on every thread of a run.
 pub fn sa_lookup_errors() -> &'static SaLookupErrors {
     static ERRORS: std::sync::OnceLock<SaLookupErrors> = std::sync::OnceLock::new();
     ERRORS.get_or_init(SaLookupErrors::default)
@@ -1319,10 +793,11 @@ pub fn attach_supplementary(
     vf: &mut VariationFeature,
     sa_providers: &[Box<dyn AnnotationProvider>],
     seq_provider: Option<&dyn SequenceProvider>,
-    normalize_gnomad_queries: bool,
 ) {
-    let answers =
-        supplementary_for_alleles(vf, sa_providers, seq_provider, normalize_gnomad_queries);
+    if sa_providers.is_empty() {
+        return;
+    }
+    let answers = supplementary_for_alleles(vf, sa_providers, seq_provider);
     for tv in &mut vf.transcript_variations {
         for aa in &mut tv.allele_annotations {
             if let Some(results) = answers.by_allele.get(aa.allele.as_str()) {
@@ -1339,19 +814,14 @@ pub fn attach_supplementary(
 /// answer does not depend on the transcript, which would otherwise multiply the
 /// lookups by the number of transcripts that overlap the variant.
 ///
-/// One function for the annotation loop of the library and the one of the command
-/// line. Each had a copy of this block, and the copies did not ask the same question.
-/// The library's asked with the alleles as the parser trims them for the consequence
-/// step (`-` for an empty allele, the position moved past the anchor), while every
-/// database of alleles is keyed on the form the VCF wrote: so an insertion or a
-/// deletion was found by the command line and missed by both web servers, which
-/// read a miss as "absent from gnomAD" and let PM2 fire on a common variant.
-/// [`VariationFeature::query_alleles`] is the form the databases hold.
+/// Asked with the alleles as the VCF wrote them ([`VariationFeature::query_alleles`]), which is what
+/// every database of alleles is keyed on, and not as the parser trims them for the consequence step
+/// (`-` for an empty allele, the position moved past the anchor): asked that way, an insertion or a
+/// deletion is missed, and a miss reads as "absent from gnomAD" and lets PM2 fire on a common variant.
 pub fn supplementary_for_alleles(
     vf: &VariationFeature,
     sa_providers: &[Box<dyn AnnotationProvider>],
     seq_provider: Option<&dyn SequenceProvider>,
-    normalize_gnomad_queries: bool,
 ) -> SupplementaryAnswers {
     let chrom = &vf.position.chromosome;
     let sa_queries = vf.query_alleles();
@@ -1388,25 +858,24 @@ pub fn supplementary_for_alleles(
             // gnomAD stores left-aligned, parsimonious alleles; the representation in
             // the input can differ for an indel, especially in a repeat, and the lookup
             // would silently miss, which makes PM2 fire on a common variant. The query is
-            // normalized to gnomAD's minimal representation, only when a gnomAD source
-            // and a reference are present, and only for the gnomAD lookup: every other
-            // source keeps the form the VCF wrote.
-            let gnomad_norm = if normalize_gnomad_queries {
-                seq_provider.map(|sp| {
-                    fastvep_cache::normalize::normalize_variant(
-                        sp, chrom, query_pos, &ref_str, &alt_str,
-                    )
-                })
-            } else {
-                None
-            };
+            // normalized to gnomAD's minimal representation, where there is a reference to
+            // read, and only for the gnomAD lookup: every other source keeps the form the VCF
+            // wrote. Once for the allele, by the first gnomAD database that is asked.
+            let gnomad_norm = std::cell::OnceCell::new();
             let mut results: Vec<(String, String)> = Vec::new();
             for sa in sa_providers {
                 let (sa_pos, sa_ref, sa_alt) = if !sa.metadata().match_by_allele {
                     // A source that is not keyed by allele is asked by position alone.
                     (vf.position.start, "", "")
                 } else if sa.json_key() == "gnomad" {
-                    match &gnomad_norm {
+                    let normalized = gnomad_norm.get_or_init(|| {
+                        seq_provider.map(|sp| {
+                            fastvep_cache::normalize::normalize_variant(
+                                sp, chrom, query_pos, &ref_str, &alt_str,
+                            )
+                        })
+                    });
+                    match normalized {
                         Some(n) => (n.pos, n.ref_allele.as_str(), n.alt_allele.as_str()),
                         None => (query_pos, ref_str.as_str(), alt_str.as_str()),
                     }
@@ -1539,311 +1008,6 @@ pub fn reverse_complement_allele(allele: &Allele) -> Allele {
             Allele::Sequence(fastvep_genome::codon::reverse_complement(bases))
         }
         other => other.clone(),
-    }
-}
-
-/// Extract trio genotype information from a VariationFeature's VCF sample columns.
-///
-/// Returns (proband, mother, father) GenotypeInfo tuples.
-pub fn extract_trio_genotypes(
-    vf: &VariationFeature,
-    acmg_cfg: &fastvep_classification::AcmgConfig,
-    sample_names: &[String],
-) -> (
-    Option<fastvep_classification::GenotypeInfo>,
-    Option<fastvep_classification::GenotypeInfo>,
-    Option<fastvep_classification::GenotypeInfo>,
-) {
-    let trio = match &acmg_cfg.trio {
-        Some(t) => t,
-        None => return (None, None, None),
-    };
-
-    let vcf_fields = match &vf.vcf_fields {
-        Some(f) => f,
-        None => return (None, None, None),
-    };
-
-    // rest[0] is FORMAT, rest[1..] are sample columns
-    if vcf_fields.rest.is_empty() {
-        return (None, None, None);
-    }
-
-    let format_str = &vcf_fields.rest[0];
-    let sample_strs: Vec<&str> = vcf_fields.rest[1..].iter().map(|s| s.as_str()).collect();
-
-    let samples = fastvep_io::sample::parse_samples(format_str, &sample_strs, sample_names);
-
-    let proband_gt = samples
-        .iter()
-        .find(|s| s.name == trio.proband)
-        .map(sample_data_to_genotype_info);
-
-    let mother_gt = trio.mother.as_ref().and_then(|name| {
-        samples
-            .iter()
-            .find(|s| &s.name == name)
-            .map(sample_data_to_genotype_info)
-    });
-
-    let father_gt = trio.father.as_ref().and_then(|name| {
-        samples
-            .iter()
-            .find(|s| &s.name == name)
-            .map(sample_data_to_genotype_info)
-    });
-
-    (proband_gt, mother_gt, father_gt)
-}
-
-/// Convert a SampleData to GenotypeInfo.
-fn sample_data_to_genotype_info(
-    sample: &fastvep_io::sample::SampleData,
-) -> fastvep_classification::GenotypeInfo {
-    let gt = sample.genotype.as_ref();
-    let is_het = gt.is_some_and(|g| g.is_het());
-    let is_hom_ref = gt.is_some_and(|g| g.is_hom_ref());
-    let is_hom_alt = gt.is_some_and(|g| g.is_hom_alt());
-    let is_missing = gt.is_none_or(|g| g.is_missing());
-    let is_phased = gt.is_some_and(|g| g.phased);
-
-    // Determine which alt allele index is carried
-    let alt_allele_index = gt.and_then(|g| g.alleles.iter().filter_map(|a| *a).find(|&a| a > 0));
-
-    fastvep_classification::GenotypeInfo {
-        is_het,
-        is_hom_ref,
-        is_hom_alt,
-        is_missing,
-        is_phased,
-        depth: sample.depth,
-        quality: sample.quality,
-        alt_allele_index,
-    }
-}
-
-/// Compound-het enrichment pass: after all variants are annotated,
-/// group by gene and identify companion variant relationships,
-/// then re-evaluate PM3/BP2 with companion data.
-///
-/// One function for the library's loop (a slice of records) and the command line's (a slice of
-/// borrows into its batch), so that the two cannot read a companion differently.
-pub fn enrich_compound_het<V: std::borrow::BorrowMut<VariationFeature>>(
-    variants: &mut [V],
-    acmg_cfg: &fastvep_classification::AcmgConfig,
-    sample_names: &[String],
-    functional_evidence: Option<&fastvep_classification::FunctionalEvidenceIndex>,
-    sources: fastvep_classification::LoadedSources,
-    coverage: &SourceCoverage,
-) {
-    use std::collections::HashMap;
-
-    // Collect per-gene variant info: (variant_index, gene_symbol, ClinVar P/LP flags, proband_het, is_phased, hgvsc, allele_indices for phase)
-    struct VariantGeneInfo {
-        vf_idx: usize,
-        tv_idx: usize,
-        aa_idx: usize,
-        is_clinvar_pathogenic: bool,
-        is_clinvar_likely_pathogenic: bool,
-        /// Whether the variant meets PM2's frequency threshold (`CompanionVariant::meets_pm2`)
-        meets_pm2: Option<bool>,
-        proband_het: bool,
-        is_phased: bool,
-        /// Proband's allele indices for phase comparison
-        proband_alleles: Vec<Option<u32>>,
-        hgvsc: Option<String>,
-    }
-
-    let mut gene_variants: HashMap<String, Vec<VariantGeneInfo>> = HashMap::new();
-
-    for (vf_idx, record) in variants.iter().enumerate() {
-        let vf: &VariationFeature = record.borrow();
-        // a structural variant has no classification to enrich (see the pass above)
-        if vf.sv.is_some() {
-            continue;
-        }
-        let trio_genotypes = extract_trio_genotypes(vf, acmg_cfg, sample_names);
-        let proband_gt = &trio_genotypes.0;
-
-        for (tv_idx, tv) in vf.transcript_variations.iter().enumerate() {
-            let gene_sym = match tv.gene_symbol.as_deref() {
-                Some(g) if !g.is_empty() && g != "-" => g.to_string(),
-                _ => continue,
-            };
-
-            for (aa_idx, aa) in tv.allele_annotations.iter().enumerate() {
-                // The class PM3 scores the partner by. It is read from the ClinVar record and not
-                // from a met PP5 or PS4: those are off by default, and a met PP5 does not say
-                // Pathogenic from Likely pathogenic.
-                let (clinvar_p_from_sa, clinvar_lp_from_sa) =
-                    fastvep_classification::clinvar_partner_class(&aa.supplementary);
-
-                // Whether it is rare enough to count as another variant's companion for PM3: the
-                // verdict its own classification recorded (see `CompanionVariant::meets_pm2`).
-                let meets_pm2 = fastvep_classification::companion_rarity_in_result(
-                    aa.acmg_classification.as_deref(),
-                );
-
-                let proband_het = proband_gt.as_ref().is_some_and(|g| g.is_het);
-                let is_phased = proband_gt.as_ref().is_some_and(|g| g.is_phased);
-                let proband_alleles = if let Some(ref vcf_fields) = vf.vcf_fields {
-                    if !vcf_fields.rest.is_empty() && !sample_names.is_empty() {
-                        let format_str = &vcf_fields.rest[0];
-                        let sample_strs: Vec<&str> =
-                            vcf_fields.rest[1..].iter().map(|s| s.as_str()).collect();
-                        let samples = fastvep_io::sample::parse_samples(
-                            format_str,
-                            &sample_strs,
-                            sample_names,
-                        );
-                        if let Some(trio) = &acmg_cfg.trio {
-                            samples
-                                .iter()
-                                .find(|s| s.name == trio.proband)
-                                .and_then(|s| s.genotype.as_ref())
-                                .map(|g| g.alleles.clone())
-                                .unwrap_or_default()
-                        } else {
-                            vec![]
-                        }
-                    } else {
-                        vec![]
-                    }
-                } else {
-                    vec![]
-                };
-
-                gene_variants
-                    .entry(gene_sym.clone())
-                    .or_default()
-                    .push(VariantGeneInfo {
-                        vf_idx,
-                        tv_idx,
-                        aa_idx,
-                        is_clinvar_pathogenic: clinvar_p_from_sa,
-                        is_clinvar_likely_pathogenic: clinvar_lp_from_sa,
-                        meets_pm2,
-                        proband_het,
-                        is_phased,
-                        proband_alleles,
-                        hgvsc: aa.hgvsc.clone(),
-                    });
-            }
-        }
-    }
-
-    // For each gene with multiple het variants, build companion relationships and re-classify
-    for gene_infos in gene_variants.values() {
-        let het_variants: Vec<&VariantGeneInfo> =
-            gene_infos.iter().filter(|v| v.proband_het).collect();
-        if het_variants.len() < 2 {
-            continue;
-        }
-
-        // For each het variant, build companion list from other het variants in the gene
-        for info in &het_variants {
-            let companions: Vec<fastvep_classification::CompanionVariant> = het_variants
-                .iter()
-                .filter(|other| {
-                    other.vf_idx != info.vf_idx
-                        || other.tv_idx != info.tv_idx
-                        || other.aa_idx != info.aa_idx
-                })
-                .map(|other| {
-                    // Determine trans/cis from phase information
-                    let is_in_trans = if info.is_phased && other.is_phased {
-                        // Both phased: check if they're on different haplotypes
-                        // In a phased genotype like 0|1 vs 1|0, alleles at same index
-                        // come from the same parent. So het 0|1 and 1|0 means they're
-                        // on different haplotypes (trans).
-                        if info.proband_alleles.len() >= 2 && other.proband_alleles.len() >= 2 {
-                            let info_alt_on_first = info
-                                .proband_alleles
-                                .first()
-                                .is_some_and(|a| a.is_some_and(|v| v > 0));
-                            let other_alt_on_first = other
-                                .proband_alleles
-                                .first()
-                                .is_some_and(|a| a.is_some_and(|v| v > 0));
-                            // If alt alleles are on different haplotypes, they're in trans
-                            Some(info_alt_on_first != other_alt_on_first)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    fastvep_classification::CompanionVariant {
-                        is_clinvar_pathogenic: other.is_clinvar_pathogenic,
-                        is_clinvar_likely_pathogenic: other.is_clinvar_likely_pathogenic,
-                        is_in_trans,
-                        proband_het: other.proband_het,
-                        hgvsc: other.hgvsc.clone(),
-                        meets_pm2: other.meets_pm2,
-                    }
-                })
-                .collect();
-
-            if companions.is_empty() {
-                continue;
-            }
-
-            // Re-extract classification input with companion data and re-classify
-            let vf: &VariationFeature = variants[info.vf_idx].borrow();
-            let tv = &vf.transcript_variations[info.tv_idx];
-            let aa = &tv.allele_annotations[info.aa_idx];
-            let gene_sym = tv.gene_symbol.as_deref().unwrap_or("");
-            let gene_anns: Vec<&fastvep_core::GeneAnnotation> = vf
-                .gene_annotations
-                .iter()
-                .filter(|ga| ga.gene_symbol == gene_sym)
-                .collect();
-            let functional_by_alt = resolve_functional_by_alt(functional_evidence, vf);
-            let query_alleles = vf.query_alleles();
-            let alt_idx = vf.alt_alleles.iter().position(|a| *a == aa.allele);
-
-            let trio_genotypes = extract_trio_genotypes(vf, acmg_cfg, sample_names);
-
-            let input = fastvep_classification::extract_classification_input(
-                &aa.consequences,
-                aa.impact,
-                tv.gene_symbol.as_deref(),
-                tv.canonical,
-                aa.amino_acids.as_ref(),
-                aa.protein_position.map(|(s, _)| s),
-                aa.hgvsc.as_deref(),
-                aa.splice,
-                aa.exon,
-                aa.protein_length,
-                aa.escapes_nmd,
-                coverage.sources_for(sources, vf),
-                splice_ps1_evidence(aa, &gene_anns, &query_alleles, alt_idx),
-                alt_idx
-                    .and_then(|i| query_alleles.get(i))
-                    .map(|(_, pos, r, a)| {
-                        (
-                            vf.position.chromosome.to_string(),
-                            *pos,
-                            r.clone(),
-                            a.clone(),
-                        )
-                    }),
-                fastvep_classification::is_pure_insertion(&vf.ref_allele),
-                alt_idx.and_then(|i| functional_by_alt[i].clone()),
-                &aa.supplementary,
-                &gene_anns,
-                &vf.supplementary_annotations,
-                trio_genotypes.0,
-                trio_genotypes.1,
-                trio_genotypes.2,
-                companions,
-            );
-            let result = fastvep_classification::classify(&input, acmg_cfg);
-            variants[info.vf_idx].borrow_mut().transcript_variations[info.tv_idx]
-                .allele_annotations[info.aa_idx]
-                .acmg_classification = serde_json::to_value(&result).ok().map(Box::new);
-        }
     }
 }
 
@@ -2139,170 +1303,6 @@ pub fn load_gene_providers(sa_dir: &Path) -> Result<Vec<fastvep_sa::gene::GeneIn
         tracing::warn!("{source}");
     }
     Ok(providers)
-}
-
-/// The transcript behind each row of one variant's `transcript_variations`,
-/// found in one pass over the transcripts that overlapped it.
-///
-/// The classification pass runs after `--pick`, when what is left is the rows
-/// the pick kept and nothing pairs them with their transcripts by position any
-/// more. Rows are made one per overlapping transcript, in order, and a pick only
-/// ever deletes some, so each survivor lies at or after the one before it:
-/// looking forward from the last hit finds every row without rescanning the set,
-/// which is the lookup that once cost the square of the overlap.
-///
-/// A row is matched to its transcript by the identity of the id they share, not
-/// by its text. Both predictors hand a row the transcript's own `Arc<str>`, so
-/// two transcripts that carry one id - a GFF3 loaded twice under different
-/// labels - are still told apart, where a text match takes the first. A
-/// predictor that minted its own id would fall back to the text.
-pub struct RowTranscripts<'o, 't> {
-    overlapping: &'o [&'t Transcript],
-    next: usize,
-}
-
-impl<'o, 't> RowTranscripts<'o, 't> {
-    pub fn new(overlapping: &'o [&'t Transcript]) -> Self {
-        Self {
-            overlapping,
-            next: 0,
-        }
-    }
-
-    /// The transcript the row carrying `id` was predicted against, or `None`
-    /// for a row that has none, such as a `--sa-only` scaffold.
-    pub fn of(&mut self, id: &Arc<str>) -> Option<&'t Transcript> {
-        let ahead = &self.overlapping[self.next..];
-        if let Some(k) = ahead.iter().position(|t| Arc::ptr_eq(&t.stable_id, id)) {
-            self.next += k + 1;
-            return Some(ahead[k]);
-        }
-        // Out of order, or not the same `Arc`: everything, by identity and then
-        // by text.
-        self.overlapping
-            .iter()
-            .copied()
-            .find(|t| Arc::ptr_eq(&t.stable_id, id))
-            .or_else(|| {
-                self.overlapping
-                    .iter()
-                    .copied()
-                    .find(|t| t.stable_id == *id)
-            })
-    }
-}
-
-/// Where one allele sits against one transcript's exons and introns, worked out
-/// for the ACMG criteria. See [`SpliceContext`] for what each part means.
-///
-/// Public, and shared, for the reason [`splice_ps1_evidence`] is: `fastvep-cli`
-/// classifies the same annotations by a different path, and this is the kind of
-/// input one of the two ends up quietly not supplying.
-///
-/// Each part is found only where a criterion reads it. The offset is cheap and
-/// several read it. The placement walks the reference, so it is taken only for an
-/// allele whose consequence terms a criterion reads it for, and never for a
-/// substitution: a substitution has one way of being written, so its placement
-/// is where it sits and the offset already says that. The exon edge is read by
-/// BP7 for a synonymous change and by nothing else.
-// Each argument is an independent coordinate, allele or term set of one variant
-// against one transcript; bundling them into a struct would only move the
-// argument list to the call sites.
-#[allow(clippy::too_many_arguments)]
-pub fn splice_context(
-    seq_provider: Option<&dyn SequenceProvider>,
-    chrom: &str,
-    transcript: &Transcript,
-    var_start: u64,
-    var_end: u64,
-    ref_allele: &Allele,
-    alt_allele: &Allele,
-    consequences: &[Consequence],
-) -> SpliceContext {
-    let (start, end) = clipped_span(
-        transcript.strand,
-        var_start,
-        var_end,
-        ref_allele,
-        alt_allele,
-    );
-    let is_substitution = matches!(
-        (ref_allele, alt_allele),
-        (Allele::Sequence(r), Allele::Sequence(a)) if r.len() == a.len()
-    );
-    SpliceContext {
-        intron_offset: transcript.intronic_offset_covered(start, end),
-        hgvs_placement: (!is_substitution
-            && fastvep_classification::reads_hgvs_placement(consequences))
-        .then(|| {
-            hgvs_placement(
-                seq_provider,
-                chrom,
-                transcript,
-                var_start,
-                var_end,
-                ref_allele,
-                alt_allele,
-            )
-        }),
-        at_exon_edge: fastvep_classification::reads_exon_edge(consequences)
-            .then(|| transcript.touches_splice_exon_edge(start, end)),
-    }
-}
-
-/// Whether PS1's splice path has a comparison variant for this allele.
-///
-/// A thin adapter: it pairs the allele with its VCF-form coordinates from
-/// [`VariationFeature::query_alleles`] and hands them to the classifier, which
-/// owns the rule. `None` whenever the allele has no coordinate to look up, which
-/// is the same "cannot tell" the classifier returns for an unloaded index.
-///
-/// Public, and deliberately: `fastvep-cli` runs the same classification over
-/// the same annotations by a different path, and a second copy of this adapter
-/// there is how one of the two paths ends up quietly not applying a criterion.
-pub fn splice_ps1_evidence(
-    aa: &AlleleAnnotation,
-    gene_anns: &[&fastvep_core::GeneAnnotation],
-    query_alleles: &[(String, u64, String, String)],
-    alt_idx: Option<usize>,
-) -> Option<bool> {
-    let (_, pos, ref_allele, alt) = query_alleles.get(alt_idx?)?;
-    fastvep_classification::same_splice_position_pathogenic(
-        &aa.consequences,
-        gene_anns,
-        aa.splice.intron_offset,
-        *pos,
-        ref_allele,
-        alt,
-    )
-}
-
-/// Curated functional evidence for each ALT allele of a record, if the run was
-/// given a `--functional-evidence` file that names them.
-///
-/// Resolved for the whole record at once, before the mutable walk over
-/// `transcript_variations` begins, because that walk borrows the record and a
-/// per-allele lookup inside it would need the record again.
-///
-/// Keyed on the record's original VCF coordinates rather than fastVEP's
-/// normalised alleles: the curated file is written by a human reading a VCF, so
-/// that is the form the entry will be in. The result is positional, one slot
-/// per ALT, so one allele's curated result is never applied to its neighbours.
-pub fn resolve_functional_by_alt(
-    index: Option<&fastvep_classification::FunctionalEvidenceIndex>,
-    vf: &VariationFeature,
-) -> Vec<Option<fastvep_classification::FunctionalEvidence>> {
-    let empty = || vec![None; vf.alt_alleles.len()];
-    let (Some(index), Some(vcf)) = (index, vf.vcf_fields.as_ref()) else {
-        return empty();
-    };
-    (0..vf.alt_alleles.len())
-        .map(|i| {
-            index
-                .for_vcf_allele(&vcf.chrom, vcf.pos, &vcf.ref_allele, &vcf.alt, i)
-                .cloned()
-        })
-        .collect()
 }
 
 #[cfg(test)]
