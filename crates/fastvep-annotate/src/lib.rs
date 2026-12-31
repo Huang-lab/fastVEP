@@ -14,6 +14,7 @@ mod hgvsp;
 mod lookup;
 pub mod pick;
 pub mod sv;
+mod trio;
 mod variant;
 
 pub use acmg::{splice_context, Classifier, RowTranscripts};
@@ -29,6 +30,7 @@ pub use hgvs_normalize::{
 };
 pub use hgvsp::{hgvsp_for_allele, HgvspRequest};
 pub use lookup::AlleleQuery;
+pub use trio::Trio;
 pub use variant::{KnownVariants, VariantAnnotator};
 
 use anyhow::{Context, Result};
@@ -451,13 +453,10 @@ impl AnnotationContext {
                 ..Default::default()
             });
 
-        // Extract sample names from VCF #CHROM header
-        let sample_names: Vec<String> = vcf_parser
-            .header_lines()
-            .last()
-            .filter(|l| l.starts_with("#CHROM"))
-            .map(|l| l.split('\t').skip(9).map(|s| s.to_string()).collect())
-            .unwrap_or_default();
+        let trio = acmg_config
+            .and_then(|config| config.trio.as_ref())
+            .map(|names| Trio::new(names, &vcf_parser.sample_names()))
+            .transpose()?;
 
         let mut variants = vcf_parser.read_all()?;
 
@@ -467,7 +466,7 @@ impl AnnotationContext {
             functional_evidence: self.functional_evidence.as_ref(),
             sources: self.loaded_sources(),
             coverage: &coverage,
-            sample_names: &sample_names,
+            trio: trio.as_ref(),
         });
         let annotator = VariantAnnotator {
             transcripts: &self.transcript_provider,
@@ -493,7 +492,7 @@ impl AnnotationContext {
         }
 
         // The compound-het pass sees the variants of the text together, once each is annotated.
-        if let Some(classifier) = classifier.filter(|c| c.config.trio.is_some()) {
+        if let Some(classifier) = classifier.filter(|c| c.trio.is_some()) {
             classifier.enrich_compound_het(&mut variants, annotator.sequence);
         }
 

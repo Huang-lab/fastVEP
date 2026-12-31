@@ -476,7 +476,7 @@ It carries the full ACMG block for every criterion, including the ones that did 
 `vcf` is the format to use once you are past setup.
 It is the only format that carries per-transcript ACMG and ACMG_CRITERIA fields in a stable column position, and it is roughly 40x smaller than pretty-printed JSON on a large cohort.
 
-For trio analysis, add `--proband`, `--mother` and `--father` with the sample names, which turns on PS2 and PM6.
+For trio analysis, add `--proband`, `--mother` and `--father` with the sample names, which turns on PS2, PM3 and BP2 ([Trio Analysis](ACMG.md#trio-analysis)).
 For curated experimental evidence, `--functional-evidence` takes a TSV of chrom, pos, ref, alt, criterion, strength, pmid, note, and supplies PS3/BS3.
 An entry there also suppresses PP3/BP4/BP7 for that variant, because ClinGen SVI ranks experimental evidence above computational prediction.
 

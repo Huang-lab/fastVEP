@@ -126,6 +126,16 @@ impl<R: Read> VcfParser<R> {
         &self.header_lines
     }
 
+    /// The names of the samples, in the order of their columns.
+    pub fn sample_names(&self) -> Vec<String> {
+        // `#CHROM POS ID REF ALT QUAL FILTER INFO FORMAT` and then a column for each
+        self.header_lines
+            .last()
+            .filter(|line| line.starts_with("#CHROM"))
+            .map(|line| line.split('\t').skip(9).map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
     /// Parse the next variant(s) from the VCF.
     /// Returns None when EOF is reached.
     /// A multi-allelic line may return multiple VariationFeatures if
@@ -849,6 +859,18 @@ mod tests {
     }
 
     /// A long run of blank lines and comments among the records is skipped with no depth to it.
+    #[test]
+    fn the_samples_are_the_columns_after_format() {
+        let samples = |header: &str| VcfParser::new(header.as_bytes()).unwrap().sample_names();
+        assert_eq!(
+            samples("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tchild\tmother\n"),
+            ["child", "mother"]
+        );
+        // no genotypes, and no header at all
+        assert!(samples("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n").is_empty());
+        assert!(samples("1\t100\t.\tA\tG\t.\t.\t.\n").is_empty());
+    }
+
     #[test]
     fn a_long_run_of_blank_lines_and_comments_is_skipped() {
         let mut text =

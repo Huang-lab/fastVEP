@@ -3,15 +3,17 @@
 
 use crate::coverage::SourceCoverage;
 use crate::lookup::AlleleQuery;
+use crate::trio::{genotype_of, Trio, TrioCalls};
 use crate::{clipped_span, hgvs_placement};
 use fastvep_cache::providers::SequenceProvider;
 use fastvep_classification::{
     classify, clinvar_partner_class, companion_rarity_in_result, extract_classification_input,
     reads_exon_edge, reads_hgvs_placement, same_splice_position_pathogenic, AcmgConfig,
-    AnnotatedAllele, CompanionVariant, FunctionalEvidenceIndex, GenotypeInfo, LoadedSources,
+    AnnotatedAllele, CompanionVariant, FunctionalEvidenceIndex, LoadedSources,
 };
 use fastvep_core::{Allele, Consequence, GeneAnnotation, SpliceContext};
 use fastvep_genome::Transcript;
+use fastvep_io::sample::GenotypeCall;
 use fastvep_io::variant::{AlleleAnnotation, TranscriptVariation, VariationFeature};
 use std::borrow::BorrowMut;
 use std::collections::HashMap;
@@ -30,8 +32,8 @@ pub struct Classifier<'a> {
     /// Which chromosomes the gnomAD databases hold, so that a variant on another is not called
     /// absent from the population: a database of some chromosomes says "no record" for the rest.
     pub coverage: &'a SourceCoverage,
-    /// The samples of the VCF, in the order of its columns: the trio is found in them by name.
-    pub sample_names: &'a [String],
+    /// The samples whose genotypes PS2, PM3, PM6 and BP2 read, for a run that names them.
+    pub trio: Option<&'a Trio>,
 }
 
 /// What the classification reads of a record, whichever allele and transcript it is about.
@@ -40,9 +42,7 @@ struct Record<'v> {
     /// One for each alternate allele.
     alleles: Vec<AlleleQuery<'v>>,
     sources: LoadedSources,
-    proband: Option<GenotypeInfo>,
-    mother: Option<GenotypeInfo>,
-    father: Option<GenotypeInfo>,
+    calls: TrioCalls,
 }
 
 impl<'v> Record<'v> {
@@ -113,16 +113,13 @@ impl Classifier<'_> {
         vf: &'v VariationFeature,
         sequence: Option<&'v dyn SequenceProvider>,
     ) -> Record<'v> {
-        let (proband, mother, father) = trio_genotypes(vf, self.config, self.sample_names);
         Record {
             vf,
             alleles: (0..vf.alt_alleles.len())
                 .map(|alt| AlleleQuery::new(vf, alt, sequence))
                 .collect(),
             sources: self.coverage.sources_for(self.sources, vf),
-            proband,
-            mother,
-            father,
+            calls: self.trio.map(|trio| trio.calls(vf)).unwrap_or_default(),
         }
     }
 
@@ -140,6 +137,9 @@ impl Classifier<'_> {
         let chromosome = &vf.position.chromosome;
         let alt = vf.alt_alleles.iter().position(|alt| *alt == aa.allele);
         let allele = alt.map(|alt| &record.alleles[alt]);
+        // A genotype numbers the alternate alleles from 1, in the order of the record.
+        let genotype =
+            |call: &Option<GenotypeCall>| Some(genotype_of(call.as_ref()?, alt? as u32 + 1));
         let input = extract_classification_input(AnnotatedAllele {
             consequences: &aa.consequences,
             impact: aa.impact,
@@ -184,9 +184,9 @@ impl Classifier<'_> {
             }),
             allele_supplementary: &aa.supplementary,
             gene_annotations,
-            proband_genotype: record.proband.clone(),
-            mother_genotype: record.mother.clone(),
-            father_genotype: record.father.clone(),
+            proband_genotype: genotype(&record.calls.proband),
+            mother_genotype: genotype(&record.calls.mother),
+            father_genotype: genotype(&record.calls.father),
             companion_variants,
         });
         serde_json::to_value(classify(&input, self.config))
@@ -204,11 +204,9 @@ impl Classifier<'_> {
         variants: &mut [V],
         sequence: Option<&dyn SequenceProvider>,
     ) {
-        let Self {
-            config: acmg_cfg,
-            sample_names,
-            ..
-        } = *self;
+        let Some(trio) = self.trio else {
+            return;
+        };
         // Collect per-gene variant info: (variant_index, gene_symbol, ClinVar P/LP flags, proband_het, is_phased, hgvsc, allele_indices for phase)
         struct VariantGeneInfo {
             vf_idx: usize,
@@ -233,7 +231,7 @@ impl Classifier<'_> {
             if vf.sv.is_some() {
                 continue;
             }
-            let (proband_gt, _, _) = trio_genotypes(vf, acmg_cfg, sample_names);
+            let proband = trio.calls(vf).proband;
 
             for (tv_idx, tv) in vf.transcript_variations.iter().enumerate() {
                 let gene_sym = match tv.gene_symbol.as_deref() {
@@ -252,34 +250,16 @@ impl Classifier<'_> {
                     // verdict its own classification recorded (see `CompanionVariant::meets_pm2`).
                     let meets_pm2 = companion_rarity_in_result(aa.acmg_classification.as_deref());
 
-                    let proband_het = proband_gt.as_ref().is_some_and(|g| g.is_het);
-                    let is_phased = proband_gt.as_ref().is_some_and(|g| g.is_phased);
-                    let proband_alleles = if let Some(ref vcf_fields) = vf.vcf_fields {
-                        if !vcf_fields.rest.is_empty() && !sample_names.is_empty() {
-                            let format_str = &vcf_fields.rest[0];
-                            let sample_strs: Vec<&str> =
-                                vcf_fields.rest[1..].iter().map(|s| s.as_str()).collect();
-                            let samples = fastvep_io::sample::parse_samples(
-                                format_str,
-                                &sample_strs,
-                                sample_names,
-                            );
-                            if let Some(trio) = &acmg_cfg.trio {
-                                samples
-                                    .iter()
-                                    .find(|s| s.name == trio.proband)
-                                    .and_then(|s| s.genotype.as_ref())
-                                    .map(|g| g.alleles.clone())
-                                    .unwrap_or_default()
-                            } else {
-                                vec![]
-                            }
-                        } else {
-                            vec![]
-                        }
-                    } else {
-                        vec![]
-                    };
+                    let alt = vf.alt_alleles.iter().position(|alt| *alt == aa.allele);
+                    let proband_het = proband
+                        .as_ref()
+                        .zip(alt)
+                        .is_some_and(|(call, alt)| genotype_of(call, alt as u32 + 1).is_het());
+                    let is_phased = proband.as_ref().is_some_and(|call| call.phased);
+                    let proband_alleles = proband
+                        .as_ref()
+                        .map(|call| call.alleles.clone())
+                        .unwrap_or_default();
 
                     gene_variants
                         .entry(gene_sym.clone())
@@ -374,84 +354,6 @@ impl Classifier<'_> {
                     .acmg_classification = classification;
             }
         }
-    }
-}
-
-/// Extract trio genotype information from a VariationFeature's VCF sample columns.
-///
-/// Returns (proband, mother, father) GenotypeInfo tuples.
-fn trio_genotypes(
-    vf: &VariationFeature,
-    acmg_cfg: &AcmgConfig,
-    sample_names: &[String],
-) -> (
-    Option<GenotypeInfo>,
-    Option<GenotypeInfo>,
-    Option<GenotypeInfo>,
-) {
-    let trio = match &acmg_cfg.trio {
-        Some(t) => t,
-        None => return (None, None, None),
-    };
-
-    let vcf_fields = match &vf.vcf_fields {
-        Some(f) => f,
-        None => return (None, None, None),
-    };
-
-    // rest[0] is FORMAT, rest[1..] are sample columns
-    if vcf_fields.rest.is_empty() {
-        return (None, None, None);
-    }
-
-    let format_str = &vcf_fields.rest[0];
-    let sample_strs: Vec<&str> = vcf_fields.rest[1..].iter().map(|s| s.as_str()).collect();
-
-    let samples = fastvep_io::sample::parse_samples(format_str, &sample_strs, sample_names);
-
-    let proband_gt = samples
-        .iter()
-        .find(|s| s.name == trio.proband)
-        .map(sample_data_to_genotype_info);
-
-    let mother_gt = trio.mother.as_ref().and_then(|name| {
-        samples
-            .iter()
-            .find(|s| &s.name == name)
-            .map(sample_data_to_genotype_info)
-    });
-
-    let father_gt = trio.father.as_ref().and_then(|name| {
-        samples
-            .iter()
-            .find(|s| &s.name == name)
-            .map(sample_data_to_genotype_info)
-    });
-
-    (proband_gt, mother_gt, father_gt)
-}
-
-/// Convert a SampleData to GenotypeInfo.
-fn sample_data_to_genotype_info(sample: &fastvep_io::sample::SampleData) -> GenotypeInfo {
-    let gt = sample.genotype.as_ref();
-    let is_het = gt.is_some_and(|g| g.is_het());
-    let is_hom_ref = gt.is_some_and(|g| g.is_hom_ref());
-    let is_hom_alt = gt.is_some_and(|g| g.is_hom_alt());
-    let is_missing = gt.is_none_or(|g| g.is_missing());
-    let is_phased = gt.is_some_and(|g| g.phased);
-
-    // Determine which alt allele index is carried
-    let alt_allele_index = gt.and_then(|g| g.alleles.iter().filter_map(|a| *a).find(|&a| a > 0));
-
-    GenotypeInfo {
-        is_het,
-        is_hom_ref,
-        is_hom_alt,
-        is_missing,
-        is_phased,
-        depth: sample.depth,
-        quality: sample.quality,
-        alt_allele_index,
     }
 }
 

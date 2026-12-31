@@ -602,7 +602,7 @@ for the parsing rules and the escaping table.
 | `--acmg` | Run ACMG-AMP classification (Richards 2015 + ClinGen SVI); adds `ACMG` + `ACMG_CRITERIA` to CSQ, and a last `ACMG_DISORDERS` column with the call against each mode of inheritance of a gene that has more than one; a structural variant (a symbolic ALT or a breakend) is not classified | off |
 | `--acmg-config` | TOML file with custom ACMG thresholds | built-in defaults |
 | `--functional-evidence` | Curated functional-evidence TSV supplying PS3/BS3 (columns: chrom, pos, ref, alt, criterion, strength, pmid, note); an entry also suppresses PP3/BP4/BP7 for that variant | -- |
-| `--proband` / `--mother` / `--father` | Sample names for trio analysis — enables PS2 (de novo), PM6, BP2 | -- |
+| `--proband` / `--mother` / `--father` | Sample names for trio analysis — enables PM3 and BP2, and with both parents PS2 or PM6 (de novo) | -- |
 | `--gene-list` | Path to a gene-panel file (one symbol or Ensembl gene ID per line). Tab output drops rows whose transcript isn't on the panel. | -- |
 | `--explicit-alleles` | Add an explicit `REF` column to tab output after `Allele` | off |
 | `--qc-rules` | TOML file of QC class rules; populates a `QC_CLASS` column in tab output | -- |

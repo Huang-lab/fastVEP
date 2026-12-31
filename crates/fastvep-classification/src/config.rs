@@ -13,6 +13,11 @@ pub struct TrioConfig {
     pub mother: Option<String>,
     /// Sample name of the father (optional)
     pub father: Option<String>,
+    /// Whether the mother and the father are confirmed to be the parents (default: true). A variant
+    /// that is de novo is PS2 where they are, and PM6 where they are assumed to be. A VCF does not
+    /// say, and naming two samples as the parents is taken for the user's word.
+    #[serde(default = "default_parentage_confirmed")]
+    pub parentage_confirmed: bool,
     /// Minimum read depth for reliable genotype call (default: 10)
     #[serde(default = "default_min_depth")]
     pub min_depth: u32,
@@ -21,11 +26,28 @@ pub struct TrioConfig {
     pub min_gq: u32,
 }
 
+fn default_parentage_confirmed() -> bool {
+    true
+}
 fn default_min_depth() -> u32 {
     10
 }
 fn default_min_gq() -> u32 {
     20
+}
+
+impl TrioConfig {
+    /// The trio of these samples, read as the defaults have it.
+    pub fn new(proband: String, mother: Option<String>, father: Option<String>) -> Self {
+        Self {
+            proband,
+            mother,
+            father,
+            parentage_confirmed: default_parentage_confirmed(),
+            min_depth: default_min_depth(),
+            min_gq: default_min_gq(),
+        }
+    }
 }
 
 /// Configuration for ACMG-AMP classification thresholds and behavior.
@@ -840,6 +862,18 @@ impl Default for AcmgConfig {
 }
 
 impl AcmgConfig {
+    /// Make these samples the trio. What the configuration says of how a trio is read stays; the
+    /// samples it names do not, because a mother that only it names is not known to be the mother of
+    /// this proband.
+    pub fn name_trio(&mut self, proband: String, mother: Option<String>, father: Option<String>) {
+        let trio = self
+            .trio
+            .get_or_insert_with(|| TrioConfig::new(proband.clone(), None, None));
+        trio.proband = proband;
+        trio.mother = mother;
+        trio.father = father;
+    }
+
     /// Load configuration from a TOML file.
     pub fn from_toml_file(path: &str) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
@@ -1253,6 +1287,32 @@ mod tests {
         assert!((cfg.ba1_af_threshold - 0.05).abs() < 1e-10);
         assert!(cfg.pm2_downgrade_to_supporting);
         assert!(!cfg.use_pp5_bp6);
+    }
+
+    /// The command line names the samples, and the file can say how they are read.
+    #[test]
+    fn naming_the_trio_keeps_the_settings_of_the_file_and_not_its_samples() {
+        let file = "[trio]\nproband = \"A\"\nmother = \"B\"\nfather = \"C\"\nmin_depth = 5\n\
+                    parentage_confirmed = false\n";
+        let mut cfg: AcmgConfig = toml::from_str(file).unwrap();
+        cfg.name_trio("X".into(), Some("Y".into()), None);
+        let trio = cfg.trio.unwrap();
+        assert_eq!(
+            (trio.proband.as_str(), trio.mother.as_deref(), trio.father),
+            ("X", Some("Y"), None)
+        );
+        assert_eq!(
+            (trio.min_depth, trio.min_gq, trio.parentage_confirmed),
+            (5, 20, false)
+        );
+
+        let mut cfg = AcmgConfig::default();
+        cfg.name_trio("X".into(), None, None);
+        let trio = cfg.trio.unwrap();
+        assert_eq!(
+            (trio.min_depth, trio.min_gq, trio.parentage_confirmed),
+            (10, 20, true)
+        );
     }
 
     /// Every knob has two defaults: the `Default` impl, and the serde function a

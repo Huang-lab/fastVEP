@@ -81,9 +81,9 @@ For any other genome it is disabled and the page names the sources that are miss
 | `--acmg-config <FILE>` | Path to TOML configuration file for custom thresholds | built-in defaults |
 | `--functional-evidence <FILE>` | Curated functional-assay TSV supplying PS3/BS3 | none |
 | `--pick-order <LIST>` | Criteria order used by `--pick`, VEP `--pick_order` syntax | VEP's default |
-| `--proband <SAMPLE>` | Proband sample name in multi-sample VCF (enables PS2/PM6 de novo detection) | none |
-| `--mother <SAMPLE>` | Mother sample name for trio analysis | none |
-| `--father <SAMPLE>` | Father sample name for trio analysis | none |
+| `--proband <SAMPLE>` | Sample of the VCF whose variants are assessed (enables PM3 and BP2, and with both parents PS2 or PM6) | none |
+| `--mother <SAMPLE>` | Sample of the proband's mother; needs `--proband` | none |
+| `--father <SAMPLE>` | Sample of the proband's father; needs `--proband` | none |
 
 ## Configuration File
 
@@ -270,6 +270,8 @@ mother = "MOTHER01"
 father = "FATHER01"
 min_depth = 10                 # Minimum read depth for reliable genotype
 min_gq = 20                    # Minimum genotype quality
+parentage_confirmed = true     # The mother and the father are confirmed to be the parents: a de
+                               # novo variant is PS2. false: they are assumed to be, and it is PM6
 
 # ── Curated disease mechanisms (default table; PCSK9, IFIH1, MYH7, RASopathies, ...) ──
 # Specifying gene_mechanisms in TOML REPLACES the default table.
@@ -1009,7 +1011,7 @@ The gene-disease validity gate degrades the other way round, and deliberately: w
 |---|---|---|---|---|
 | **PVS1** | Very Strong → Supporting* | Null variant in LOF-intolerant gene; graded per Abou Tayoun 2018 decision tree (NMD prediction, %protein removed, critical region, alt start codon, last exon). Two gene-level preconditions run first: the gene must have an established gene-disease relationship, and its curated mechanism must not exclude loss of function. A change HGVS places wholly inside an intron beyond ±2 is not a null variant whatever term its record's anchor produced, and neither is an in-frame exonic change under a splice-only term - see [Where HGVS places an indel](#where-hgvs-places-an-indel) | Consequence + HGVS placement + pLI/LOEUF/ClinGen GDV + curated mechanism + transcript context | Yes |
 | **PS1** | Strong | Same AA change as established pathogenic missense **or** canonical ±1/2 splice predicted to produce same RNA outcome (Walker 2023) | ClinVar protein index + splice catalog | Yes (with .oga) |
-| **PS2** | Strong | De novo with confirmed parents | Trio VCF genotypes | Yes (with trio) |
+| **PS2** | Strong | De novo, in neither parent, with the parentage confirmed | Trio VCF genotypes | Yes (with both parents) |
 | **PS3** | Strong | Functional studies show damaging. Read from `--functional-evidence`; suppresses PP3/BP4/BP7 for that variant (SVI ranks experimental evidence above prediction) | Curated TSV | Yes (with file) |
 | **PS4** | Strong | Prevalence in affected >> controls | Case-control statistics (NotEvaluated by default; ClinVar review-stars proxy is invalid per SVI, opt in via `use_clinvar_stars_as_ps4_proxy`) | No (Partial in proxy mode) |
 | **PM1** | Moderate | Mutational hotspot / critical domain **without benign variation** - both halves of Richards 2015's wording are tested, so a window that also holds benign ClinVar missense does not count. NotEvaluated where the gene has no established gene-disease relationship: a cluster of assertions in an uncurated gene is not evidence of a critical region | ClinVar protein density (both directions) + ClinGen GDV | Yes (with .oga) |
@@ -1017,7 +1019,7 @@ The gene-disease validity gate degrades the other way round, and deliberately: w
 | **PM3** | Supporting → Very Strong* | In trans with pathogenic (recessive); points-based per SVI v1.0 Table 1 (in-trans/P or LP=1.0pt, unphased/P=0.5pt, unphased/LP=0.25pt, hom=0.5pt or 1.0pt if `pm3_non_consanguineous`); allele must meet the PM2 rarity threshold | Phased VCF + ClinVar + gnomAD | Yes (with trio) |
 | **PM4** | Moderate | Protein length change (in-frame/stop-loss). Not applied where HGVS places the change wholly inside an intron beyond ±2: no exon base is edited, so the protein is unchanged | Consequence type + HGVS placement | Yes |
 | **PM5** | Moderate | Different pathogenic missense at same residue | ClinVar protein index | Yes (with .oga) |
-| **PM6** | Moderate | Assumed de novo (partial confirmation) | Partial trio VCF | Yes (with trio) |
+| **PM6** | Moderate | De novo, in neither parent, with the parentage assumed (`parentage_confirmed = false`) | Trio VCF genotypes | Yes (with both parents) |
 | **PP1** | Supporting | Co-segregation in family | Pedigree data | No |
 | **PP2** | Supporting | Missense in constrained gene. NotEvaluated where the gene has no established gene-disease relationship: missense constraint measures tolerance to variation, not that missense is how the gene causes disease | Gene misZ score + ClinGen GDV | Yes |
 | **PP3** | Supporting-Strong | Computational evidence (deleterious) — REVEL **missense-only** (Pejaver 2022) + SpliceAI ≥ 0.2 caps at Supporting (Walker 2023). Ensemble SIFT/PolyPhen/PhyloP/GERP consensus path removed (Pejaver 2022 endorses single calibrated tool only). | REVEL + SpliceAI | Yes |
@@ -1290,11 +1292,25 @@ With `use_point_system = false` a lone PVS1 reaches no call, so the second examp
 
 ## Trio Analysis
 
-When a multi-sample VCF is provided with `--proband`, `--mother`, and `--father` flags:
+`--proband`, `--mother` and `--father` name samples of the VCF.
+A name that the VCF does not have stops the run, with the samples that it has in the message.
+The criteria read a genotype for the allele that is assessed: a parent with `0/2` does not have the first alternate allele, and a child with `0/1` does not have the second.
 
 ### De Novo Detection (PS2 / PM6)
-- **PS2** (Strong): Proband carries variant, both parents homozygous reference, all three pass quality thresholds (DP >= 10, GQ >= 20 by default)
-- **PM6** (Moderate): Partial trio — only one parent available or one parent fails quality, but available parent(s) are homozygous reference
+
+A variant is de novo when the proband carries it and neither parent does, each by a genotype that was called in full and passes the quality thresholds (DP >= 10 and GQ >= 20 by default).
+
+- **PS2** (Strong): the two samples are confirmed to be the parents, which is what naming them is taken to mean.
+- **PM6** (Moderate): the same observation with the parentage assumed, which `parentage_confirmed = false` in the `[trio]` table of the configuration file says.
+
+The parentage is all that separates the two (ClinGen SVI, "Recommendation for De Novo Criteria (PS2 & PM6)", version 1.1: "confirmed/assumed is with regards to parental relationships and not de novo status").
+Both parents have to be tested: "If the parents have not been tested for parentage or for the variant, no points should be awarded."
+So neither criterion is evaluated for a child with one parent, or where the genotype of a parent is missing or below the thresholds, because the parent who is not known can have passed the variant on.
+A parent who has the variant settles the question whatever is known of the other: it is not de novo.
+
+The recommendation asks for two things that the classification does not apply.
+Its points depend on whether the patient's phenotype is the gene's and how specific it is, which a VCF does not say, so the strengths are those of Richards 2015 and the phenotype is for the reader to judge.
+And it lowers the strength by one level for a recessive condition with no second pathogenic variant in the gene.
 
 ### Compound Heterozygote Detection (PM3 / BP2)
 After individual variant classification, a second pass groups variants by gene:
@@ -1379,8 +1395,9 @@ crates/fastvep-classification/src/
   criteria/
     mod.rs            # evaluate_all_criteria() orchestrator
     pvs1.rs           # PVS1: null variant in LOF gene
-    pathogenic_strong.rs    # PS1, PS2, PS3, PS4
-    pathogenic_moderate.rs  # PM1, PM2, PM3, PM4, PM5, PM6
+    de_novo.rs        # PS2, PM6
+    pathogenic_strong.rs    # PS1, PS3, PS4
+    pathogenic_moderate.rs  # PM1, PM2, PM3, PM4, PM5
     pathogenic_supporting.rs # PP1, PP2, PP3, PP4, PP5
     benign_standalone.rs    # BA1
     benign_strong.rs        # BS1, BS2, BS3, BS4
@@ -1441,7 +1458,7 @@ Output (JSON / VCF CSQ / TSV)
 7. **PVS1 grading** uses Abou Tayoun 2018 signals (`predicted_nmd`, `protein_truncation_pct`, `is_last_exon`, `in_critical_region`, `alt_start_codon_distance`). When the pipeline cannot derive these for a transcript, PVS1 falls back to legacy Very Strong on any null variant in an LOF-intolerant gene.
 8. **BP7 exon-edge / deep-intronic extension** uses optional `at_exon_edge` / `intronic_offset` fields. Both pipelines populate them from the transcript's exon coordinates; a caller of the classification crate that does not gets the legacy synonymous-only rule.
 9. **BP3** requires a RepeatMasker interval `.osi`. Build it from the UCSC track - see [Building the RepeatMasker track](#building-the-repeatmasker-track-bp3). Without one BP3 reports `evaluated: false` rather than assuming a variant is not in a repeat.
-10. **PS2/PM6/PM3/BP2** require a multi-sample VCF with trio sample names configured
+10. **PS2 and PM6** need the genotypes of the proband and of both parents, and **PM3 and BP2** the genotypes of the proband. A single sample of a VCF can be the proband.
 11. Compound heterozygote detection (PM3/BP2) works per-batch in the CLI; variants in different batches within the same gene may not be cross-referenced
 12. **A gene with several disorders is classified once for each mode of inheritance, not once for each disorder, and no disorder is chosen for you.**
     A gene whose established ClinGen curations fall under more than one mode of inheritance (128 genes of the ClinVar benchmark, 87,599 of its 673,278 scored variants) is also classified against each, and the result carries a `per_disorder` list: in JSON an array of entries, each naming the diseases it was made against with their MONDO identifiers, and in a VCF run with `--acmg` a last CSQ column, `ACMG_DISORDERS` (see [Genes with more than one mode of inheritance](#genes-with-more-than-one-mode-of-inheritance)).

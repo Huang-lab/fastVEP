@@ -14,7 +14,7 @@ pub fn evaluate_all(input: &ClassificationInput, config: &AcmgConfig) -> Vec<Evi
         pm3,
         evaluate_pm4(input, config),
         evaluate_pm5(input, config),
-        evaluate_pm6(input, config),
+        super::de_novo::evaluate_pm6(input, config),
     ]
 }
 
@@ -600,8 +600,8 @@ fn evaluate_pm3(
     }
 
     let proband = input.proband_genotype.as_ref();
-    let proband_het = proband.is_some_and(|g| g.is_het);
-    let proband_hom_alt = proband.is_some_and(|g| g.is_hom_alt);
+    let proband_het = proband.is_some_and(|g| g.is_het());
+    let proband_hom_alt = proband.is_some_and(|g| g.is_hom_alt());
     details.insert("proband_het".into(), serde_json::json!(proband_het));
     details.insert("proband_hom_alt".into(), serde_json::json!(proband_hom_alt));
 
@@ -943,184 +943,6 @@ fn evaluate_pm5(input: &ClassificationInput, _config: &AcmgConfig) -> EvidenceCr
             summary: "ClinVar protein-position index not available".to_string(),
             details: serde_json::Value::Object(details),
         }
-    }
-}
-
-/// PM6: Assumed de novo, but without confirmation of paternity and maternity.
-///
-/// Fires when the proband carries the variant and only partial parental data is available
-/// (one parent specified or one parent fails quality), and the available parent(s) are hom_ref.
-/// PS2 and PM6 are mutually exclusive: if full trio data passes quality, PS2 takes priority.
-fn evaluate_pm6(input: &ClassificationInput, config: &AcmgConfig) -> EvidenceCriterion {
-    let mut details = serde_json::Map::new();
-
-    let trio = match &config.trio {
-        Some(t) => t,
-        None => {
-            return EvidenceCriterion {
-                code: "PM6".to_string(),
-                direction: EvidenceDirection::Pathogenic,
-                strength: EvidenceStrength::Moderate,
-                default_strength: EvidenceStrength::Moderate,
-                met: false,
-                evaluated: false,
-                summary:
-                    "Requires trio VCF with at least one parent to assess assumed de novo status"
-                        .to_string(),
-                details: serde_json::Value::Null,
-            };
-        }
-    };
-
-    // If both parents are configured, both genotypes are present, and all pass quality,
-    // then PS2 should fire instead. PM6 should NOT fire.
-    let both_parents_configured = trio.mother.is_some() && trio.father.is_some();
-    let both_parents_present = input.mother_genotype.is_some() && input.father_genotype.is_some();
-    let min_dp = trio.min_depth;
-    let min_gq = trio.min_gq;
-
-    if both_parents_configured && both_parents_present {
-        let mother_qc = input
-            .mother_genotype
-            .as_ref()
-            .unwrap()
-            .passes_quality(min_dp, min_gq);
-        let father_qc = input
-            .father_genotype
-            .as_ref()
-            .unwrap()
-            .passes_quality(min_dp, min_gq);
-        let proband_qc = input
-            .proband_genotype
-            .as_ref()
-            .is_some_and(|g| g.passes_quality(min_dp, min_gq));
-        if mother_qc && father_qc && proband_qc {
-            // Full trio with good quality: PS2 applies instead
-            return EvidenceCriterion {
-                code: "PM6".to_string(),
-                direction: EvidenceDirection::Pathogenic,
-                strength: EvidenceStrength::Moderate,
-                default_strength: EvidenceStrength::Moderate,
-                met: false,
-                evaluated: true,
-                summary:
-                    "Both parents available with sufficient quality; PS2 applies instead of PM6"
-                        .to_string(),
-                details: serde_json::Value::Null,
-            };
-        }
-    }
-
-    let proband_gt = match &input.proband_genotype {
-        Some(gt) => gt,
-        None => {
-            return EvidenceCriterion {
-                code: "PM6".to_string(),
-                direction: EvidenceDirection::Pathogenic,
-                strength: EvidenceStrength::Moderate,
-                default_strength: EvidenceStrength::Moderate,
-                met: false,
-                evaluated: false,
-                summary: "Proband genotype not available for this variant".to_string(),
-                details: serde_json::Value::Null,
-            };
-        }
-    };
-
-    if !proband_gt.carries_variant() {
-        return EvidenceCriterion {
-            code: "PM6".to_string(),
-            direction: EvidenceDirection::Pathogenic,
-            strength: EvidenceStrength::Moderate,
-            default_strength: EvidenceStrength::Moderate,
-            met: false,
-            evaluated: true,
-            summary: "Proband does not carry the variant allele".to_string(),
-            details: serde_json::Value::Null,
-        };
-    }
-
-    details.insert("proband_carries_variant".into(), serde_json::json!(true));
-
-    // Check available parent(s) -- at least one must be hom_ref and pass quality
-    let mut available_parents_ref = 0u32;
-    let mut available_parents_count = 0u32;
-
-    if let Some(ref mother_gt) = input.mother_genotype {
-        if mother_gt.passes_quality(min_dp, min_gq) {
-            available_parents_count += 1;
-            details.insert(
-                "mother_hom_ref".into(),
-                serde_json::json!(mother_gt.is_hom_ref),
-            );
-            if mother_gt.is_hom_ref {
-                available_parents_ref += 1;
-            }
-        } else {
-            details.insert("mother_quality_fail".into(), serde_json::json!(true));
-        }
-    }
-
-    if let Some(ref father_gt) = input.father_genotype {
-        if father_gt.passes_quality(min_dp, min_gq) {
-            available_parents_count += 1;
-            details.insert(
-                "father_hom_ref".into(),
-                serde_json::json!(father_gt.is_hom_ref),
-            );
-            if father_gt.is_hom_ref {
-                available_parents_ref += 1;
-            }
-        } else {
-            details.insert("father_quality_fail".into(), serde_json::json!(true));
-        }
-    }
-
-    details.insert(
-        "available_parents_passing_qc".into(),
-        serde_json::json!(available_parents_count),
-    );
-    details.insert(
-        "available_parents_hom_ref".into(),
-        serde_json::json!(available_parents_ref),
-    );
-
-    if available_parents_count == 0 {
-        return EvidenceCriterion {
-            code: "PM6".to_string(),
-            direction: EvidenceDirection::Pathogenic,
-            strength: EvidenceStrength::Moderate,
-            default_strength: EvidenceStrength::Moderate,
-            met: false,
-            evaluated: false,
-            summary: "No parent genotype data passing quality thresholds available".to_string(),
-            details: serde_json::Value::Object(details),
-        };
-    }
-
-    let met = available_parents_ref > 0 && available_parents_ref == available_parents_count;
-    let summary = if met {
-        format!(
-            "Assumed de novo: proband carries variant, {} of {} available parent(s) are hom_ref (partial trio confirmation)",
-            available_parents_ref, available_parents_count
-        )
-    } else {
-        format!(
-            "Not assumed de novo: {} of {} available parent(s) carry the variant",
-            available_parents_count - available_parents_ref,
-            available_parents_count
-        )
-    };
-
-    EvidenceCriterion {
-        code: "PM6".to_string(),
-        direction: EvidenceDirection::Pathogenic,
-        strength: EvidenceStrength::Moderate,
-        default_strength: EvidenceStrength::Moderate,
-        met,
-        evaluated: true,
-        summary,
-        details: serde_json::Value::Object(details),
     }
 }
 
@@ -1554,7 +1376,8 @@ mod tests {
 
     // ── PM3 v1.0 points scoring ────────────────────────────────────────
 
-    use crate::sa_extract::{CompanionVariant, GenotypeInfo};
+    use crate::sa_extract::CompanionVariant;
+    use crate::test_support::genotype;
 
     fn ar_input_with_proband(het: bool, hom_alt: bool) -> ClassificationInput {
         let mut input = make_input(vec![Consequence::MissenseVariant], None);
@@ -1562,16 +1385,8 @@ mod tests {
             mim_number: None,
             phenotypes: Some(vec!["Cystic fibrosis, autosomal recessive".to_string()]),
         });
-        input.proband_genotype = Some(GenotypeInfo {
-            is_het: het,
-            is_hom_alt: hom_alt,
-            is_hom_ref: !het && !hom_alt,
-            is_missing: false,
-            is_phased: false,
-            depth: Some(30),
-            quality: Some(50),
-            alt_allele_index: if het || hom_alt { Some(1) } else { None },
-        });
+        let copies = u32::from(het) + 2 * u32::from(hom_alt);
+        input.proband_genotype = Some(genotype(copies, 2 - copies));
         input
     }
 

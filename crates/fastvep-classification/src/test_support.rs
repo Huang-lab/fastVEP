@@ -16,7 +16,7 @@
 //! the situation the criteria were written for. A test of what a missing source does
 //! overrides `sources`.
 
-use crate::sa_extract::ClassificationInput;
+use crate::sa_extract::{ClassificationInput, GenotypeInfo};
 use crate::sources::LoadedSources;
 use fastvep_core::Impact;
 
@@ -63,5 +63,16 @@ pub(crate) fn minimal_input() -> ClassificationInput {
         father_genotype: None,
         companion_variants: vec![],
         functional_evidence: None,
+    }
+}
+
+/// A genotype with `copies` of the assessed allele and `others` of another, called well.
+pub(crate) fn genotype(copies: u32, others: u32) -> GenotypeInfo {
+    GenotypeInfo {
+        copies,
+        others,
+        uncalled: 0,
+        depth: Some(30),
+        quality: Some(50),
     }
 }

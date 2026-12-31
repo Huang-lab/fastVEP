@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use fastvep_annotate::pick::{parse_pick_order, PickFlags, DEFAULT_PICK_ORDER};
 use fastvep_annotate::{
     annotate_sa_only_scaffold, attach_supplementary, load_gene_providers_reporting,
-    load_sa_providers_reporting, Classifier, KnownVariants, VariantAnnotator,
+    load_sa_providers_reporting, Classifier, KnownVariants, Trio, VariantAnnotator,
 };
 use fastvep_cache::annotation::{AnnotationProvider, GeneAnnotationProvider};
 use fastvep_cache::fasta::ReferenceFasta;
@@ -655,6 +655,11 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
     }
     let config = config;
     let sa_only = config.sa_only;
+    if config.proband.is_none() && (config.mother.is_some() || config.father.is_some()) {
+        return Err(anyhow::anyhow!(
+            "--mother and --father name the parents of the sample that --proband names, and there is no --proband."
+        ));
+    }
     if sa_only {
         if config.sa_dir.is_none() {
             return Err(anyhow::anyhow!(
@@ -705,6 +710,10 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
              chromosome (the indexed cache VEP's own `--cache --offline` runs from).",
             config.columns.known.requested().join(", ")
         ));
+    }
+
+    if config.proband.is_some() && !config.acmg && !sa_only {
+        eprintln!("warning: --proband is read by --acmg, which is not set; ignoring it");
     }
 
     // JSON has no place for them: VEP's own JSON carries the known variants in a
@@ -970,15 +979,8 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
         } else {
             fastvep_classification::AcmgConfig::default()
         };
-        // Wire trio config from CLI flags
-        if let Some(ref proband) = config.proband {
-            cfg.trio = Some(fastvep_classification::TrioConfig {
-                proband: proband.clone(),
-                mother: config.mother.clone(),
-                father: config.father.clone(),
-                min_depth: cfg.trio.as_ref().map_or(10, |t| t.min_depth),
-                min_gq: cfg.trio.as_ref().map_or(20, |t| t.min_gq),
-            });
+        if let Some(proband) = config.proband.clone() {
+            cfg.name_trio(proband, config.mother.clone(), config.father.clone());
         }
         Some(cfg)
     } else {
@@ -1066,13 +1068,11 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
                 insertion_as_point: config.compat.sv_insertion_as_point,
             });
 
-    // Extract sample names from VCF #CHROM header
-    let sample_names: Vec<String> = vcf_parser
-        .header_lines()
-        .last()
-        .filter(|l| l.starts_with("#CHROM"))
-        .map(|l| l.split('\t').skip(9).map(|s| s.to_string()).collect())
-        .unwrap_or_default();
+    let trio = acmg_config
+        .as_ref()
+        .and_then(|acmg| acmg.trio.as_ref())
+        .map(|names| Trio::new(names, &vcf_parser.sample_names()))
+        .transpose()?;
 
     // Open output
     let output_writer: Box<dyn io::Write + Send> = if config.output == "-" {
@@ -1301,7 +1301,7 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
         functional_evidence: functional_index.as_ref(),
         sources,
         coverage: &coverage,
-        sample_names: &sample_names,
+        trio: trio.as_ref(),
     });
     let annotator = VariantAnnotator {
         transcripts: &transcript_provider,
@@ -1416,7 +1416,7 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
         // A step that has to see every record annotated before any is rendered cannot share that
         // pass, and that is the compound-het enrichment of a trio: its batch is annotated first, in
         // a pass of its own, and `render_batch` then only renders.
-        let trio = classifier.filter(|c| c.config.trio.is_some());
+        let trio = classifier.filter(|c| c.trio.is_some());
         if let Some(classifier) = trio {
             batch
                 .par_iter_mut()

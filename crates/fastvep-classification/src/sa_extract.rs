@@ -650,18 +650,22 @@ fn default_variant_count() -> u32 {
     1
 }
 
-/// Genotype information for a sample at a specific variant.
-#[derive(Debug, Clone)]
+/// What a sample's genotype says of the assessed allele.
+///
+/// A record can have several alternate alleles and its genotypes are about all of them, so the
+/// genotype is counted for one: `0/2` is heterozygous, and has no copy of the first alternate
+/// allele. Read for the record as a whole, a cohort's record gave a child every allele that any
+/// sample had, and called the ones that its parents lacked de novo.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GenotypeInfo {
-    pub is_het: bool,
-    pub is_hom_ref: bool,
-    pub is_hom_alt: bool,
-    pub is_missing: bool,
-    pub is_phased: bool,
+    /// How many of the called alleles are this one.
+    pub copies: u32,
+    /// How many are another one: the reference, or another alternate allele.
+    pub others: u32,
+    /// How many were not called (`.`).
+    pub uncalled: u32,
     pub depth: Option<u32>,
     pub quality: Option<u32>,
-    /// Which alt allele index this genotype carries (1-based). None if hom_ref or missing.
-    pub alt_allele_index: Option<u32>,
 }
 
 impl GenotypeInfo {
@@ -672,9 +676,25 @@ impl GenotypeInfo {
         depth_ok && gq_ok
     }
 
-    /// Returns true if the sample carries the variant allele (het or hom_alt).
     pub fn carries_variant(&self) -> bool {
-        self.is_het || self.is_hom_alt
+        self.copies > 0
+    }
+
+    /// Whether the genotype was called in full and has no copy of the allele. One with a part that
+    /// was not called neither carries the allele nor lacks it.
+    pub fn lacks_variant(&self) -> bool {
+        self.copies == 0 && self.uncalled == 0 && self.others > 0
+    }
+
+    /// Whether the sample has the allele and another one beside it.
+    pub fn is_het(&self) -> bool {
+        self.copies > 0 && self.others > 0
+    }
+
+    /// Whether the sample has more than one copy and nothing else. A single one is not homozygous,
+    /// be it a male's X (`1`) or what was called of a genotype (`./1`).
+    pub fn is_hom_alt(&self) -> bool {
+        self.copies > 1 && self.others == 0 && self.uncalled == 0
     }
 }
 

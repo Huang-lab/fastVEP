@@ -1,186 +1,105 @@
-//! Multi-sample VCF FORMAT/genotype parsing.
-//!
-//! Parses FORMAT and sample columns from VCF to extract per-sample
-//! genotype, depth, quality, and allele depth information.
+//! A sample's genotype call, from the FORMAT and sample columns of a VCF record.
 
-use std::collections::HashMap;
-
-/// Parsed genotype for a sample.
-#[derive(Debug, Clone)]
-pub struct Genotype {
-    /// Allele indices (0 = ref, 1 = first alt, etc.). None = missing ".".
+/// What the column of one sample says of a record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GenotypeCall {
+    /// `GT`: the allele on each chromosome, 0 for the reference and 1 for the first alternate
+    /// allele, and `None` where none was called (`.`). A diploid call has two, a haploid one has one.
     pub alleles: Vec<Option<u32>>,
-    /// Whether the genotype is phased (true = '|', false = '/').
+    /// Whether `GT` says which chromosome each allele is on (`0|1`), among the genotypes of its
+    /// [`phase_set`](Self::phase_set).
     pub phased: bool,
-}
-
-impl Genotype {
-    /// Returns true if heterozygous (two different non-missing alleles).
-    pub fn is_het(&self) -> bool {
-        let present: Vec<u32> = self.alleles.iter().filter_map(|a| *a).collect();
-        present.len() >= 2 && present.iter().min() != present.iter().max()
-    }
-
-    /// Returns true if homozygous reference (all alleles = 0).
-    pub fn is_hom_ref(&self) -> bool {
-        self.alleles.iter().all(|a| *a == Some(0))
-    }
-
-    /// Returns true if homozygous alternate (all non-missing alleles same, > 0).
-    pub fn is_hom_alt(&self) -> bool {
-        let present: Vec<u32> = self.alleles.iter().filter_map(|a| *a).collect();
-        !present.is_empty()
-            && present.iter().all(|a| *a > 0)
-            && present.iter().min() == present.iter().max()
-    }
-
-    /// Returns true if all alleles are missing.
-    pub fn is_missing(&self) -> bool {
-        self.alleles.iter().all(|a| a.is_none())
-    }
-
-    /// Short string representation: "het", "hom_ref", "hom_alt", "missing".
-    pub fn class(&self) -> &'static str {
-        if self.is_missing() {
-            "missing"
-        } else if self.is_hom_ref() {
-            "hom_ref"
-        } else if self.is_hom_alt() {
-            "hom_alt"
-        } else if self.is_het() {
-            "het"
-        } else {
-            "other"
-        }
-    }
-}
-
-/// Per-sample data extracted from VCF FORMAT columns.
-#[derive(Debug, Clone)]
-pub struct SampleData {
-    /// Sample name (from #CHROM header).
-    pub name: String,
-    /// Parsed genotype (from GT field).
-    pub genotype: Option<Genotype>,
-    /// Read depth (from DP field).
+    /// `PS`, the genotypes that this one was phased with. Those that name no set are of one set.
+    pub phase_set: Option<String>,
+    /// `DP`, the read depth.
     pub depth: Option<u32>,
-    /// Genotype quality (from GQ field).
+    /// `GQ`, the quality of the genotype.
     pub quality: Option<u32>,
-    /// Per-allele read depths (from AD field).
-    pub allele_depths: Vec<u32>,
-    /// All FORMAT fields as raw strings.
-    pub raw_fields: HashMap<String, String>,
 }
 
-/// Parse the FORMAT string and sample columns into SampleData.
-///
-/// - `format_str`: the FORMAT column (e.g., "GT:DP:GQ:AD")
-/// - `sample_strs`: each sample column (e.g., "0/1:30:99:15,15")
-/// - `sample_names`: sample names from the #CHROM header
-pub fn parse_samples(
-    format_str: &str,
-    sample_strs: &[&str],
-    sample_names: &[String],
-) -> Vec<SampleData> {
-    let format_keys: Vec<&str> = format_str.split(':').collect();
-
-    sample_strs
-        .iter()
-        .enumerate()
-        .map(|(i, sample_str)| {
-            let name = sample_names
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| format!("SAMPLE_{}", i));
-
-            let values: Vec<&str> = sample_str.split(':').collect();
-            let mut raw_fields = HashMap::new();
-            for (j, key) in format_keys.iter().enumerate() {
-                if let Some(val) = values.get(j) {
-                    raw_fields.insert(key.to_string(), val.to_string());
-                }
-            }
-
-            let genotype = raw_fields.get("GT").map(|gt| parse_genotype(gt));
-            let depth = raw_fields.get("DP").and_then(|v| v.parse().ok());
-            let quality = raw_fields.get("GQ").and_then(|v| v.parse().ok());
-            let allele_depths = raw_fields
-                .get("AD")
-                .map(|v| v.split(',').filter_map(|s| s.parse().ok()).collect())
-                .unwrap_or_default();
-
-            SampleData {
-                name,
-                genotype,
-                depth,
-                quality,
-                allele_depths,
-                raw_fields,
-            }
+impl GenotypeCall {
+    /// The call in `sample`, the column of a sample, as `format`, the FORMAT column of the record,
+    /// lays it out. `None` when it has no genotype.
+    pub fn read(format: &str, sample: &str) -> Option<Self> {
+        // The fields at the end of a sample can be left out.
+        let field = |key: &str| {
+            let at = format.split(':').position(|name| name == key)?;
+            sample.split(':').nth(at).filter(|value| !value.is_empty())
+        };
+        let number = |key: &str| field(key)?.parse().ok();
+        let genotype = field("GT")?;
+        // VCF 4.4 has a genotype say how its first allele is phased as well: `/0/1`, `|0|1`.
+        let genotype = genotype.strip_prefix(['/', '|']).unwrap_or(genotype);
+        Some(Self {
+            alleles: genotype
+                .split(['/', '|'])
+                .map(|allele| allele.parse().ok())
+                .collect(),
+            phased: genotype.contains('|') && !genotype.contains('/'),
+            phase_set: field("PS").filter(|set| *set != ".").map(str::to_string),
+            depth: number("DP"),
+            quality: number("GQ"),
         })
-        .collect()
-}
-
-/// Parse a GT string like "0/1", "1|1", "./.", "0/1/2".
-fn parse_genotype(gt: &str) -> Genotype {
-    let phased = gt.contains('|');
-    let sep = if phased { '|' } else { '/' };
-    let alleles = gt
-        .split(sep)
-        .map(|s| if s == "." { None } else { s.parse().ok() })
-        .collect();
-    Genotype { alleles, phased }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_parse_genotype() {
-        let gt = parse_genotype("0/1");
-        assert!(gt.is_het());
-        assert!(!gt.phased);
-
-        let gt = parse_genotype("0|0");
-        assert!(gt.is_hom_ref());
-        assert!(gt.phased);
-
-        let gt = parse_genotype("1/1");
-        assert!(gt.is_hom_alt());
-
-        let gt = parse_genotype("./.");
-        assert!(gt.is_missing());
+    fn alleles(genotype: &str) -> Vec<Option<u32>> {
+        GenotypeCall::read("GT", genotype).unwrap().alleles
     }
 
     #[test]
-    fn test_parse_samples() {
-        let names = vec!["proband".into(), "mother".into(), "father".into()];
-        let samples = parse_samples(
-            "GT:DP:GQ:AD",
-            &["0/1:30:99:15,15", "0/0:25:80:25,0", "0/0:28:90:28,0"],
-            &names,
-        );
-
-        assert_eq!(samples.len(), 3);
-        assert_eq!(samples[0].name, "proband");
-        assert!(samples[0].genotype.as_ref().unwrap().is_het());
-        assert_eq!(samples[0].depth, Some(30));
-        assert_eq!(samples[0].quality, Some(99));
-        assert_eq!(samples[0].allele_depths, vec![15, 15]);
-
-        assert_eq!(samples[1].name, "mother");
-        assert!(samples[1].genotype.as_ref().unwrap().is_hom_ref());
-
-        assert_eq!(samples[2].name, "father");
-        assert!(samples[2].genotype.as_ref().unwrap().is_hom_ref());
+    fn a_genotype_is_an_allele_for_each_chromosome() {
+        assert_eq!(alleles("0/1"), [Some(0), Some(1)]);
+        assert_eq!(alleles("1|2"), [Some(1), Some(2)]);
+        assert_eq!(alleles("./."), [None, None]);
+        assert_eq!(alleles("./1"), [None, Some(1)]);
+        assert_eq!(alleles("1"), [Some(1)]);
+        assert_eq!(alleles("."), [None]);
+        assert_eq!(alleles("0/1/12"), [Some(0), Some(1), Some(12)]);
+        // VCF 4.4: the phasing of the first allele can be written too
+        assert_eq!(alleles("/0/1"), [Some(0), Some(1)]);
+        assert_eq!(alleles("|0|1"), [Some(0), Some(1)]);
     }
 
     #[test]
-    fn test_genotype_class() {
-        assert_eq!(parse_genotype("0/1").class(), "het");
-        assert_eq!(parse_genotype("0/0").class(), "hom_ref");
-        assert_eq!(parse_genotype("1/1").class(), "hom_alt");
-        assert_eq!(parse_genotype("./.").class(), "missing");
+    fn a_genotype_is_phased_when_all_of_it_is() {
+        for (genotype, phased) in [
+            ("0|1", true),
+            ("|0|1", true),
+            ("0/1", false),
+            ("/0/1", false),
+            ("0/1|2", false),
+            ("1", false),
+        ] {
+            let call = GenotypeCall::read("GT", genotype).unwrap();
+            assert_eq!(call.phased, phased, "{genotype}");
+        }
+    }
+
+    #[test]
+    fn the_fields_are_found_by_the_format_of_the_record() {
+        let call = GenotypeCall::read("AD:GQ:GT:PS:DP", "15,15:99:0|1:165:30").unwrap();
+        assert_eq!(call.alleles, [Some(0), Some(1)]);
+        assert_eq!((call.depth, call.quality), (Some(30), Some(99)));
+        assert_eq!(call.phase_set.as_deref(), Some("165"));
+    }
+
+    #[test]
+    fn a_field_that_is_missing_or_left_out_is_none() {
+        for sample in ["0/1", "0/1:.:.:.", "0/1:::"] {
+            let call = GenotypeCall::read("GT:DP:GQ:PS", sample).unwrap();
+            assert_eq!(call.alleles, [Some(0), Some(1)], "{sample}");
+            assert_eq!(
+                (call.depth, call.quality, call.phase_set),
+                (None, None, None),
+                "{sample}"
+            );
+        }
+        assert_eq!(GenotypeCall::read("DP:GQ", "30:99"), None);
+        assert_eq!(GenotypeCall::read("GT:DP", ""), None);
     }
 }
