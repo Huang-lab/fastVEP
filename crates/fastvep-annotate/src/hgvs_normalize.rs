@@ -917,6 +917,19 @@ pub fn intronic_ins_as_dup(
     }
 }
 
+/// Why a change has no description from [`hgvsc_shifted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unwritten {
+    /// Ensembl writes no HGVSc for this change: it does not overlap the transcript, or the
+    /// shift has carried it past the last base of the transcript, or one end of it has no
+    /// position on the transcript. A caller must *not* fall back to another renderer: that
+    /// is how an unshifted description came to be written where VEP writes nothing.
+    NoDescription,
+    /// This renderer could not put the change into words, which says nothing about whether
+    /// VEP can; the cDNA renderer may still have an answer.
+    CannotRender,
+}
+
 /// Build the HGVSc for an indel: 3'-shifted over the genome, and written as a
 /// duplication where the shifted insertion sits against the block it copies.
 ///
@@ -933,176 +946,37 @@ pub fn intronic_ins_as_dup(
 /// numbered against: `c.71_81del` for BRCA1 `c.70_80del`, where the eleventh
 /// base named is the first base of the next exon.
 ///
-/// `genomic_ref` and `genomic_alt` are the alleles as the VCF carried them;
-/// `hgvs_ref` and `hgvs_alt` are the same pair in transcript orientation. The
-/// shift reads the reference, so it needs the genomic pair; the notation is
-/// written from the transcript pair.
+/// `versioned_tid` is the transcript as the description names it, and `change` the
+/// allele as [`hgvs_allele_on_transcript`] reads it against `transcript`. The
+/// shift reads the reference, so it is taken with the pair as the genome has it;
+/// the notation is written from the pair as the transcript has it, numbered `c.`
+/// for a transcript with a coding sequence and `n.` for one without.
 ///
-/// `coding_start` is `None` for a transcript numbered from its first base, which
-/// selects `n.` numbering.
-// The arguments are independent coordinates, alleles and transcript state with
-// no natural grouping; a struct would only move the list to the call site.
-#[allow(clippy::too_many_arguments)]
+/// With the description comes how many bases the change travelled 3' to be written
+/// where HGVS asks for it, counted from [`HgvsAllele::anchor_start`]. That distance
+/// is VEP's `HGVS_OFFSET` (times the strand): it is what a reader needs to put the
+/// description back where the caller's VCF had the variant.
 pub fn hgvsc_shifted(
     seq_provider: Option<&dyn SequenceProvider>,
     chrom: &str,
     transcript: &fastvep_genome::Transcript,
     versioned_tid: &str,
-    var_start: u64,
-    var_end: u64,
-    genomic_ref: &fastvep_core::Allele,
-    genomic_alt: &fastvep_core::Allele,
-    hgvs_ref: &fastvep_core::Allele,
-    hgvs_alt: &fastvep_core::Allele,
-    coding_start: Option<u64>,
-    coding_end: Option<u64>,
-) -> Option<String> {
-    hgvsc_shifted_with_shift(
-        seq_provider,
-        chrom,
-        transcript,
-        versioned_tid,
-        var_start,
-        var_end,
-        var_start,
-        genomic_ref,
-        genomic_alt,
-        hgvs_ref,
-        hgvs_alt,
-        coding_start,
-        coding_end,
-        None,
-    )
-    .map(|(hgvsc, _)| hgvsc)
-}
-
-/// Why [`hgvsc_shifted_outcome`] wrote nothing.
-enum Unwritten {
-    NoDescription,
-    CannotRender,
-}
-
-/// What the 3'-shifting HGVSc renderer made of one allele.
-pub enum ShiftedHgvsc {
-    /// The description, and how many bases the change travelled 3' to be written.
-    Written(String, u64),
-    /// Ensembl writes no HGVSc for this change: it does not overlap the transcript, or the
-    /// shift has carried it past the last base of the transcript, or one end of it has no
-    /// position on the transcript. A caller must *not* fall back to another renderer: that
-    /// is how an unshifted description came to be written where VEP writes nothing.
-    NoDescription,
-    /// This renderer could not put the change into words, which says nothing about whether
-    /// VEP can; the cDNA renderer may still have an answer.
-    CannotRender,
-}
-
-/// [`hgvsc_shifted_with_shift`], keeping the reason there is no description apart.
-// The arguments of `hgvsc_shifted_with_shift`, for the same reason.
-#[allow(clippy::too_many_arguments)]
-pub fn hgvsc_shifted_outcome(
-    seq_provider: Option<&dyn SequenceProvider>,
-    chrom: &str,
-    transcript: &fastvep_genome::Transcript,
-    versioned_tid: &str,
-    var_start: u64,
-    var_end: u64,
-    anchor_start: u64,
-    genomic_ref: &fastvep_core::Allele,
-    genomic_alt: &fastvep_core::Allele,
-    hgvs_ref: &fastvep_core::Allele,
-    hgvs_alt: &fastvep_core::Allele,
-    coding_start: Option<u64>,
-    coding_end: Option<u64>,
-    shift_override: Option<u64>,
-) -> ShiftedHgvsc {
-    match hgvsc_shifted_inner(
-        seq_provider,
-        chrom,
-        transcript,
-        versioned_tid,
-        var_start,
-        var_end,
-        anchor_start,
-        genomic_ref,
-        genomic_alt,
-        hgvs_ref,
-        hgvs_alt,
-        coding_start,
-        coding_end,
-        shift_override,
-    ) {
-        Ok((hgvsc, moved)) => ShiftedHgvsc::Written(hgvsc, moved),
-        Err(Unwritten::NoDescription) => ShiftedHgvsc::NoDescription,
-        Err(Unwritten::CannotRender) => ShiftedHgvsc::CannotRender,
-    }
-}
-
-/// [`hgvsc_shifted`], and how many bases the change travelled 3' to be written
-/// where HGVS asks for it. That distance is VEP's `HGVS_OFFSET` (times the
-/// strand): it is what a reader needs to put the description back where the
-/// caller's VCF had the variant.
-///
-/// `anchor_start` is where that is: [`HgvsAllele::anchor_start`], which is
-/// `var_start` unless a clip from the transcript's end of the pair left the change
-/// a base nearer to where it travels to than the VCF had it.
-// The arguments of `hgvsc_shifted` and the anchor, for the same reason.
-#[allow(clippy::too_many_arguments)]
-pub fn hgvsc_shifted_with_shift(
-    seq_provider: Option<&dyn SequenceProvider>,
-    chrom: &str,
-    transcript: &fastvep_genome::Transcript,
-    versioned_tid: &str,
-    var_start: u64,
-    var_end: u64,
-    anchor_start: u64,
-    genomic_ref: &fastvep_core::Allele,
-    genomic_alt: &fastvep_core::Allele,
-    hgvs_ref: &fastvep_core::Allele,
-    hgvs_alt: &fastvep_core::Allele,
-    coding_start: Option<u64>,
-    coding_end: Option<u64>,
-    shift_override: Option<u64>,
-) -> Option<(String, u64)> {
-    match hgvsc_shifted_outcome(
-        seq_provider,
-        chrom,
-        transcript,
-        versioned_tid,
-        var_start,
-        var_end,
-        anchor_start,
-        genomic_ref,
-        genomic_alt,
-        hgvs_ref,
-        hgvs_alt,
-        coding_start,
-        coding_end,
-        shift_override,
-    ) {
-        ShiftedHgvsc::Written(hgvsc, moved) => Some((hgvsc, moved)),
-        ShiftedHgvsc::NoDescription | ShiftedHgvsc::CannotRender => None,
-    }
-}
-
-// the renderer itself
-#[allow(clippy::too_many_arguments)]
-fn hgvsc_shifted_inner(
-    seq_provider: Option<&dyn SequenceProvider>,
-    chrom: &str,
-    transcript: &fastvep_genome::Transcript,
-    versioned_tid: &str,
-    var_start: u64,
-    var_end: u64,
-    anchor_start: u64,
-    genomic_ref: &fastvep_core::Allele,
-    genomic_alt: &fastvep_core::Allele,
-    hgvs_ref: &fastvep_core::Allele,
-    hgvs_alt: &fastvep_core::Allele,
-    coding_start: Option<u64>,
-    coding_end: Option<u64>,
-    shift_override: Option<u64>,
+    change: &HgvsAllele,
 ) -> Result<(String, u64), Unwritten> {
     use fastvep_core::{Allele, Strand};
+
+    let &HgvsAllele {
+        start: var_start,
+        end: var_end,
+        anchor_start,
+        ref genomic_ref,
+        ref genomic_alt,
+        ref hgvs_ref,
+        ref hgvs_alt,
+        shift: shift_override,
+        cdna: _,
+    } = change;
+    let (coding_start, coding_end) = (transcript.cdna_coding_start, transcript.cdna_coding_end);
 
     let is_insertion = matches!(
         (hgvs_ref, hgvs_alt),
@@ -2683,23 +2557,7 @@ mod tests {
 
         let shift_of = |start: u64, end: u64, r: Allele, a: Allele| {
             let hv = hgvs_allele(Strand::Reverse, start, end, &r, &a, None);
-            let got = hgvsc_shifted_with_shift(
-                Some(&reference as &dyn SequenceProvider),
-                "1",
-                &tr,
-                "T.1",
-                hv.start,
-                hv.end,
-                hv.anchor_start,
-                &hv.genomic_ref,
-                &hv.genomic_alt,
-                &hv.hgvs_ref,
-                &hv.hgvs_alt,
-                Some(1),
-                Some(40),
-                hv.shift,
-            )
-            .expect("a description");
+            let got = hgvsc_shifted(Some(&reference), "1", &tr, "T.1", &hv).expect("a description");
             (hv.start, hv.anchor_start, got)
         };
 
@@ -2897,23 +2755,10 @@ mod tests {
             &Allele::Deletion,
             None,
         );
-        let outcome = hgvsc_shifted_outcome(
-            Some(&reference as &dyn SequenceProvider),
-            "1",
-            &tr,
-            "T.1",
-            hv.start,
-            hv.end,
-            hv.anchor_start,
-            &hv.genomic_ref,
-            &hv.genomic_alt,
-            &hv.hgvs_ref,
-            &hv.hgvs_alt,
-            Some(1),
-            Some(40),
-            hv.shift,
+        assert_eq!(
+            hgvsc_shifted(Some(&reference), "1", &tr, "T.1", &hv),
+            Err(Unwritten::NoDescription)
         );
-        assert!(matches!(outcome, ShiftedHgvsc::NoDescription));
     }
 
     /// An insertion whose far flank is past the transcript can still be a duplication of the
@@ -2934,29 +2779,9 @@ mod tests {
             &Allele::Sequence(b"GT".to_vec()),
             None,
         );
-        let outcome = hgvsc_shifted_outcome(
-            Some(&reference as &dyn SequenceProvider),
-            "1",
-            &tr,
-            "T.1",
-            hv.start,
-            hv.end,
-            hv.anchor_start,
-            &hv.genomic_ref,
-            &hv.genomic_alt,
-            &hv.hgvs_ref,
-            &hv.hgvs_alt,
-            Some(1),
-            Some(40),
-            hv.shift,
+        assert_eq!(
+            hgvsc_shifted(Some(&reference), "1", &tr, "T.1", &hv),
+            Ok(("T.1:c.39_40dup".to_string(), 2))
         );
-        match outcome {
-            ShiftedHgvsc::Written(hgvsc, moved) => {
-                assert_eq!(hgvsc, "T.1:c.39_40dup");
-                assert_eq!(moved, 2);
-            }
-            ShiftedHgvsc::NoDescription => panic!("no description"),
-            ShiftedHgvsc::CannotRender => panic!("cannot render"),
-        }
     }
 }

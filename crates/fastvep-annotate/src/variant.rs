@@ -12,9 +12,9 @@ use crate::pick::{
     flag_winners, makes_row, pick_winners, row_alleles, PickMode, PickPlan, PredictedRow,
 };
 use crate::{
-    annotate_intergenic, attach_supplementary, hgvs_allele_on_transcript, hgvsc_shifted_outcome,
-    hgvsc_shifted_with_shift, hgvsg_per_alt, hgvsp_for_allele, is_shiftable_indel, known_cells,
-    reference_for_hgvs, sv, HgvspRequest, ShiftedHgvsc,
+    annotate_intergenic, attach_supplementary, hgvs_allele_on_transcript, hgvsc_shifted,
+    hgvsg_per_alt, hgvsp_for_allele, is_shiftable_indel, known_cells, reference_for_hgvs, sv,
+    HgvspRequest, Unwritten,
 };
 use fastvep_cache::annotation::{AnnotationProvider, GeneAnnotationProvider};
 use fastvep_cache::providers::{
@@ -548,28 +548,13 @@ impl<'a> VariantAnnotator<'a> {
         // Those fall to the cDNA renderers below, which shift on the spliced sequence: not the same
         // answer across a splice site, but the only one available.
         if self.sequence.is_some() && is_shiftable_indel(&hv.hgvs_ref, &hv.hgvs_alt) {
-            match hgvsc_shifted_outcome(
-                self.sequence,
-                chrom,
-                transcript,
-                &id,
-                hv.start,
-                hv.end,
-                hv.anchor_start,
-                &hv.genomic_ref,
-                &hv.genomic_alt,
-                &hv.hgvs_ref,
-                &hv.hgvs_alt,
-                transcript.cdna_coding_start,
-                transcript.cdna_coding_end,
-                hv.shift,
-            ) {
-                ShiftedHgvsc::Written(description, moved) => return Some((description, moved)),
+            match hgvsc_shifted(self.sequence, chrom, transcript, &id, &hv) {
+                Ok(description) => return Some(description),
                 // A description that the 3'-rule carries off the end of the transcript, or one for a
                 // change that is not a plain overlap of it: Ensembl writes nothing, and the cDNA
                 // renderers must not write what Ensembl would not.
-                ShiftedHgvsc::NoDescription => return None,
-                ShiftedHgvsc::CannotRender => {}
+                Err(Unwritten::NoDescription) => return None,
+                Err(Unwritten::CannotRender) => {}
             }
         }
 
@@ -599,22 +584,7 @@ impl<'a> VariantAnnotator<'a> {
             .map(|description| (description, 0)),
             // Not "is this intronic": a variant with one end in an exon and the other in an intron
             // has no pair of exonic cDNA positions, and `intron_at` reads its first base only.
-            (None, _) => hgvsc_shifted_with_shift(
-                self.sequence,
-                chrom,
-                transcript,
-                &id,
-                hv.start,
-                hv.end,
-                hv.anchor_start,
-                &hv.genomic_ref,
-                &hv.genomic_alt,
-                &hv.hgvs_ref,
-                &hv.hgvs_alt,
-                coding_start,
-                coding_start.and(transcript.cdna_coding_end),
-                hv.shift,
-            ),
+            (None, _) => hgvsc_shifted(self.sequence, chrom, transcript, &id, &hv).ok(),
         }
     }
 }

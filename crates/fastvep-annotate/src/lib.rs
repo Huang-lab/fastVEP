@@ -22,10 +22,9 @@ pub use coverage::{
 };
 pub use hgvs_normalize::{
     clipped_span, convert_ins_to_dup_range, convert_ins_to_dup_range_noncoding, hgvs_allele,
-    hgvs_allele_on_transcript, hgvs_placement, hgvsc_shifted, hgvsc_shifted_outcome,
-    hgvsc_shifted_with_shift, hgvsg_clipped, hgvsg_per_alt, hgvsg_vep, intronic_dup_span,
-    intronic_ins_as_dup, is_shiftable_indel, reference_for_hgvs, three_prime_shift_genomic,
-    HgvsAllele, ShiftedHgvsc,
+    hgvs_allele_on_transcript, hgvs_placement, hgvsc_shifted, hgvsg_clipped, hgvsg_per_alt,
+    hgvsg_vep, intronic_dup_span, intronic_ins_as_dup, is_shiftable_indel, reference_for_hgvs,
+    three_prime_shift_genomic, HgvsAllele, Unwritten,
 };
 pub use hgvsp::{hgvsp_for_allele, HgvspRequest};
 pub use variant::{KnownVariants, VariantAnnotator};
