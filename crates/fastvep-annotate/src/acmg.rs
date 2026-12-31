@@ -175,7 +175,6 @@ impl Classifier<'_> {
             functional_evidence: alt.and_then(|i| record.functional[i].clone()),
             allele_supplementary: &aa.supplementary,
             gene_annotations,
-            variant_supplementary: &vf.supplementary_annotations,
             proband_genotype: record.proband.clone(),
             mother_genotype: record.mother.clone(),
             father_genotype: record.father.clone(),

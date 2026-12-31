@@ -1,7 +1,7 @@
 use crate::sources::{LoadedSources, Source};
 use fastvep_core::is_canonical_dinucleotide_offset;
 use fastvep_core::{Consequence, Impact};
-use fastvep_core::{GeneAnnotation, HgvsPlacement, SpliceContext, SupplementaryAnnotation};
+use fastvep_core::{GeneAnnotation, HgvsPlacement, SpliceContext};
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -992,7 +992,6 @@ pub struct AnnotatedAllele<'a> {
     pub allele_supplementary: &'a [(String, String)],
     /// What the gene-level databases hold for the transcript's gene.
     pub gene_annotations: &'a [&'a GeneAnnotation],
-    pub variant_supplementary: &'a [SupplementaryAnnotation],
     pub proband_genotype: Option<GenotypeInfo>,
     pub mother_genotype: Option<GenotypeInfo>,
     pub father_genotype: Option<GenotypeInfo>,
@@ -1022,7 +1021,6 @@ pub fn extract_classification_input(allele: AnnotatedAllele<'_>) -> Classificati
         functional_evidence,
         allele_supplementary,
         gene_annotations,
-        variant_supplementary,
         proband_genotype,
         mother_genotype,
         father_genotype,
@@ -1033,8 +1031,9 @@ pub fn extract_classification_input(allele: AnnotatedAllele<'_>) -> Classificati
     let mut revel = None;
     let mut splice_ai = None;
     let mut dbnsfp = None;
+    let mut phylop = None;
+    let mut gerp = None;
 
-    // Parse per-allele supplementary annotations
     for (key, json_str) in allele_supplementary {
         match key.as_str() {
             "gnomad" => {
@@ -1060,34 +1059,12 @@ pub fn extract_classification_input(allele: AnnotatedAllele<'_>) -> Classificati
             "dbnsfp" => {
                 dbnsfp = serde_json::from_str(json_str).ok();
             }
-            _ => {}
-        }
-    }
-
-    // Parse positional supplementary annotations (PhyloP, GERP). The CLI
-    // pipeline attaches positional SAs into `aa.supplementary` (allele-level)
-    // alongside the per-allele SAs above, so we look in both places —
-    // whichever fires first wins and the other becomes a no-op.
-    let mut phylop = None;
-    let mut gerp = None;
-    for (key, json_str) in allele_supplementary {
-        match key.as_str() {
+            // The positional sources: a bare number.
             "phylop" | "phyloP" if phylop.is_none() => {
                 phylop = json_str.trim_matches('"').parse::<f64>().ok();
             }
             "gerp" | "GERP" if gerp.is_none() => {
                 gerp = json_str.trim_matches('"').parse::<f64>().ok();
-            }
-            _ => {}
-        }
-    }
-    for sa in variant_supplementary {
-        match sa.json_key.as_str() {
-            "phylop" | "phyloP" if phylop.is_none() => {
-                phylop = sa.json_string.trim_matches('"').parse::<f64>().ok();
-            }
-            "gerp" | "GERP" if gerp.is_none() => {
-                gerp = sa.json_string.trim_matches('"').parse::<f64>().ok();
             }
             _ => {}
         }
@@ -1473,7 +1450,6 @@ mod tests {
             functional_evidence: None,
             allele_supplementary: &[],
             gene_annotations: &[],
-            variant_supplementary: &[],
             proband_genotype: None,
             mother_genotype: None,
             father_genotype: None,

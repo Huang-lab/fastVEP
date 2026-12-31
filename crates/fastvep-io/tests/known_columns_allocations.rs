@@ -150,7 +150,6 @@ fn known_columns_add_no_allocation_per_row_to_either_writer() {
         most_severe_consequence: Some(Consequence::MissenseVariant),
         variant_type: VariantType::Snv,
         sv: None,
-        supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
         unread_sources: Vec::new(),
     };

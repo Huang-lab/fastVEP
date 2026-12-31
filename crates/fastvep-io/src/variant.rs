@@ -1,7 +1,7 @@
 use crate::known::{AlleleKnown, KnownCells};
 use fastvep_core::{
     Allele, Consequence, GeneAnnotation, GenomicPosition, Impact, SpliceContext, Strand,
-    StructuralVariant, SupplementaryAnnotation, TranscriptLocation, VariantType,
+    StructuralVariant, TranscriptLocation, VariantType,
 };
 use std::sync::Arc;
 
@@ -36,8 +36,6 @@ pub struct VariationFeature {
     /// alleles it writes a row for. `position` is then VEP's interval for it (`POS + 1` to the end),
     /// and an insertion has `start = end + 1`. `None` for every other variant.
     pub sv: Option<Box<StructuralVariant>>,
-    /// Supplementary annotations from external data sources (ClinVar, gnomAD, etc.).
-    pub supplementary_annotations: Vec<SupplementaryAnnotation>,
     /// Gene-level annotations (OMIM, pLI, etc.).
     pub gene_annotations: Vec<GeneAnnotation>,
     /// The JSON keys of the databases that could not be read for this variant, because the file is damaged.
