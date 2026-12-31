@@ -6,7 +6,7 @@
 
 use crate::common::ZSTD_LEVEL;
 use anyhow::Result;
-use std::io::Read;
+use std::io::{Read, Write};
 
 /// Hard cap on block decompressed size (256 MiB). Defends against zstd bombs
 /// in maliciously crafted .osa files. Real blocks are typically <= 8 MiB.
@@ -97,8 +97,13 @@ impl SaBlock {
             raw.extend_from_slice(entry.json.as_bytes());
         }
 
-        let compressed = zstd::encode_all(raw.as_slice(), ZSTD_LEVEL)?;
-        Ok(compressed)
+        // With zstd's own checksum of the content, which every decoder verifies
+        // when it is there. Without one, 24 of 1,500 bits flipped in a PhyloP
+        // database changed a score, or lost it, and the block still decoded.
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL)?;
+        encoder.include_checksum(true)?;
+        encoder.write_all(&raw)?;
+        Ok(encoder.finish()?)
     }
 
     /// Decompress and deserialize a block from compressed bytes.

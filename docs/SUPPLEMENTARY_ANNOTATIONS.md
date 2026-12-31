@@ -226,6 +226,36 @@ A loader refuses to serve one that already exists, whoever built it.
 `fastvep annotate` prints `warning: <file> was not loaded: it holds no records ...` on stderr for each database file that is empty or cannot be opened (a truncated copy is the common one), because `tracing` has no subscriber in the command line and the file would otherwise be a source that is silently missing from every row.
 `fastvep-web` logs the same and reports it in the ACMG verdict, where the source counts as missing.
 
+### Databases that are damaged
+
+A database is a file that is downloaded, copied and kept for years, and a wrong bit in it can be a wrong answer.
+One flipped bit in a gnomAD `.osa2` turns an allele frequency of 0.000026 into 0.032768, and another makes the record not be there.
+So what is read is checked:
+
+| File | What is checked | When |
+|---|---|---|
+| `.osa2` | each entry of the archive against the size, the CRC-32 and the name that the archive's directory has for it | when the chunk is loaded |
+| `.osa` | each block against its checksum | when the block is loaded |
+| `.osa.idx`, `.osi`, `.oga` | the whole file against its CRC-32 | when it is opened |
+
+Every `.osa2` has what is checked, whichever version of `sa-build` wrote it.
+The `.osa`, `.osa.idx`, `.osi` and `.oga` files of version 0.6.2 and earlier have no checksum and are read as they are; build them again to have them checked.
+Those versions read the new files too, and ignore the CRC-32 at the end of the `.osa.idx`, `.osi` and `.oga`.
+
+A file that fails when it is opened is not loaded, with the warning above.
+A chunk or a block that fails is an error for each variant that is looked up in it.
+The run goes on, those variants have no annotation of that source, and the warning at the end of the run has their number and the name of the file:
+
+```
+warning: gnomad could not be read for 221 variant lookup(s); those variants
+carry no gnomad annotation, which is not the same as having none. First error:
+sa_databases/gnomad_chr22.osa2: decompressing chr22/16/var32.bin ...
+```
+
+With `--acmg`, such a variant is not read as absent from gnomAD: see [Missing sources](ACMG.md#missing-sources).
+
+A database that is built twice from one source is the same file twice, so `sha256sum` tells whether a copy is the original.
+
 #### Chunk width for dense sources (`--chunk-bits`)
 
 A chunk is the unit a query loads, and it covers a fixed genomic width -- 2^20

@@ -8,13 +8,13 @@
 use crate::block::{BlockEntry, SaBlock};
 use crate::common::OSA_MAGIC;
 use crate::index::{BlockRef, SaIndex};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use fastvep_cache::annotation::{AnnotationProvider, AnnotationValue, SaMetadata};
 use lru::LruCache;
 use memmap2::Mmap;
 use std::fs::File;
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -158,6 +158,8 @@ impl BlockCache {
 /// only for the brief lookup or insert and is released across the
 /// decompression and find_match steps.
 pub struct SaReader {
+    /// For the message about a block that cannot be read: a directory can hold a file per chromosome.
+    path: PathBuf,
     mmap: Mmap,
     index: SaIndex,
     metadata: SaMetadata,
@@ -203,6 +205,20 @@ impl SaReader {
         if mmap.len() < 10 || &mmap[..8] != OSA_MAGIC {
             anyhow::bail!("Invalid OSA data file: bad magic");
         }
+        // A copy or a download that stopped leaves a data file whose index knows of
+        // more. It is refused here, where the message names the file, and not found
+        // out lookup by lookup in the part of the genome that is missing.
+        let blocks = index.chromosomes.values().flatten();
+        let end = blocks
+            .map(|b| b.file_offset.saturating_add(4 + b.compressed_len as u64))
+            .max();
+        if end.is_some_and(|end| end > mmap.len() as u64) {
+            anyhow::bail!(
+                "the .osa file ends early: it has {} of the {} bytes that its .osa.idx lists",
+                mmap.len(),
+                end.unwrap_or_default()
+            );
+        }
 
         let metadata = SaMetadata {
             name: index.header.name.clone(),
@@ -216,6 +232,7 @@ impl SaReader {
         };
 
         Ok(Self {
+            path: data_path.to_path_buf(),
             mmap,
             index,
             metadata,
@@ -331,7 +348,15 @@ impl SaReader {
         // serve their own queries from the cache concurrently. If two threads
         // race on the same missing block they each decompress once; the second
         // `put` simply replaces an identical entry — acceptable for an LRU.
-        let entries = self.decompress_block(block_ref.file_offset, block_ref.compressed_len)?;
+        let entries = self
+            .decompress_block(block_ref.file_offset, block_ref.compressed_len)
+            .with_context(|| {
+                format!(
+                    "{}: the block at byte {} cannot be read",
+                    self.path.display(),
+                    block_ref.file_offset
+                )
+            })?;
         self.decompress_count.fetch_add(1, Ordering::Relaxed);
         let bytes = block_bytes(&entries);
         let arc = Arc::new(entries);

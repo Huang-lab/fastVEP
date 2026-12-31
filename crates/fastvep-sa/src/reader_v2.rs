@@ -19,6 +19,12 @@
 //! the whole file: a 24-shard gnomAD `--sa-dir` spent 25+ minutes on that
 //! before the first variant was annotated. They are now resolved lazily, on the
 //! first read of each entry, when the page is about to be touched anyway.
+//!
+//! **Damage (issue #207):** "no record" is an answer, and ACMG's PM2 reads it as
+//! evidence that a variant is rare. So a lookup that cannot be answered is an
+//! error, never a miss: `open` refuses an archive whose directory lacks an entry
+//! that every chunk has ([`check_directory`]), and each entry is checked against
+//! the size and the CRC-32 in the directory when it is read ([`decode_entry`]).
 
 use crate::chunk::{delta_decode, Chunk, JsonBlobs};
 use crate::fields::{Field, FieldType};
@@ -28,14 +34,14 @@ use crate::writer_v2::{read_u32_array, Osa2Metadata};
 use anyhow::{Context, Result};
 use fastvep_cache::annotation::{AnnotationProvider, AnnotationValue, SaMetadata};
 use fastvep_core::{chrom_alias_map, resolve_contig};
-use flate2::read::DeflateDecoder;
+use flate2::{Crc, Decompress, FlushDecompress, Status};
 use lru::LruCache;
 use memmap2::Mmap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -177,21 +183,42 @@ impl EntryMethod {
     }
 }
 
-/// Location of one ZIP entry's compressed data within the mmap.
+/// Location of one ZIP entry's compressed data within the mmap, and what it has
+/// to be once it is decompressed.
 ///
-/// `comp_size` and `header_start` come from the central directory at `open`.
-/// `data_start` needs the entry's *local* header, which sits next to the data
-/// and would be a random read per entry at startup (issue #78), so it is filled
-/// in on first read and memoized here.
+/// All but `data_start` come from the central directory at `open`. `data_start`
+/// needs the entry's *local* header, which sits next to the data and would be a
+/// random read per entry at startup (issue #78), so it is filled in on first
+/// read and memoized here.
 struct EntryLoc {
     header_start: u64,
     comp_size: u64,
+    size: u64,
+    crc32: u32,
     method: EntryMethod,
     data_start: OnceLock<u64>,
 }
 
+impl EntryLoc {
+    /// Where the data of this entry starts. The first call is the one that
+    /// touches its local file header, and checks that it is the header of `name`.
+    /// Two threads that race on it parse the same header twice and store the same
+    /// value.
+    fn data_start(&self, mmap: &[u8], header_read_count: &AtomicU64, name: &str) -> Result<u64> {
+        if let Some(&start) = self.data_start.get() {
+            return Ok(start);
+        }
+        let start = crate::zipdir::local_data_start(mmap, self.header_start, name)?;
+        header_read_count.fetch_add(1, Ordering::Relaxed);
+        Ok(*self.data_start.get_or_init(|| start))
+    }
+}
+
 /// Reader for .osa2 annotation files.
 pub struct Osa2Reader {
+    /// For the messages of a lookup that fails: a source is a file for each
+    /// chromosome, and the one that is damaged is the one to copy again.
+    path: PathBuf,
     /// The whole file, memory-mapped. Chunk reads slice directly into this.
     mmap: Mmap,
     /// Entry name → compressed byte range + method, from the central directory.
@@ -276,15 +303,20 @@ impl Osa2Reader {
                 }
             }
 
-            entries.insert(
-                entry.name,
-                EntryLoc {
-                    header_start: entry.header_start,
-                    comp_size: entry.comp_size,
-                    method,
-                    data_start: OnceLock::new(),
-                },
-            );
+            let loc = EntryLoc {
+                header_start: entry.header_start,
+                comp_size: entry.comp_size,
+                size: entry.size,
+                crc32: entry.crc32,
+                method,
+                data_start: OnceLock::new(),
+            };
+            if let Some(other) = entries.insert(entry.name, loc) {
+                anyhow::bail!(
+                    "the archive's directory is damaged: it gives the entry at {} the name of another",
+                    other.header_start
+                );
+            }
         }
 
         // The prelude entries are the only ones read at open; each costs the
@@ -304,6 +336,8 @@ impl Osa2Reader {
             let buf = read_prelude("fastsa/config.json")?.context("Missing fastsa/config.json")?;
             serde_json::from_slice(&buf)?
         };
+
+        check_directory(&mmap, &entries, &fields, &header_read_count)?;
 
         let mut string_tables: Vec<Vec<String>> = fields.iter().map(|_| Vec::new()).collect();
         for (i, field) in fields.iter().enumerate() {
@@ -343,6 +377,7 @@ impl Osa2Reader {
         let chrom_lookup = chrom_alias_map(chrom_index.keys());
 
         Ok(Self {
+            path: path.to_path_buf(),
             mmap,
             entries,
             reader_id: NEXT_READER_ID.fetch_add(1, Ordering::Relaxed),
@@ -412,8 +447,8 @@ impl Osa2Reader {
     }
 
     /// Read and decompress one ZIP entry straight from the mmap, with no lock.
-    /// `Ok(None)` means the entry is absent (a legitimate "this chunk has no
-    /// data for this field"); `Err` means the archive is corrupt/unreadable.
+    /// `Ok(None)` means the archive has no such entry; `Err` means that it is
+    /// damaged.
     fn read_entry(&self, name: &str) -> Result<Option<Vec<u8>>> {
         read_entry_from(&self.mmap, &self.entries, &self.header_read_count, name)
     }
@@ -421,15 +456,16 @@ impl Osa2Reader {
     /// Build a chunk by reading its files from the mmap. Pure (no cache access)
     /// and lock-free, so many workers can build different chunks concurrently.
     ///
-    /// Each sub-entry: absent → the empty/default case; any read/inflate error
-    /// → propagated, since it means the .osa2 is corrupt (never silently turned
-    /// into a false-negative lookup).
+    /// An entry that a chunk may lack is empty when it is absent. One that every
+    /// chunk has is an error when it is, as is any entry that cannot be read:
+    /// neither is ever turned into a lookup that found nothing.
     fn build_chunk(&self, chrom: &str, chunk_id: u32) -> Result<Chunk> {
         // `chrom` is expected canonical (resolved at the public entry points).
         let prefix = format!("fastsa/{}/{}/", chrom, chunk_id);
 
-        // Var32 keys. Absent ⇒ this chunk has no short variants, which implies
-        // no long variants and no value arrays — short-circuit to empty.
+        // Var32 keys, which every chunk has, if only an empty array. Absent ⇒ the
+        // source has no record in this stretch of the genome (`check_directory`
+        // saw to it that a chunk with other entries has them).
         let var32s = match self.read_entry(&format!("{}var32.bin", prefix))? {
             Some(buf) => {
                 let mut keys = read_u32_array(&buf)?;
@@ -466,19 +502,38 @@ impl Osa2Reader {
             None => Vec::new(),
         };
 
-        // Parallel value arrays (one per non-JsonBlob field, in field order).
-        // A synthesized all-missing column must span every value slot the chunk
-        // has — short, long, and non-ACGT — not just the short ones.
+        // Every value array has a slot for each variant of the chunk: the short
+        // ones, then the long ones, then the non-ACGT ones, which carry their own
+        // slot in `idx`.
         let row_count = var32s.len() + longs.len() + others.len();
+        let slots = longs
+            .iter()
+            .map(|l| l.idx)
+            .chain(others.iter().map(|o| o.idx));
+        for idx in slots {
+            anyhow::ensure!(
+                (idx as usize) < row_count,
+                "chunk {chrom}/{chunk_id} has {row_count} variants and one that says it is number {idx}"
+            );
+        }
+
+        // One array per non-JsonBlob field, in field order.
         let mut values = Vec::new();
         for field in &self.fields {
             if field.ftype == FieldType::JsonBlob {
                 continue;
             }
-            match self.read_entry(&format!("{}{}.bin", prefix, field.alias))? {
-                Some(buf) => values.push(read_u32_array(&buf)?),
-                None => values.push(vec![field.missing_value; row_count]),
-            }
+            let buf = self
+                .read_entry(&format!("{}{}.bin", prefix, field.alias))?
+                .with_context(|| format!("chunk {chrom}/{chunk_id} has no '{}'", field.alias))?;
+            let column = read_u32_array(&buf)?;
+            anyhow::ensure!(
+                column.len() == row_count,
+                "chunk {chrom}/{chunk_id} has {row_count} variants and {} values of '{}'",
+                column.len(),
+                field.alias
+            );
+            values.push(column);
         }
 
         // JSON blobs, if any (content is zstd-compressed inside the ZIP entry).
@@ -557,12 +612,13 @@ impl Osa2Reader {
         let chunk = match self.build_chunk(chrom, chunk_id) {
             Ok(chunk) => Arc::new(chunk),
             Err(e) => {
+                let why = format!("{}: {e:#}", self.path.display());
                 if let Ok(mut failed) = self.failed_chunks.lock() {
                     if failed.len() < MAX_REMEMBERED_CHUNK_FAILURES {
-                        failed.insert(key, Arc::from(e.to_string().as_str()));
+                        failed.insert(key, Arc::from(why.as_str()));
                     }
                 }
-                return Err(e);
+                return Err(anyhow::anyhow!(why));
             }
         };
         self.chunk_load_count.fetch_add(1, Ordering::Relaxed);
@@ -613,44 +669,58 @@ impl Osa2Reader {
             var32::encode(within_pos, ref_allele, alt_allele).and_then(|key| chunk.find_short(key))
         };
 
-        match idx {
-            Some(i) => {
-                // Defensive bounds check: `find_long` returns an index baked
-                // into the on-disk record, so a corrupt chunk could yield an
-                // index past the value columns and JSON-blob array. Without
-                // this guard `reconstruct_json` would silently return `{}` and
-                // the caller would treat it as a positive match. Take the max
-                // across column lengths and the json_blobs length (all kept
-                // parallel to the sorted record order by the writer).
-                let data_len = chunk
-                    .values
-                    .iter()
-                    .map(|c| c.len())
-                    .max()
-                    .unwrap_or(0)
-                    .max(chunk.json_blobs.as_ref().map_or(0, |b| b.len()));
-                if i >= data_len {
-                    return Ok(None);
-                }
-                Ok(Some(chunk.reconstruct_json(
-                    i,
-                    &self.fields,
-                    &self.string_tables,
-                )))
-            }
-            None => Ok(None),
+        // `build_chunk` has checked that every column has a slot for this index.
+        Ok(idx.map(|i| chunk.reconstruct_json(i, &self.fields, &self.string_tables)))
+    }
+}
+
+/// Refuse an archive whose directory has lost an entry.
+///
+/// A chunk that is not in the directory is a stretch of the genome that the
+/// source says nothing about, and a lookup in it answers "no record". A chunk
+/// whose name was changed by a damaged byte looks the same, and the directory of
+/// a ZIP has no checksum. But every version of the writer has given each chunk
+/// its keys and one array per column, so a chunk without one of them is damage.
+/// Any other name is asked of the entry itself: that is the prelude, or a kind
+/// of entry that a later version writes, or damage to a name.
+fn check_directory(
+    mmap: &Mmap,
+    entries: &HashMap<String, EntryLoc>,
+    fields: &[Field],
+    header_read_count: &AtomicU64,
+) -> Result<()> {
+    let columns: HashSet<&str> = fields
+        .iter()
+        .filter(|f| f.ftype != FieldType::JsonBlob)
+        .map(|f| f.alias.as_str())
+        .collect();
+    // The directory of each chunk, and how many of the entries that every chunk has are in it.
+    let mut chunks: HashMap<&str, usize> = HashMap::new();
+    for (name, loc) in entries {
+        let (chunk, file) = name.rsplit_once('/').unwrap_or(("", name));
+        let every_chunk_has_it = file == "var32.bin"
+            || file
+                .strip_suffix(".bin")
+                .is_some_and(|alias| columns.contains(alias));
+        if every_chunk_has_it || matches!(file, "too-long.enc" | "other.enc" | "json_blobs.zst") {
+            *chunks.entry(chunk).or_default() += usize::from(every_chunk_has_it);
+        } else {
+            loc.data_start(mmap, header_read_count, name)?;
         }
     }
+    let expected = 1 + columns.len();
+    if let Some((chunk, found)) = chunks.iter().find(|(_, found)| **found != expected) {
+        anyhow::bail!(
+            "the archive's directory is damaged: '{chunk}' has {found} of the {expected} entries that every chunk has"
+        );
+    }
+    Ok(())
 }
 
 /// Read and decompress one ZIP entry out of `mmap`.
 ///
 /// Free function rather than a method so `open_inner` can use it for the
-/// prelude entries before the reader exists. Resolving `data_start` is where
-/// the entry's local file header is finally touched - once per entry, memoized
-/// in the `OnceLock`, and only for entries that are actually read (issue #78).
-/// A race between two threads on the same entry just parses the same header
-/// twice and stores the same value.
+/// prelude entries before the reader exists.
 fn read_entry_from(
     mmap: &Mmap,
     entries: &HashMap<String, EntryLoc>,
@@ -660,37 +730,61 @@ fn read_entry_from(
     let Some(loc) = entries.get(name) else {
         return Ok(None);
     };
-    let data_start = match loc.data_start.get() {
-        Some(&start) => start,
-        None => {
-            let start = crate::zipdir::local_data_start(mmap, loc.header_start)
-                .with_context(|| format!("locating ZIP entry '{}'", name))?;
-            header_read_count.fetch_add(1, Ordering::Relaxed);
-            let _ = loc.data_start.set(start);
-            start
+    let data_start = loc.data_start(mmap, header_read_count, name)?;
+    let raw = usize::try_from(data_start)
+        .ok()
+        .zip(usize::try_from(loc.comp_size).ok())
+        .and_then(|(start, len)| mmap.get(start..start.checked_add(len)?))
+        .with_context(|| format!("entry '{name}' extends beyond the end of the file"))?;
+    let data = decode_entry(raw, loc).with_context(|| format!("entry '{name}' is damaged"))?;
+    Ok(Some(data))
+}
+
+/// The most bytes that one byte of a DEFLATE stream can stand for: a match of
+/// 258 bytes in two bits.
+const DEFLATE_MAX_RATIO: u64 = 1032;
+
+/// Decompress an entry, and check it against the size and the CRC-32 that the
+/// directory has for it.
+fn decode_entry(raw: &[u8], loc: &EntryLoc) -> Result<Vec<u8>> {
+    let data = match loc.method {
+        EntryMethod::Stored => raw.to_vec(),
+        EntryMethod::Deflated => {
+            // The size comes from the directory, which no checksum covers. One
+            // that the stream cannot hold is refused before memory is set aside
+            // for it.
+            anyhow::ensure!(
+                loc.size <= raw.len() as u64 * DEFLATE_MAX_RATIO,
+                "it cannot hold {} bytes in {}",
+                loc.size,
+                raw.len()
+            );
+            // One byte more than it should need, for a stream that goes on.
+            let mut out = Vec::with_capacity(loc.size as usize + 1);
+            let status =
+                Decompress::new(false).decompress_vec(raw, &mut out, FlushDecompress::Finish)?;
+            anyhow::ensure!(
+                status == Status::StreamEnd,
+                "it does not end where it should"
+            );
+            out
         }
     };
-
-    let start: usize = data_start
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("entry '{}' data offset exceeds usize", name))?;
-    let end = start
-        .checked_add(loc.comp_size as usize)
-        .ok_or_else(|| anyhow::anyhow!("entry '{}' data range overflow", name))?;
-    if end > mmap.len() {
-        anyhow::bail!("entry '{}' extends beyond .osa2 file", name);
-    }
-    let raw = &mmap[start..end];
-    match loc.method {
-        EntryMethod::Stored => Ok(Some(raw.to_vec())),
-        EntryMethod::Deflated => {
-            let mut out = Vec::new();
-            DeflateDecoder::new(raw)
-                .read_to_end(&mut out)
-                .with_context(|| format!("inflating ZIP entry '{}'", name))?;
-            Ok(Some(out))
-        }
-    }
+    anyhow::ensure!(
+        data.len() as u64 == loc.size,
+        "it holds {} bytes and should hold {}",
+        data.len(),
+        loc.size
+    );
+    let mut crc = Crc::new();
+    crc.update(&data);
+    anyhow::ensure!(
+        crc.sum() == loc.crc32,
+        "its CRC-32 is {:08x} and should be {:08x}",
+        crc.sum(),
+        loc.crc32
+    );
+    Ok(data)
 }
 
 impl AnnotationProvider for Osa2Reader {

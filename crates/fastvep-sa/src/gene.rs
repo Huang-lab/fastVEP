@@ -3,11 +3,12 @@
 //! Used for gene-keyed databases (OMIM, gnomAD gene scores, ClinGen).
 //! Annotations are looked up by gene symbol.
 
-use crate::common::{GeneRecord, MAX_INDEX_PAYLOAD, OGA_MAGIC, SCHEMA_VERSION};
+use crate::common::{GeneRecord, OGA_MAGIC};
+use crate::payload;
 use anyhow::Result;
 use fastvep_cache::annotation::GeneAnnotationProvider;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 
 /// Header for .oga files.
@@ -25,6 +26,7 @@ pub struct GeneHeader {
 pub struct GeneIndex {
     pub header: GeneHeader,
     /// Gene symbol -> list of JSON annotations.
+    #[serde(serialize_with = "payload::in_key_order")]
     pub genes: HashMap<String, Vec<String>>,
 }
 
@@ -61,58 +63,13 @@ impl GeneIndex {
     }
 
     /// Serialize to a writer.
-    ///
-    /// The genes are written in the order of their symbols. `genes` is a `HashMap`, whose iteration order is
-    /// different in every process, so a database built twice from the same source used to be two files with the
-    /// same content and different bytes, and a rebuilt database could not be checked against the one it replaces
-    /// by its hash. A sorted map is written as its length and its entries, as a `HashMap` is, so the format does
-    /// not change and every reader reads the files of both.
     pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
-        #[derive(Serialize)]
-        struct InSymbolOrder<'a> {
-            header: &'a GeneHeader,
-            genes: BTreeMap<&'a String, &'a Vec<String>>,
-        }
-        writer.write_all(OGA_MAGIC)?;
-        writer.write_all(&SCHEMA_VERSION.to_le_bytes())?;
-        let data = bincode::serialize(&InSymbolOrder {
-            header: &self.header,
-            genes: self.genes.iter().collect(),
-        })?;
-        writer.write_all(&(data.len() as u64).to_le_bytes())?;
-        writer.write_all(&data)?;
-        Ok(())
+        payload::write(writer, OGA_MAGIC, self)
     }
 
     /// Deserialize from a reader.
     pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
-        let mut magic = [0u8; 8];
-        reader.read_exact(&mut magic)?;
-        if &magic != OGA_MAGIC {
-            anyhow::bail!("Invalid OGA magic");
-        }
-        let mut ver = [0u8; 2];
-        reader.read_exact(&mut ver)?;
-        if u16::from_le_bytes(ver) != SCHEMA_VERSION {
-            anyhow::bail!("Unsupported OGA schema version");
-        }
-        let mut len_bytes = [0u8; 8];
-        reader.read_exact(&mut len_bytes)?;
-        let len_u64 = u64::from_le_bytes(len_bytes);
-        if len_u64 > MAX_INDEX_PAYLOAD {
-            anyhow::bail!(
-                "OGA payload size {} exceeds limit {}",
-                len_u64,
-                MAX_INDEX_PAYLOAD
-            );
-        }
-        let len: usize = len_u64
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("OGA payload size {} exceeds usize", len_u64))?;
-        let mut data = vec![0u8; len];
-        reader.read_exact(&mut data)?;
-        let index: GeneIndex = bincode::deserialize(&data)?;
-        Ok(index)
+        payload::read(reader, OGA_MAGIC, ".oga")
     }
 }
 
@@ -141,6 +98,7 @@ impl GeneAnnotationProvider for GeneIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::SCHEMA_VERSION;
 
     #[test]
     fn test_gene_round_trip() {

@@ -16,6 +16,13 @@
 //! read of that one region; the local header is then resolved lazily, on the
 //! first read of that entry, when its page is about to be touched anyway.
 //!
+//! **What is trusted (issue #207).** The directory says where an entry is, how
+//! large it is and what its CRC-32 is. The local header is asked for the lengths
+//! of its own name and extra field, which only it knows, and has to carry the
+//! name the directory gave. The reader then checks what it read against the size
+//! and the CRC-32 of the directory, so a local header that disagrees with the
+//! directory is an error, and so is an entry that is damaged.
+//!
 //! Only what `.osa2` needs is implemented: no encryption, no multi-disk
 //! archives, no data descriptors. ZIP64 is supported because gnomAD-scale
 //! shards cross the 4 GiB offset boundary.
@@ -45,6 +52,9 @@ pub(crate) struct CentralEntry {
     pub name: String,
     pub header_start: u64,
     pub comp_size: u64,
+    /// Size of the entry once it is decompressed, and the CRC-32 of those bytes.
+    pub size: u64,
+    pub crc32: u32,
     /// Raw ZIP compression method id (0 = stored, 8 = deflated).
     pub method: u16,
 }
@@ -242,6 +252,7 @@ pub(crate) fn parse_central_directory(mmap: &[u8]) -> Result<Vec<CentralEntry>> 
             );
         }
         let method = read_u16(cd, at + 10)?;
+        let crc32 = read_u32(cd, at + 16)?;
         let comp_size32 = read_u32(cd, at + 20)?;
         let uncomp_size32 = read_u32(cd, at + 24)?;
         let name_len = read_u16(cd, at + 28)? as usize;
@@ -268,7 +279,7 @@ pub(crate) fn parse_central_directory(mmap: &[u8]) -> Result<Vec<CentralEntry>> 
             })?
             .to_string();
 
-        let (comp_size, header_start) = resolve_zip64(
+        let (size, comp_size, header_start) = resolve_zip64(
             &cd[extra_at..extra_at + extra_len],
             uncomp_size32,
             comp_size32,
@@ -280,6 +291,8 @@ pub(crate) fn parse_central_directory(mmap: &[u8]) -> Result<Vec<CentralEntry>> 
             name,
             header_start: header_start.saturating_add(archive_offset),
             comp_size,
+            size,
+            crc32,
             method,
         });
         at = record_end;
@@ -307,8 +320,9 @@ pub(crate) fn parse_central_directory(mmap: &[u8]) -> Result<Vec<CentralEntry>> 
     Ok(entries)
 }
 
-/// Pull the full-width compressed size / local-header offset out of the ZIP64
-/// extended-information extra field.
+/// The full-width uncompressed size, compressed size and local-header offset of
+/// an entry, from the ZIP64 extended-information extra field where the ZIP32
+/// slots could not hold them.
 ///
 /// The field packs values in a fixed order - uncompressed size, compressed
 /// size, local header offset, disk number - but which of them are present is
@@ -323,11 +337,12 @@ fn resolve_zip64(
     uncomp_size32: u32,
     comp_size32: u32,
     header_start32: u32,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, u64)> {
+    let mut size = uncomp_size32 as u64;
     let mut comp_size = comp_size32 as u64;
     let mut header_start = header_start32 as u64;
-    if comp_size32 != U32_SENTINEL && header_start32 != U32_SENTINEL {
-        return Ok((comp_size, header_start));
+    if ![uncomp_size32, comp_size32, header_start32].contains(&U32_SENTINEL) {
+        return Ok((size, comp_size, header_start));
     }
 
     let mut at = 0usize;
@@ -344,7 +359,7 @@ fn resolve_zip64(
             let all_present = len >= 24;
             let mut cursor = 0usize;
             if all_present || uncomp_size32 == U32_SENTINEL {
-                read_u64(body, cursor)?;
+                size = read_u64(body, cursor)?;
                 cursor += 8;
             }
             if all_present || comp_size32 == U32_SENTINEL {
@@ -354,7 +369,7 @@ fn resolve_zip64(
             if all_present || header_start32 == U32_SENTINEL {
                 header_start = read_u64(body, cursor)?;
             }
-            return Ok((comp_size, header_start));
+            return Ok((size, comp_size, header_start));
         }
         at = body_end;
     }
@@ -362,13 +377,17 @@ fn resolve_zip64(
     bail!("entry needs a ZIP64 extended-information field but none is present")
 }
 
-/// Offset of an entry's data, derived from its *local* file header.
+/// Offset of the data of the entry `name`, derived from its *local* file header.
 ///
-/// Separate from the central directory on purpose: the local header's name and
-/// extra-field lengths can differ from the central copy, so this is the one
+/// Separate from the central directory on purpose: the length of the local
+/// header's extra field can differ from the central copy, so this is the one
 /// piece that cannot be answered without touching the entry itself. Callers
 /// resolve it lazily, on first read of the entry.
-pub(crate) fn local_data_start(mmap: &[u8], header_start: u64) -> Result<u64> {
+///
+/// The header has to carry the name that the directory gave. It is what tells
+/// that a damaged directory points at another entry, or calls this one by
+/// another one's name: that entry is intact, so its CRC-32 would be right.
+pub(crate) fn local_data_start(mmap: &[u8], header_start: u64, name: &str) -> Result<u64> {
     let h: usize = header_start
         .try_into()
         .map_err(|_| anyhow::anyhow!("ZIP local header offset {} exceeds usize", header_start))?;
@@ -381,9 +400,18 @@ pub(crate) fn local_data_start(mmap: &[u8], header_start: u64) -> Result<u64> {
     if read_u32(mmap, h)? != LOCAL_HEADER_SIG {
         bail!("bad ZIP local header signature at {}", header_start);
     }
-    let name_len = read_u16(mmap, h + 26)? as u64;
+    let name_len = read_u16(mmap, h + 26)? as usize;
     let extra_len = read_u16(mmap, h + 28)? as u64;
-    Ok(header_start + LOCAL_HEADER_FIXED_LEN + name_len + extra_len)
+    let local_name = mmap.get(fixed_end..fixed_end + name_len);
+    if local_name != Some(name.as_bytes()) {
+        bail!(
+            "the archive's directory has '{}' at {}, where the entry itself is named '{}'",
+            name,
+            header_start,
+            String::from_utf8_lossy(local_name.unwrap_or_default())
+        );
+    }
+    Ok(fixed_end as u64 + name_len as u64 + extra_len)
 }
 
 #[cfg(test)]
@@ -422,6 +450,8 @@ mod tests {
                 "comp_size of {}",
                 entry.name
             );
+            assert_eq!(entry.size, zf.size(), "size of {}", entry.name);
+            assert_eq!(entry.crc32, zf.crc32(), "crc32 of {}", entry.name);
             assert_eq!(
                 entry.header_start,
                 zf.header_start(),
@@ -437,7 +467,7 @@ mod tests {
             let expected_start = zf.data_start();
             drop(zf);
             assert_eq!(
-                local_data_start(buf, entry.header_start).unwrap(),
+                local_data_start(buf, entry.header_start, &entry.name).unwrap(),
                 expected_start,
                 "data_start of {}",
                 entry.name
@@ -510,7 +540,7 @@ mod tests {
             // Offsets must be file-relative, so each one lands on a real local
             // header past the prepended block.
             assert!(entry.header_start >= 4096, "{} not shifted", entry.name);
-            local_data_start(&buf, entry.header_start).unwrap();
+            local_data_start(&buf, entry.header_start, &entry.name).unwrap();
         }
     }
 
@@ -554,9 +584,10 @@ mod tests {
             f
         };
         // Sizes fit in 32 bits; only the header offset is a sentinel.
-        let (comp_size, header_start) = resolve_zip64(&field, 7, 11, U32_SENTINEL).unwrap();
-        assert_eq!(comp_size, 11);
-        assert_eq!(header_start, 0x1_0000_0000);
+        assert_eq!(
+            resolve_zip64(&field, 7, 11, U32_SENTINEL).unwrap(),
+            (7, 11, 0x1_0000_0000)
+        );
     }
 
     /// The spec-minimal form: only the overflowed value is present.
@@ -564,9 +595,27 @@ mod tests {
     fn zip64_extra_field_of_minimal_length_holds_only_the_overflowed_value() {
         let mut field = vec![0x01, 0x00, 8, 0x00];
         field.extend_from_slice(&0x2_0000_0000u64.to_le_bytes());
-        let (comp_size, header_start) = resolve_zip64(&field, 7, 11, U32_SENTINEL).unwrap();
-        assert_eq!(comp_size, 11);
-        assert_eq!(header_start, 0x2_0000_0000);
+        assert_eq!(
+            resolve_zip64(&field, 7, 11, U32_SENTINEL).unwrap(),
+            (7, 11, 0x2_0000_0000)
+        );
+        // An entry that only its uncompressed size takes past 4 GiB.
+        assert_eq!(
+            resolve_zip64(&field, U32_SENTINEL, 11, 13).unwrap(),
+            (0x2_0000_0000, 11, 13)
+        );
+    }
+
+    /// The directory and the entry each carry the name. When they differ, one of
+    /// them is damaged, and nothing else says so: the bytes that are read are
+    /// intact, and are another entry's.
+    #[test]
+    fn rejects_an_entry_that_the_directory_calls_by_another_name() {
+        let buf = round_trip(&[("a.bin", vec![1u8; 64]), ("b.bin", vec![2u8; 64])], false);
+        let parsed = parse_central_directory(&buf).unwrap();
+        assert!(local_data_start(&buf, parsed[1].header_start, "b.bin").is_ok());
+        let err = local_data_start(&buf, parsed[1].header_start, "a.bin").unwrap_err();
+        assert!(err.to_string().contains("is named 'b.bin'"), "{err}");
     }
 
     /// A directory that parses into fewer records than the footer declares
