@@ -1088,7 +1088,8 @@ pub fn extract_classification_input(
             let k = key.to_lowercase();
             k.contains("repeat") || k.contains("repeatmasker") || k.contains("simple_repeat")
         });
-        match (hit, sources.has(Source::Repeats)) {
+        let can_say_no = sources.has(Source::Repeats) && sources.answered(Source::Repeats);
+        match (hit, can_say_no) {
             (true, _) => Some(true),
             (false, true) => Some(false),
             (false, false) => None,

@@ -239,6 +239,15 @@ pub(crate) fn data_blocker(
         )));
     }
 
+    // The lookup failed, because the file is damaged where the variant is. "No record" once more,
+    // from a database that may well hold one.
+    if !input.sources.answered(Source::Gnomad) {
+        return Some(FrequencyBlocker::source_not_loaded(
+            "a gnomAD database could not be read for this variant, so its frequency is not known"
+                .to_string(),
+        ));
+    }
+
     // Curated gene-level homology. Reads from a paralogue or pseudogene mismap
     // onto the gene of interest, so both the frequency and the absence of a
     // frequency are artefacts (Mandelker 2016, PMID 27228465).

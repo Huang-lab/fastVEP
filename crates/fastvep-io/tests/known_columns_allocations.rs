@@ -152,6 +152,7 @@ fn known_columns_add_no_allocation_per_row_to_either_writer() {
         sv: None,
         supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
+        unread_sources: Vec::new(),
     };
 
     let flags = ColumnFlags {

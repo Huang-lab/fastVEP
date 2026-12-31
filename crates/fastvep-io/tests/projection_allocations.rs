@@ -154,6 +154,7 @@ fn projection_allocations_stay_within_budget_with_and_without_a_payload() {
         sv: None,
         supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
+        unread_sources: Vec::new(),
     };
 
     // A run with a user's own `custom_vcf` database loaded. Its projection is

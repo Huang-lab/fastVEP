@@ -204,6 +204,9 @@ pub struct LoadedSources {
     /// Sources that are loaded but hold nothing of the chromosome of the variant that this copy
     /// is for: see [`LoadedSources::without_coverage`].
     uncovered: u16,
+    /// Sources that are loaded and whose lookup failed for the variant that this copy is for: see
+    /// [`LoadedSources::without_answer`].
+    unread: u16,
 }
 
 impl LoadedSources {
@@ -211,7 +214,7 @@ impl LoadedSources {
     pub fn all() -> Self {
         Self {
             bits: (1 << Source::ALL.len()) - 1,
-            uncovered: 0,
+            ..Self::default()
         }
     }
 
@@ -250,6 +253,20 @@ impl LoadedSources {
     /// are not loaded at all: for those, [`has`](Self::has) is what to ask.
     pub fn covers_variant(self, source: Source) -> bool {
         self.uncovered & (1 << source as u16) == 0
+    }
+
+    /// These sources, for a variant that `source` could not be read for, because the file is damaged.
+    /// The annotation has no field of it, as it has none of a database without a record of the
+    /// variant, and for gnomAD that is what PM2 reads as "absent from controls".
+    pub fn without_answer(mut self, source: Source) -> Self {
+        self.unread |= 1 << source as u16;
+        self
+    }
+
+    /// Whether the lookup in `source` for the variant these sources are for worked. True unless
+    /// [`without_answer`](Self::without_answer) said otherwise.
+    pub fn answered(self, source: Source) -> bool {
+        self.unread & (1 << source as u16) == 0
     }
 
     /// The sources of the stack that are not loaded, in the order of [`REFERENCE_STACK`].
@@ -307,6 +324,24 @@ mod tests {
         assert!(for_a_variant.covers_variant(Source::Clinvar));
         // The marking belongs to the copy.
         assert!(loaded.covers_variant(Source::Gnomad));
+    }
+
+    /// A lookup that failed is neither "no record" nor "not loaded": the four criteria that read the
+    /// frequency decline, and say why.
+    #[test]
+    fn a_gnomad_lookup_that_failed_is_not_read_as_absence() {
+        use crate::config::AcmgConfig;
+        use crate::criteria::evaluate_all_criteria;
+        let mut input = crate::test_support::minimal_input();
+        input.sources = LoadedSources::all().without_answer(Source::Gnomad);
+        assert!(input.sources.has(Source::Gnomad));
+        assert!(input.sources.answered(Source::Clinvar));
+        let criteria = evaluate_all_criteria(&input, &AcmgConfig::default());
+        for code in ["BA1", "BS1", "BS2", "PM2"] {
+            let c = criteria.iter().find(|c| c.code.starts_with(code)).unwrap();
+            assert!(!c.evaluated && !c.met, "{code}: {c:?}");
+            assert!(c.summary.contains("could not be read"), "{code}: {c:?}");
+        }
     }
 
     #[test]

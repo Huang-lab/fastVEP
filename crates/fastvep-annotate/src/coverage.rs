@@ -10,9 +10,11 @@
 //! The classifier is told, for each variant, whether the gnomAD databases that are loaded hold its
 //! chromosome (`LoadedSources::covers_variant`), and the server decides whether a genome can be
 //! classified from whether they hold the chromosomes that the genome's gene model has transcripts on.
+//! It is told as well which lookups failed for the variant (`LoadedSources::answered`).
 
 use fastvep_cache::annotation::AnnotationProvider;
 use fastvep_classification::{LoadedSources, Source};
+use fastvep_io::variant::VariationFeature;
 use std::collections::HashSet;
 
 /// A chromosome name as it is compared: without a `chr` prefix, upper-case, and the mitochondrial
@@ -79,15 +81,20 @@ impl SourceCoverage {
         }
     }
 
-    /// `loaded` for a variant on `chromosome`: the same sources, with gnomAD marked as holding
-    /// nothing of it when the databases that are loaded do not hold it.
-    pub fn sources_for(&self, loaded: LoadedSources, chromosome: &str) -> LoadedSources {
-        match &self.gnomad {
-            Some(covered) if !covered.contains(&normalize_chromosome(chromosome)) => {
+    /// `loaded` for the variant `vf`: the same sources, with gnomAD marked as holding nothing of it
+    /// when the databases that are loaded do not hold its chromosome, and with every source marked
+    /// whose lookup failed.
+    pub fn sources_for(&self, loaded: LoadedSources, vf: &VariationFeature) -> LoadedSources {
+        let sources = match &self.gnomad {
+            Some(covered) if !covered.contains(&normalize_chromosome(&vf.position.chromosome)) => {
                 loaded.without_coverage(Source::Gnomad)
             }
             _ => loaded,
-        }
+        };
+        vf.unread_sources
+            .iter()
+            .filter_map(|key| Source::from_json_key(key))
+            .fold(sources, LoadedSources::without_answer)
     }
 
     /// The chromosomes of `wanted` (normalized) that the loaded gnomAD databases do not hold, in

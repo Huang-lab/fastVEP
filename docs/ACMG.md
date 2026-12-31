@@ -932,6 +932,11 @@ The classifier is told, for each variant, whether the gnomAD databases that are 
 The command line says which chromosomes of the gene model the loaded gnomAD lacks (`warning: --acmg: the gnomAD databases that are loaded hold nothing of chromosomes ...`), and the web server counts a gnomAD that lacks a chromosome of the gene model's autosomes or X as missing, so the genome is not classified until it is built (Y and the mitochondrial genome are left out of that, because the gnomAD of GRCh37 has no Y: a variant there is declined one by one).
 A database that cannot say which chromosomes it holds is read as holding all of them.
 
+The third case is a gnomAD file that is damaged where the variant is.
+The lookup fails, the variant has no gnomAD record, and PM2, PM3, BA1, BS1 and BS2 are not evaluated for it (`a gnomAD database could not be read for this variant`).
+BP3 does the same when the repeat track cannot be read.
+For the other seven sources, a variant whose lookup failed is classified as it is when the source is not loaded.
+
 `fastvep-web` goes further than a warning, because the people who read its answers are not the ones who built its databases: it refuses to classify a genome that lacks any of the nine sources, and `GET /api/status` and `GET /api/genomes` say which genomes can be classified.
 The nine sources are named once, in `crates/fastvep-classification/src/sources.rs` (`REFERENCE_STACK`), with the criteria that read each of them and what a classification loses without it.
 The command line, the web server and this document all read from that list.

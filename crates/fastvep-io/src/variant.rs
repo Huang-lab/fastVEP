@@ -40,6 +40,10 @@ pub struct VariationFeature {
     pub supplementary_annotations: Vec<SupplementaryAnnotation>,
     /// Gene-level annotations (OMIM, pLI, etc.).
     pub gene_annotations: Vec<GeneAnnotation>,
+    /// The JSON keys of the databases that could not be read for this variant, because the file is damaged.
+    /// Such a database adds no annotation, as one that has no record of the variant adds none, and the
+    /// classifier has to know which of the two it was: no gnomAD record is evidence that a variant is rare.
+    pub unread_sources: Vec<String>,
 }
 
 impl VariationFeature {

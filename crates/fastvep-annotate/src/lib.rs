@@ -885,7 +885,7 @@ impl AnnotationContext {
             // slot. SA results don't depend on the transcript, so this avoids
             // the T× amplification across overlapping transcripts.
             if !self.sa_providers.is_empty() {
-                let allele_results = supplementary_for_alleles(
+                attach_supplementary(
                     vf,
                     &self.sa_providers,
                     self.seq_provider
@@ -893,13 +893,6 @@ impl AnnotationContext {
                         .map(|sp| &**sp as &dyn SequenceProvider),
                     has_gnomad,
                 );
-                for tv in &mut vf.transcript_variations {
-                    for aa in &mut tv.allele_annotations {
-                        if let Some(results) = allele_results.get(aa.allele.as_str()) {
-                            aa.supplementary.extend(results.iter().cloned());
-                        }
-                    }
-                }
             }
 
             // Gene-level annotation pass (OMIM, gnomAD gene constraints, etc.)
@@ -944,6 +937,7 @@ impl AnnotationContext {
                 // view that carries none.
                 let query_alleles = vf.query_alleles();
                 let mut row_transcripts = RowTranscripts::new(&overlapping);
+                let sources = coverage.sources_for(sources, vf);
 
                 for tv in &mut vf.transcript_variations {
                     let gene_sym = tv.gene_symbol.as_deref().unwrap_or("");
@@ -981,7 +975,7 @@ impl AnnotationContext {
                             aa.exon,
                             aa.protein_length,
                             aa.escapes_nmd,
-                            coverage.sources_for(sources, &vf.position.chromosome),
+                            sources,
                             splice_ps1_evidence(aa, &gene_anns, &query_alleles, alt_idx),
                             alt_idx
                                 .and_then(|i| query_alleles.get(i))
@@ -1191,7 +1185,7 @@ impl SaLookupErrors {
             seen.0 += 1;
             return;
         }
-        map.insert(source.to_string(), (1, err.to_string()));
+        map.insert(source.to_string(), (1, format!("{err:#}")));
     }
 
     /// `(source, failures, first message)` for every source that has failed a lookup, sorted by
@@ -1310,8 +1304,36 @@ pub fn sa_duplicate_answers() -> &'static SaDuplicateAnswers {
     DUPLICATES.get_or_init(SaDuplicateAnswers::default)
 }
 
-/// What the supplementary-annotation databases hold for each allele of `vf`, as
-/// `(JSON key, JSON)` pairs under the allele as `AlleleAnnotation::allele` prints it.
+/// What the supplementary-annotation databases said about the alleles of one variant.
+#[derive(Debug, Default)]
+pub struct SupplementaryAnswers {
+    /// `(JSON key, JSON)` pairs under the allele as `AlleleAnnotation::allele` prints it.
+    pub by_allele: std::collections::HashMap<String, Vec<(String, String)>>,
+    /// The JSON keys of the databases whose lookup failed.
+    pub unread: Vec<String>,
+}
+
+/// Give each row of `vf` what the databases hold for its allele, and note in `vf.unread_sources` the
+/// databases that could not say.
+pub fn attach_supplementary(
+    vf: &mut VariationFeature,
+    sa_providers: &[Box<dyn AnnotationProvider>],
+    seq_provider: Option<&dyn SequenceProvider>,
+    normalize_gnomad_queries: bool,
+) {
+    let answers =
+        supplementary_for_alleles(vf, sa_providers, seq_provider, normalize_gnomad_queries);
+    for tv in &mut vf.transcript_variations {
+        for aa in &mut tv.allele_annotations {
+            if let Some(results) = answers.by_allele.get(aa.allele.as_str()) {
+                aa.supplementary.extend(results.iter().cloned());
+            }
+        }
+    }
+    vf.unread_sources = answers.unread;
+}
+
+/// What the supplementary-annotation databases hold for each allele of `vf`.
 ///
 /// Asked once per unique allele and not once per (transcript, allele) slot: the
 /// answer does not depend on the transcript, which would otherwise multiply the
@@ -1330,11 +1352,10 @@ pub fn supplementary_for_alleles(
     sa_providers: &[Box<dyn AnnotationProvider>],
     seq_provider: Option<&dyn SequenceProvider>,
     normalize_gnomad_queries: bool,
-) -> std::collections::HashMap<String, Vec<(String, String)>> {
+) -> SupplementaryAnswers {
     let chrom = &vf.position.chromosome;
     let sa_queries = vf.query_alleles();
-    let mut allele_results: std::collections::HashMap<String, Vec<(String, String)>> =
-        std::collections::HashMap::new();
+    let mut answers = SupplementaryAnswers::default();
     // The alleles already asked about, compared as alleles: a record has one to a few, and a window
     // of `--distance 500000` puts hundreds of transcript rows under them, so printing each row's
     // allele to find out that it is one of those few built a `String` per row to throw it away.
@@ -1348,7 +1369,7 @@ pub fn supplementary_for_alleles(
             let allele_key = aa.allele.to_string();
             // Two alleles can print alike without comparing equal (any base string that is not
             // UTF-8 prints as `?`), and the answers are keyed by what they print.
-            if allele_results.contains_key(&allele_key) {
+            if answers.by_allele.contains_key(&allele_key) {
                 continue;
             }
             let (query_pos, ref_str, alt_str) = sa_queries
@@ -1408,13 +1429,18 @@ pub fn supplementary_for_alleles(
                         results.push((sa.json_key().to_string(), json_str));
                     }
                     Ok(None) => {}
-                    Err(e) => sa_lookup_errors().record(sa.json_key(), &e),
+                    Err(e) => {
+                        sa_lookup_errors().record(sa.json_key(), &e);
+                        if !answers.unread.iter().any(|key| key == sa.json_key()) {
+                            answers.unread.push(sa.json_key().to_string());
+                        }
+                    }
                 }
             }
-            allele_results.insert(allele_key, results);
+            answers.by_allele.insert(allele_key, results);
         }
     }
-    allele_results
+    answers
 }
 
 /// The records whose REF allele is not what the reference has at their position.
@@ -1791,7 +1817,7 @@ pub fn enrich_compound_het<V: std::borrow::BorrowMut<VariationFeature>>(
                 aa.exon,
                 aa.protein_length,
                 aa.escapes_nmd,
-                coverage.sources_for(sources, &vf.position.chromosome),
+                coverage.sources_for(sources, vf),
                 splice_ps1_evidence(aa, &gene_anns, &query_alleles, alt_idx),
                 alt_idx
                     .and_then(|i| query_alleles.get(i))

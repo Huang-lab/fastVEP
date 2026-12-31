@@ -97,7 +97,7 @@ fn ask(
     vf: &VariationFeature,
     providers: Vec<Box<dyn AnnotationProvider>>,
 ) -> std::collections::HashMap<String, Vec<(String, String)>> {
-    supplementary_for_alleles(vf, &providers, None, false)
+    supplementary_for_alleles(vf, &providers, None, false).by_allele
 }
 
 #[test]
