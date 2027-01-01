@@ -4,6 +4,7 @@
 //! that get indexed and queried at annotation time.
 
 use crate::common::{normalize_chrom, AnnotationRecord};
+use crate::extra_info::parse_info_decl;
 use crate::vcf::{self, info_pairs, Records, VcfLine, VcfSource};
 use crate::writer_v2::Osa2Metadata;
 use anyhow::{Context, Result};
@@ -40,29 +41,40 @@ pub fn custom_vcf_osa2_metadata(name: &str, assembly: &str) -> Osa2Metadata {
 /// empty, every INFO field present on a record is included.
 ///
 /// Multi-allelic handling: for each ALT, the parser emits its own
-/// `AnnotationRecord`, and INFO values that look like per-allele lists
-/// (i.e. comma-separated with `n_alts` elements, matching VCF
-/// `Number=A`, or `n_alts+1` matching `Number=R`) are split so each ALT
-/// gets only its own slice. Values whose comma-count doesn't match are
-/// kept whole — this is the conservative thing to do for ad-hoc INFO
-/// fields whose `Number` we don't know without parsing the header.
+/// `AnnotationRecord`, and the INFO values that the header declares as one
+/// per allele (`Number=A`, or `Number=R` with the reference first) are split
+/// so each ALT gets only its own. See [`value_of_allele`] for a key that the
+/// header does not declare.
 pub fn parse_custom_vcf<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,
     name: &str,
     info_fields: &[String],
 ) -> Result<Vec<AnnotationRecord>> {
-    vcf::collect(reader, chrom_to_idx, CustomVcf { name, info_fields })
+    let source = CustomVcf {
+        name,
+        info_fields,
+        numbers: HashMap::new(),
+    };
+    vcf::collect(reader, chrom_to_idx, source)
 }
 
 struct CustomVcf<'n> {
     name: &'n str,
     info_fields: &'n [String],
+    /// The `Number` of each INFO key that the header declares.
+    numbers: HashMap<String, String>,
 }
 
 impl VcfSource for CustomVcf<'_> {
     type Record = AnnotationRecord;
     const NAME: &'static str = "custom";
+
+    fn header(&mut self, line: &str) {
+        if let Some(declared) = parse_info_decl(line) {
+            self.numbers.insert(declared.id, declared.number);
+        }
+    }
 
     fn read(&mut self, line: &VcfLine<'_>, out: &mut Records<AnnotationRecord>) -> Result<()> {
         // A flag has a value that is true of it, so that a filter that looks the
@@ -79,7 +91,8 @@ impl VcfSource for CustomVcf<'_> {
             let mut object: serde_json::Map<_, _> = wanted
                 .iter()
                 .map(|(key, value)| {
-                    let value = pick_per_allele(value, number, line.allele_count());
+                    let declared = self.numbers.get(*key).map(String::as_str);
+                    let value = value_of_allele(value, declared, number, line.allele_count());
                     (key.to_string(), serde_json::Value::from(value))
                 })
                 .collect();
@@ -92,39 +105,34 @@ impl VcfSource for CustomVcf<'_> {
     }
 }
 
-/// Pick the per-allele value out of a possibly-arrayed INFO field.
+/// The value that an INFO key has for one of the alleles of a record.
 ///
-/// Auto-detection only fires for multi-allelic records (`n_alts > 1`) —
-/// for a bi-allelic record (`n_alts == 1`) a 2-element value like
-/// `"AC_male,AC_female"` is indistinguishable from a Number=R array and
-/// silently mis-splitting it would corrupt categorical fields. Bi-allelic
-/// custom VCFs are the typical user input (the standard workflow runs
-/// `bcftools norm -m -any` upstream of sa-build); they keep the value
-/// verbatim, which is the safe behaviour.
+/// A list is split if the header declares one value per allele (`Number=A`) or one for the reference
+/// and each allele (`Number=R`), and it has that many. Any other number does not say so, and a list
+/// that has as many values as the record has alleles can have them for something else. 1000 Genomes
+/// writes the types of a line (`VT`, `Number=.`) as `SNP,INDEL` whichever allele is first: split by
+/// its length, that made an insertion a SNP and the SNV beside it an indel.
 ///
-/// For `n_alts > 1`:
-/// - If `val` has exactly `n_alts` comma-separated elements, treat as Number=A.
-/// - If `val` has exactly `n_alts + 1` elements, treat as Number=R (skip REF).
-/// - Otherwise, return `val` unchanged (shared across all alts).
-fn pick_per_allele(val: &str, alt_idx: usize, n_alts: usize) -> &str {
-    // Fast path: no comma → can't be a per-allele list.
-    if !val.contains(',') {
-        return val;
+/// A file can leave the declaration out, and then the length is all there is to go by.
+///
+/// A record of one allele keeps its value as it is: a list of two can be the reference and the allele
+/// or anything else, and most files that are made for this have one allele to a record.
+fn value_of_allele<'v>(
+    value: &'v str,
+    declared: Option<&str>,
+    allele: usize,
+    alleles: usize,
+) -> &'v str {
+    if alleles < 2 || !value.contains(',') {
+        return value;
     }
-    // Single-ALT records are too ambiguous to auto-split safely; see the
-    // doc above.
-    if n_alts < 2 {
-        return val;
-    }
-    let pieces: Vec<&str> = val.split(',').collect();
-    if pieces.len() == n_alts {
-        return pieces[alt_idx];
-    }
-    if pieces.len() == n_alts + 1 {
-        // Number=R: first slot is REF.
-        return pieces[alt_idx + 1];
-    }
-    val
+    let values = value.split(',').count();
+    let index = match declared {
+        None | Some("A") if values == alleles => allele,
+        None | Some("R") if values == alleles + 1 => allele + 1,
+        _ => return value,
+    };
+    value.split(',').nth(index).unwrap_or(value)
 }
 
 /// Parse a custom BED annotation file into interval records.
@@ -273,6 +281,45 @@ mod tests {
         let t = recs.iter().find(|r| r.alt_allele == "T").unwrap();
         assert!(g.json.contains(r#""AD":"12""#), "{}", g.json);
         assert!(t.json.contains(r#""AD":"8""#), "{}", t.json);
+    }
+
+    /// The header says which lists have a value for each allele, and the length of the others is a
+    /// coincidence.
+    #[test]
+    fn test_parse_custom_vcf_splits_a_list_as_the_header_declares_it() {
+        let vcf = "##INFO=<ID=AF,Number=A,Type=Float,Description=\"per allele, as AF\">\n\
+                   ##INFO=<ID=AD,Number=R,Type=Integer,Description=\"d\">\n\
+                   ##INFO=<ID=SEX,Number=2,Type=Integer,Description=\"female, male\">\n\
+                   ##INFO=<Number=.,ID=VT,Type=String,Description=\"types\">\r\n\
+                   ##INFO=<ID=PL,Number=G,Type=Integer,Description=\"d\">\n\
+                   #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                   chr1\t100\t.\tA\tG,T\t.\t.\t\
+                   AF=0.1,0.2;AD=9,1,2;SEX=40,50;VT=SNP,INDEL;PL=1,2,3;NEW=x,y;NEWER=r,x,y\n\
+                   chr1\t200\t.\tA\tG,T\t.\t.\tAF=0.1,0.2,0.3;AD=1,2\n\
+                   chr1\t300\t.\tA\tG\t.\t.\tAF=0.1;AD=9,1;SEX=40,50\n";
+        let records = parse_custom_vcf(vcf.as_bytes(), &[("chr1".into(), 0)].into(), "t", &[]);
+        let records = records.unwrap();
+        let values = |record: usize| -> Vec<String> {
+            let json: serde_json::Value = serde_json::from_str(&records[record].json).unwrap();
+            let pairs = json.as_object().unwrap().iter();
+            pairs
+                .map(|(key, value)| format!("{key}={}", value.as_str().unwrap()))
+                .collect()
+        };
+        // the two alleles of the first record; NEW and NEWER are in no header
+        let whole = ["PL=1,2,3", "SEX=40,50", "VT=SNP,INDEL"];
+        for (record, own) in [
+            (0, ["AD=1", "AF=0.1", "NEW=x", "NEWER=x"]),
+            (1, ["AD=2", "AF=0.2", "NEW=y", "NEWER=y"]),
+        ] {
+            assert_eq!(values(record), [&own[..], &whole[..]].concat());
+        }
+        // not as many as the header says
+        for record in [2, 3] {
+            assert_eq!(values(record), ["AD=1,2", "AF=0.1,0.2,0.3"]);
+        }
+        // one allele
+        assert_eq!(values(4), ["AD=9,1", "AF=0.1", "SEX=40,50"]);
     }
 
     /// An allele that is left out (`*`) has a value as well. Counted without it, the

@@ -500,6 +500,9 @@ A record with no fields still emits the subject and an empty pair list (`G|`), b
 A frequency panel is the common case, and needs nothing special: build it with `--source custom_vcf` and the `AC` / `AN` / `AF` INFO fields come through as `FV_<NAME>=G|AC=7&AF=0.005814&AN=1204`, readable with `bcftools query -f '%INFO/FV_<NAME>\n'`.
 Pass `--info-fields AC,AN,AF` at build time to keep only those three and get the same three pairs on every record.
 
+In a record with several alleles, each allele gets its own value of a key that the header of your VCF declares with `Number=A` (one per allele) or `Number=R` (the reference first), and the whole list of any other key.
+So declare the keys that have a value per allele: a key that is not in the header is split if its list has as many values as the record has alleles, or one more, and that can be a coincidence.
+
 ## Escaping inside pipe fields
 
 To keep `FV_*` values parseable by `bcftools` and similar tools without
