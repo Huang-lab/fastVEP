@@ -7,7 +7,6 @@ description = "VCF parsing (incl. SVs), multi-sample genotype parsing, output fo
 
 [dependencies]
 fastvep-core = { workspace = true }
-fastvep-genome = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -15,6 +14,7 @@ toml = "0.8"
 log = { workspace = true }
 
 [dev-dependencies]
+fastvep-genome = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

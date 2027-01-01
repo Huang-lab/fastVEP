@@ -1,0 +1,44 @@
+name: Advisories
+
+# Is any version in Cargo.lock named by a security advisory, unmaintained, or yanked?
+#
+# A workflow of its own and not a step of ci.yml, because the answer changes without a commit. An
+# advisory published on a Tuesday would turn the next pull request red, whatever that one is about,
+# and one published in a quiet month would be seen by nobody. So the check runs every week, and on a
+# pull request only when that pull request changes what is depended on.
+#
+# deny.toml holds what is accepted, and why. `cargo deny check advisories` is the same check locally.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  pull_request:
+    branches: [master]
+    paths:
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - deny.toml
+      - .github/workflows/advisories.yml
+  push:
+    branches: [master]
+    paths:
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - deny.toml
+      - .github/workflows/advisories.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories

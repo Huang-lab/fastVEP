@@ -1,6 +1,6 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
 use std::time::Duration;
 
 use fastvep_annotate::AnnotationContext;
@@ -18,7 +18,12 @@ const MAX_CONTENT_LENGTH: usize = 100 * 1024 * 1024; // 100 MiB
 /// threaded, blocking) server indefinitely.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub fn run_server(port: u16, gff3: Option<String>, fasta: Option<String>) -> Result<()> {
+pub fn run_server(
+    bind: IpAddr,
+    port: u16,
+    gff3: Option<String>,
+    fasta: Option<String>,
+) -> Result<()> {
     let mut ctx = AnnotationContext::new(
         gff3.as_deref(),
         fasta.as_deref(),
@@ -26,10 +31,18 @@ pub fn run_server(port: u16, gff3: Option<String>, fasta: Option<String>) -> Res
         5000,
     )?;
 
-    let addr = format!("0.0.0.0:{}", port);
-    let listener = TcpListener::bind(&addr)?;
+    let listener =
+        TcpListener::bind((bind, port)).with_context(|| format!("Listening on {bind}:{port}"))?;
 
-    eprintln!("fastVEP web interface running at http://localhost:{}", port);
+    eprintln!(
+        "fastVEP web interface running at http://{}",
+        listener.local_addr()?
+    );
+    if !bind.is_loopback() {
+        // What one client uploads is what the next variant of every other client is annotated
+        // against.
+        eprintln!("Other machines can reach it, without a login, and can replace its gene model.");
+    }
     eprintln!("Press Ctrl+C to stop.");
 
     for stream in listener.incoming() {
@@ -293,6 +306,47 @@ mod tests {
             response
         );
         assert!(response.contains("Request body exceeds maximum allowed size"));
+    }
+
+    /// RUSTSEC-2026-0650. With the `raw_value` feature of serde_json, which axum turns on for every
+    /// binary built from this workspace, a string under the key below was parsed as JSON of its own,
+    /// with a recursion limit of its own. 400 of them inside each other are 1.7 MB, well under
+    /// `MAX_CONTENT_LENGTH`, and took the whole process down: an overflow of the stack is not a panic
+    /// that a server can catch.
+    ///
+    /// So this test does not fail on a serde_json before 1.0.157: it aborts the test binary. It says
+    /// nothing under `cargo test -p fastvep-cli`, where nothing turns the feature on.
+    #[test]
+    fn a_nested_request_body_does_not_overflow_the_stack() {
+        let mut body = String::from("1");
+        for _ in 0..400 {
+            let inner = format!("{}{}{}", "[".repeat(120), body, "]".repeat(120));
+            // The two characters that a JSON string has to escape, written so that a layer around them
+            // does not double their length.
+            let escaped = inner.replace('\\', "\\u005c").replace('"', "\\u0022");
+            body = format!(r#"{{"$serde_json::private::RawValue":"{escaped}"}}"#);
+        }
+        assert!(body.len() < MAX_CONTENT_LENGTH);
+
+        let (server, addr) = spawn_one_shot_server();
+        let mut client = TcpStream::connect(addr).expect("connect to test server");
+        client
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let head = format!(
+            "POST /api/annotate HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        client.write_all(head.as_bytes()).unwrap();
+        client.write_all(body.as_bytes()).unwrap();
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        server.join().expect("server thread should not panic");
+        assert!(
+            response.starts_with("HTTP/1.1 400"),
+            "expected a 400 response, got: {response}"
+        );
     }
 
     #[test]
