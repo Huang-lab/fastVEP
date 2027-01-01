@@ -1,0 +1,19 @@
+# What `cargo deny check advisories` accepts in Cargo.lock, and why. The check runs in
+# .github/workflows/advisories.yml: every week, and whenever the dependencies change.
+#
+# An entry in `ignore` is a decision and not a way to turn the check green. It says why the advisory
+# does not reach a user of fastVEP, or what the fix would cost, so that whoever reads it next can tell
+# whether that is still so.
+
+[advisories]
+# `unsound` covers only what the workspace names itself, unless it is told otherwise. A binary contains
+# the rest as well.
+unsound = "all"
+unmaintained = "all"
+yanked = "deny"
+ignore = [
+    # bincode's team ended the project and calls 1.3.3 complete; no vulnerability is reported in it. Its
+    # encoding is the format of `.osi`, `.oga` and `.osa.idx` files, of the long alleles in an `.osa2`, and
+    # of the transcript cache, so another crate would mean that every user rebuilds every database.
+    { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 is unmaintained, has no known vulnerability, and defines the on-disk formats" },
+]
