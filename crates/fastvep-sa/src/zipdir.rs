@@ -443,7 +443,7 @@ mod tests {
         assert_eq!(parsed.len(), archive.len(), "entry count");
         for (i, entry) in parsed.iter().enumerate() {
             let zf = archive.by_index(i).unwrap();
-            assert_eq!(entry.name, zf.name(), "name at {}", i);
+            assert_eq!(entry.name, zf.name().unwrap(), "name at {}", i);
             assert_eq!(
                 entry.comp_size,
                 zf.compressed_size(),
@@ -464,7 +464,7 @@ mod tests {
                 other => panic!("unexpected compression {other:?}"),
             };
             assert_eq!(entry.method, expected_method, "method of {}", entry.name);
-            let expected_start = zf.data_start();
+            let expected_start = zf.data_start().expect("the crate read the local header");
             drop(zf);
             assert_eq!(
                 local_data_start(buf, entry.header_start, &entry.name).unwrap(),
@@ -507,7 +507,8 @@ mod tests {
         let mut buf = Vec::new();
         {
             let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
-            zw.set_comment("a comment that follows the EOCD record");
+            zw.set_comment("a comment that follows the EOCD record")
+                .unwrap();
             zw.start_file(
                 "fastsa/metadata.json",
                 zip::write::SimpleFileOptions::default(),

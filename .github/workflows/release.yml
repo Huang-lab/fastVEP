@@ -83,8 +83,10 @@ jobs:
             echo "VERSION=dev-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
           fi
 
+      # `--locked`: the archive holds the versions that CI tested and that
+      # advisories.yml checked, or there is no archive.
       - name: Build binaries
-        run: cargo build --release --target ${{ matrix.target }} --bin fastvep --bin fastvep-web
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin fastvep --bin fastvep-web
 
       - name: Package tarball
         shell: bash

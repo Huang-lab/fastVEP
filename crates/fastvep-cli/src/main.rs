@@ -374,6 +374,11 @@ enum Commands {
         #[arg(long, default_value_t = 8080)]
         port: u16,
 
+        /// Address to listen on. The default is this machine alone, since there is no login and every
+        /// client can replace the gene model; `0.0.0.0` lets other machines in
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: std::net::IpAddr,
+
         /// GFF3 annotation file
         #[arg(long)]
         gff3: Option<String>,
@@ -776,8 +781,13 @@ fn main() -> Result<()> {
                 },
             )?;
         }
-        Commands::Web { port, gff3, fasta } => {
-            webserver::run_server(port, gff3, fasta)?;
+        Commands::Web {
+            port,
+            bind,
+            gff3,
+            fasta,
+        } => {
+            webserver::run_server(bind, port, gff3, fasta)?;
         }
         Commands::SaBuild {
             source,
