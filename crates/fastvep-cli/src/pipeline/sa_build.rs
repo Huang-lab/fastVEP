@@ -785,7 +785,7 @@ pub const OSA2_SUPPORTED_SOURCES: &[&str] = &[
 /// The distinction matters to `sa-convert`: a `.osa` retains no field schema, so
 /// a conversion can only ever produce the blob encoding. For a source in this
 /// list, rebuilding from upstream yields a materially smaller file and the tool
-/// says so; for the others, converting is equivalent to a rebuild.
+/// says so; for the others, a conversion has the layout of a rebuild.
 pub const OSA2_DECOMPOSED_SOURCES: &[&str] = &[
     "gnomad",
     "onekg",
@@ -1545,8 +1545,9 @@ pub fn run_sa_convert(
              which of the two is smaller depends on the data, so compare if size matters."
         ),
         Some(src) => eprintln!(
-            "note: '{src}' stores whole-record JSON blobs in v2 as well, so this conversion is \
-             equivalent to rebuilding from the upstream release."
+            "note: '{src}' stores whole-record JSON blobs in v2 as well, so this conversion has the \
+             layout of a build from the upstream release. Its records are those of the .osa: what \
+             sa-build reads better since that was built takes a new build."
         ),
         None => {}
     }

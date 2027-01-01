@@ -878,7 +878,7 @@ impl VcfSource for GnomadColumns {
                 values,
                 json_blob: None,
             };
-            out.push(record);
+            out.push(&allele, record);
         }
         Ok(())
     }

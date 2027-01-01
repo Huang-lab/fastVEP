@@ -242,8 +242,50 @@ impl SequenceProvider for Reference {
     }
 }
 
+/// `sa-build` takes off the bases that a record pads an allele with, and has no reference sequence to
+/// move an indel by. So a database can have one where its source has it, and the same record asked for it
+/// as it is written and at the leftmost of its places alone.
+#[test]
+fn an_indel_is_looked_up_where_its_record_has_it_as_well() {
+    // the run of T at 3 to 7: the second allele takes one of them out, written at 5
+    let vf = variant("1", 5, "TTTA", "T,TTA");
+    let ask = |holds| {
+        let database = Arc::new(Keyed::new("onekg", true, holds));
+        let providers: Vec<Box<dyn AnnotationProvider>> = vec![Box::new(Shared(database.clone()))];
+        let found = supplementary_for_alleles(&vf, &providers, Some(&Reference)).by_allele;
+        let asked = database.asked.lock().unwrap().clone();
+        (found[&vf.alt_alleles[1].to_string()].len(), asked)
+    };
+    let (found, asked) = ask(vec![("1", 5, "TTTA", "T")]);
+    assert_eq!(found, 0);
+    assert_eq!(
+        asked[1..],
+        [
+            (5, "TTTA".into(), "TTA".into()),
+            (5, "TT".into(), "T".into()),
+            (2, "AT".into(), "A".into()),
+        ]
+    );
+    for (pos, reference, alternate) in [(5, "TTTA", "TTA"), (5, "TT", "T"), (2, "AT", "A")] {
+        let (found, _) = ask(vec![("1", pos, reference, alternate)]);
+        assert_eq!(found, 1, "{pos} {reference}>{alternate}");
+    }
+}
+
+fn normalized(
+    sequence: Option<&dyn SequenceProvider>,
+    pos: usize,
+    reference: &str,
+    alternate: &str,
+) -> (u64, String, String) {
+    let normalize = fastvep_cache::normalize::normalize_variant;
+    let n = normalize(sequence, "1", pos as u64, reference, alternate);
+    (n.pos, n.ref_allele, n.alt_allele)
+}
+
 /// An allele has the same answers whatever else is in its record: those that it has in a record of its
-/// own, with no more bases than it takes and at the leftmost of its places.
+/// own, with no more bases than it takes and at the leftmost of its places. And it is found in what
+/// `sa-build` makes of the record itself.
 ///
 /// Every two of the changes of up to five bases that `changes_at` makes at a place of the reference are
 /// written as one record, whose REF spans both and whose ALTs are padded to it.
@@ -265,17 +307,11 @@ fn an_allele_is_answered_as_it_is_in_a_record_of_its_own() {
         changes.retain(|(reference, alternate)| reference != alternate);
         changes
     };
-    // what a VCF of one change to a record has for it
-    let alone = |pos: usize, reference: &str, alternate: &str| {
-        let n = fastvep_cache::normalize::normalize_variant(
-            Some(&Reference),
-            "1",
-            pos as u64,
-            reference,
-            alternate,
-        );
-        (n.pos, n.ref_allele, n.alt_allele)
+    // what a VCF of one change to a record has for it, and what `sa-build` keeps of an allele
+    let alone = |pos, reference: &str, alternate: &str| {
+        normalized(Some(&Reference), pos, reference, alternate)
     };
+    let kept = |pos, reference: &str, alternate: &str| normalized(None, pos, reference, alternate);
     // the answers for each ALT of a record: whether the database of alleles has it, and the base that
     // the database of positions was asked for
     let answers = |pos: usize, reference: &str, alts: &str, holds: &[(u64, String, String)]| {
@@ -320,6 +356,14 @@ fn an_allele_is_answered_as_it_is_in_a_record_of_its_own() {
                     "{pos} {reference}>{first},{second}, which are {own:?}"
                 );
                 assert_eq!((apart[0].0, apart[1].0), (1, 1), "{own:?}");
+
+                let built = [&first, &second].map(|alternate| kept(pos, reference, alternate));
+                let found = answers(pos, reference, &format!("{first},{second}"), &built);
+                assert_eq!(
+                    (found[0].0, found[1].0),
+                    (1, 1),
+                    "{pos} {reference}>{first},{second}, kept as {built:?}"
+                );
                 padded += usize::from(first.len() != one.1.len() || second.len() != other.1.len());
             }
         }

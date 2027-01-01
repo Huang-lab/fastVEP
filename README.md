@@ -150,8 +150,8 @@ fastvep sa-build --source phylop --input hg38.phyloP100way.wigFix.gz --output ph
 fastvep sa-build --source spliceai --input spliceai_scores.vcf.gz --output spliceai
 
 # Upgrade a v1 database built before .osa2 became the default, without
-# re-downloading the upstream release (writes dbsnp.osa2 alongside it)
-fastvep sa-convert --input sa_databases/dbsnp.osa
+# re-downloading the upstream release (writes revel.osa2 alongside it)
+fastvep sa-convert --input sa_databases/revel.osa
 ```
 
 ### 5. Annotate with supplementary databases

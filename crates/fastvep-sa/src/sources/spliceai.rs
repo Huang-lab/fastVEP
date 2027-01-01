@@ -312,22 +312,30 @@ impl VcfSource for SpliceAi {
             // An entry names its allele, and several can name one: a variant in two genes has two.
             let values: Vec<&str> = entry.split('|').collect();
             let allele = line.allele(values[0]);
-            if let Some(row) = spliceai_row(line.chrom_idx, &allele, &values) {
-                out.push(row);
+            if let Some(row) = spliceai_row(line, &allele, &values) {
+                out.push(&allele, row);
             }
         }
         Ok(())
     }
 }
 
-fn spliceai_row(chrom_idx: u16, allele: &VcfAllele<'_>, values: &[&str]) -> Option<SpliceAiRow> {
+fn spliceai_row(
+    line: &VcfLine<'_>,
+    allele: &VcfAllele<'_>,
+    values: &[&str],
+) -> Option<SpliceAiRow> {
     let [_, gene, ds_ag, ds_al, ds_dg, ds_dl, dp_ag, dp_al, dp_dg, dp_dl, ..] = *values else {
         return None;
     };
     let score = |s: &str| s.parse().ok();
-    let offset = |s: &str| s.parse().ok();
+    // The place of a splice site is told from `POS` of the record. An allele that the record pads is
+    // further right, and the site is where it was. Illumina's program does not score such an allele
+    // ("only SNVs and simple INDELs (REF or ALT is a single base)"); another one can.
+    let moved = (allele.position - line.position) as i32;
+    let offset = |s: &str| s.parse::<i32>().ok()?.checked_sub(moved);
     Some(SpliceAiRow {
-        chrom_idx,
+        chrom_idx: line.chrom_idx,
         position: allele.position,
         ref_allele: allele.reference.to_string(),
         alt_allele: allele.alternate.to_string(),
@@ -390,6 +398,24 @@ mod tests {
         assert_eq!(records[2].alt_allele, "A");
         let third: serde_json::Value = serde_json::from_str(&records[2].json).unwrap();
         assert!((third["dsAg"].as_f64().unwrap() - 0.50).abs() < 1e-9);
+    }
+
+    /// The places of the splice sites are told from `POS`, and the second allele, G>A at 103, is not
+    /// kept there.
+    #[test]
+    fn a_splice_site_stays_where_it_was_when_the_allele_moves() {
+        let vcf = "1\t100\t.\tCTTG\tC,CTTA\t.\t.\t\
+                   SpliceAI=C|G|0.5|0|0|0|-2|3|0|50,CTTA|G|0.9|0|0|0|-2|3|0|50\n";
+        let sites: Vec<Vec<i64>> = parse_spliceai_vcf(vcf.as_bytes(), &chrom_map())
+            .unwrap()
+            .iter()
+            .map(|record| {
+                let json: serde_json::Value = serde_json::from_str(&record.json).unwrap();
+                let site = |key: &str| i64::from(record.position) + json[key].as_i64().unwrap();
+                ["dpAg", "dpAl", "dpDg", "dpDl"].map(site).to_vec()
+            })
+            .collect();
+        assert_eq!(sites, [[98, 103, 100, 150]; 2]);
     }
 
     #[test]

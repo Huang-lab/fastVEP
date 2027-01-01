@@ -197,7 +197,7 @@ If you already have `.osa` files from before every source defaulted to v2, you
 do not have to re-download and re-parse the upstream release:
 
 ```bash
-fastvep sa-convert -i sa_databases/dbsnp.osa          # writes dbsnp.osa2
+fastvep sa-convert -i sa_databases/revel.osa          # writes revel.osa2
 fastvep sa-convert -i old/spliceai.osa -o new/spliceai # explicit output base
 ```
 
@@ -206,6 +206,7 @@ for byte, along with the database's identity and matching semantics (`json_key`,
 name, version, description, assembly, `match_by_allele`, `is_array`,
 `is_positional`), so a converted database answers every query exactly as the
 `.osa` did.
+What `sa-build` reads better since the `.osa` was built takes a new build from the upstream release, as it does for the indels of dbSNP, 1000 Genomes and a VCF of your own that [are written beside a longer one](#how-an-allele-is-looked-up).
 
 One caveat, which the tool prints: a `.osa` retains no field schema, so a
 conversion can only produce the JSON-blob encoding. For the blob-backed sources
@@ -428,10 +429,17 @@ A v1 `.osa` stores the value as JSON text and does not use the encoding, so the 
 
 A VCF record has one `REF` for all of its `ALT`s, so an allele beside a longer one is written with bases that it does not change: `164 GC G,GA` is a deletion of the `C` at 165, and `C>A` there.
 An allele-level database has a record for each change, with no more bases than the change takes.
-So each allele is looked up as if it had a record of its own: as the VCF wrote it and then, if the database has nothing, by the change alone.
-That is the allele without the bases that `REF` and `ALT` share at either end and, for an indel in a repeat, at the leftmost of its places.
+So each allele is looked up as if it had a record of its own, and the first of these that the database has is the answer: the allele as the VCF wrote it, the allele without the bases that `REF` and `ALT` share at either end, and, for an indel in a repeat, the same at the leftmost of its places.
 Moving an indel takes the reference sequence, so a run without one (`--sa-only`, or no `--fasta`) does not do it.
 A database of positions (`phylop`, `gerp`, `dann`, `custom_bed`) is asked for the first base that the allele changes.
+
+`sa-build` keeps an allele without those bases as well, since some sources (dbSNP, 1000 Genomes, a VCF of your own) write several changes in one record.
+It has no reference sequence and leaves an indel where the source has it.
+In ClinVar, dbSNP and gnomAD that is the leftmost place.
+1000 Genomes phase 3 has a few elsewhere, and a VCF of your own can have many: such an indel is found only by a record that has it at the same place, so normalize your VCF before you build from it (`bcftools norm -f reference.fa`).
+v0.6.2 and earlier versions kept the bases that the record adds, so their databases of these sources have no answer for such an allele until they are built again from the source.
+That is 9.6% of the indels in the first 2.4 million records of dbSNP for GRCh38, and 2.2% of those in the first 2.4 million of 1000 Genomes phase 3.
+ClinVar and gnomAD write one change in a record, and their databases stay as they are.
 
 The ACMG classifier looks up the results of functional assays (`--functional-evidence`), the curated exceptions to BA1 and ClinVar's splice variants in the same way.
 
