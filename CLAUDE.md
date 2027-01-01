@@ -37,12 +37,18 @@ cargo clippy --workspace --all-targets -- -D warnings  # what CI gates on
 cargo test --workspace                                 # all must pass
 ```
 
-CI runs exactly these three, in this order.
+CI runs exactly these three, in this order, the last two with `--locked`.
+A change to `Cargo.toml` therefore comes with its `Cargo.lock`.
 The lint set lives in `[workspace.lints]` in the root `Cargo.toml`, so a local `cargo clippy` sees what CI sees; the only difference is `-D`.
+That holds for one compiler, and CI installs the newest stable on every run: `rustup update stable` comes before the loop.
 
 Keep that set narrow.
 Every lint in it is one the workspace currently satisfies, which is what makes a warning worth reading.
 A lint that fires on hundreds of existing lines trains everyone to scroll past the output.
+
+A second workflow, `advisories.yml`, checks `Cargo.lock` against the RustSec database every week and whenever the dependencies change.
+`deny.toml` lists what it accepts, each with its reason.
+An advisory on a crate is fixed by moving to a fixed version, not by adding it there, unless the entry can say why it reaches no user.
 
 ## Conventions
 

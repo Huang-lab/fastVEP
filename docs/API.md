@@ -145,7 +145,7 @@ A UI can read the first to decide whether to offer its model-replacing controls 
 
 `default_genome` is the name of the genome that a request naming none is answered from, and the model fields above describe that genome.
 A server that sends it can also answer from any other genome of its `--data-dir` when a request names one.
-A server that does not send it, such as the older `fastvep web`, answers only from the gene model it started with.
+A server that does not send it, such as the older `fastvep web`, has one gene model for every request: the one it started with, or the last one that was uploaded.
 
 `total_genomes` counts the analysis runs that named a genome, plus the `/api/load-genome` calls of a server that allows them.
 
@@ -498,3 +498,4 @@ Requests beyond `--max-concurrent` queue rather than fail, which is why raising 
 Use `fastvep-web`, the axum server documented here.
 
 The older `fastvep web` subcommand still works, but it is single-threaded, and it serves only `/api/status`, `/api/annotate`, and `/api/upload-gff3` (no `/api/genomes` or `/api/load-genome`).
+It lets everyone who can reach it replace the gene model, with no switch to forbid it, so it listens on `127.0.0.1` unless `--bind` names another address.
