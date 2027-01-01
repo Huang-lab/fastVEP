@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use fastvep_core::LazyContigMap;
 use fastvep_genome::{is_mitochondrial, wrap_position_for, Transcript, MT_LENGTH};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -154,6 +154,18 @@ impl IndexedTranscriptProvider {
 
     pub fn transcript_count(&self) -> usize {
         self.by_chrom.values().map(|v| v.len()).sum()
+    }
+
+    /// Those of `symbols` that no gene of the model has, in their order.
+    pub fn lacks_genes<'n>(&self, symbols: impl IntoIterator<Item = &'n str>) -> Vec<&'n str> {
+        let mut symbols: Vec<&str> = symbols.into_iter().collect();
+        let transcripts = self.by_chrom.values().flatten();
+        let mut in_model = HashSet::new();
+        if !symbols.is_empty() {
+            in_model.extend(transcripts.filter_map(|t| t.gene.symbol.as_deref()));
+        }
+        symbols.retain(|symbol| !in_model.contains(symbol));
+        symbols
     }
 
     /// The contigs that have at least one transcript, as the gene model names them.
@@ -853,6 +865,23 @@ mod tests {
             };
             assert_eq!(all(&from_file), all(&from_sorted), "{chrom}");
         }
+    }
+
+    #[test]
+    fn the_symbols_that_no_gene_has_are_named() {
+        let of_gene = |symbol: Option<&str>, chrom| {
+            let mut transcript = make_transcript(chrom, 1, 100);
+            transcript.gene.symbol = symbol.map(Into::into);
+            transcript
+        };
+        let model = IndexedTranscriptProvider::new(vec![
+            of_gene(Some("SCN1A"), "2"),
+            of_gene(Some("PAH"), "12"),
+            of_gene(None, "12"),
+        ]);
+        let asked = ["PAH", "Scn1a", "SCN1A", ""];
+        assert_eq!(model.lacks_genes(asked), ["Scn1a", ""]);
+        assert!(model.lacks_genes([]).is_empty());
     }
 
     #[test]

@@ -315,6 +315,9 @@ shrug: a file like this exists precisely to depart from the defaults, and a
 misspelling that silently returns them tells the reader nothing. This
 classifier has included three separate criteria that never fired, and each was
 invisible for want of exactly that objection.
+A gene is found by its symbol as it is spelt here, and the command line warns of
+a `[gene_overrides.<GENE>]` that no gene of the gene model is called, unless it
+reads only the regions of the VCF from a GFF3 with a tabix index.
 
 ## Choosing the BS2 prevalence threshold
 

@@ -1338,6 +1338,37 @@ fn a_file_that_names_no_sample_makes_no_trio() {
     assert!(parents_alone.stderr.contains("no proband"));
 }
 
+/// What is set for a gene is found by its symbol, and a misspelt one was a setting that did nothing in a
+/// run that said nothing.
+#[test]
+fn a_setting_for_a_gene_that_the_model_does_not_have_says_so() {
+    let vcf = trio_vcf(&[(165, "0/1", "0/0", "0/0")]);
+    let tmp = world(&[(165, RARE)], &[], &vcf);
+    let said = |settings: &str| {
+        fs::write(tmp.path().join("acmg.toml"), settings).unwrap();
+        let options = ["--acmg", "--acmg-config", "acmg.toml"];
+        let run = binary(tmp.path(), "trio.vcf", &options);
+        assert!(run.ran, "{}", run.stderr);
+        let lines = run.stderr.lines();
+        let mut about_it =
+            lines.filter(|line| line.contains("no gene of the gene model is called"));
+        let line = about_it.next().map(str::to_string);
+        assert!(about_it.next().is_none());
+        line
+    };
+    let of = |gene: &str| format!("[gene_overrides.{gene}]\nphenotype = \"highly_specific\"\n");
+    assert_eq!(said(""), None);
+    assert_eq!(said(&of("PM3TEST")), None);
+    let both = said(&(of("Pm3test") + &of("PM3TEST"))).unwrap();
+    assert!(both.contains("is called Pm3test, so what"), "{both}");
+    let many: String = (10..22).map(|n| of(&format!("G{n}"))).collect();
+    let many = said(&many).unwrap();
+    assert!(
+        many.contains("G10, G11, G12, G13, G14, G15, G16, G17, G18, G19 and 2 more, so"),
+        "{many}"
+    );
+}
+
 /// A misspelt sample was a genotype "not available" at every variant, and the run a success with
 /// nothing de novo in it.
 #[test]

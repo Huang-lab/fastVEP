@@ -1159,6 +1159,25 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
     // the classifier declines the frequency criteria for a variant on a chromosome that no loaded
     // gnomAD holds, and the run says which chromosomes of the gene model those are.
     let coverage = fastvep_annotate::SourceCoverage::of(&sa_providers);
+    if let Some(acmg) = acmg_config.as_ref().filter(|_| !region_restricted) {
+        // A gene is compared by its symbol, and a setting for a misspelt one does nothing: a
+        // phenotype of `Scn1a` leaves every variant of SCN1A as it is without one. Part of a model,
+        // which a tabix load is, does not say which genes there are.
+        let mut named: Vec<&str> = acmg.gene_overrides.keys().map(String::as_str).collect();
+        named.sort_unstable();
+        let unknown = transcript_provider.lacks_genes(named);
+        if !unknown.is_empty() {
+            const SHOWN: usize = 10;
+            let more = match unknown.len().saturating_sub(SHOWN) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            eprintln!(
+                "warning: no gene of the gene model is called {}{more}, so what [gene_overrides] of the --acmg-config file says of it is not used. Symbols are compared as they are spelt.",
+                unknown[..unknown.len().min(SHOWN)].join(", ")
+            );
+        }
+    }
     if acmg_config.is_some() {
         if let Some(shortfall) = sources.shortfall() {
             eprintln!("warning: --acmg is running on an incomplete reference stack: {shortfall}.");
