@@ -1,6 +1,6 @@
 //! `--source custom_vcf` / `custom_bed`, and `fastvep oga-build`.
 
-use super::sa_build::standard_chrom_map;
+use super::sa_build::{open_sa_input, standard_chrom_map};
 use anyhow::{Context, Result};
 use std::fs::File;
 use std::io::{self};
@@ -96,13 +96,7 @@ pub(crate) fn run_custom_vcf_build(
         is_positional: false,
     };
 
-    let file = File::open(input).with_context(|| format!("Opening input file: {}", input))?;
-    let reader: Box<dyn io::Read> = if input.ends_with(".gz") || input.ends_with(".bgz") {
-        Box::new(flate2::read::MultiGzDecoder::new(file))
-    } else {
-        Box::new(file)
-    };
-    let buf_reader = io::BufReader::new(reader);
+    let buf_reader = io::BufReader::new(open_sa_input(input, None)?);
 
     let records =
         fastvep_sa::custom::parse_custom_vcf(buf_reader, &chrom_map, &header.name, info_fields)?;
@@ -149,13 +143,7 @@ pub(crate) fn run_custom_bed_build(
         input, resolved_name
     );
 
-    let file = File::open(input).with_context(|| format!("Opening input file: {}", input))?;
-    let reader: Box<dyn io::Read> = if input.ends_with(".gz") || input.ends_with(".bgz") {
-        Box::new(flate2::read::MultiGzDecoder::new(file))
-    } else {
-        Box::new(file)
-    };
-    let buf_reader = io::BufReader::new(reader);
+    let buf_reader = io::BufReader::new(open_sa_input(input, None)?);
 
     let records = fastvep_sa::custom::parse_custom_bed(buf_reader, &chrom_map)?;
     if records.is_empty() {
@@ -223,13 +211,7 @@ pub fn run_oga_build(source: &str, input: &str, output: &str, assembly: &str) ->
 
     eprintln!("Building {} .oga from: {}", source, input);
 
-    let file = File::open(input).with_context(|| format!("Opening input file: {}", input))?;
-    let reader: Box<dyn io::Read> = if input.ends_with(".gz") || input.ends_with(".bgz") {
-        Box::new(flate2::read::MultiGzDecoder::new(file))
-    } else {
-        Box::new(file)
-    };
-    let buf_reader = io::BufReader::new(reader);
+    let buf_reader = io::BufReader::new(open_sa_input(input, None)?);
 
     let records = match source {
         "omim" => fastvep_sa::sources::omim::parse_omim_genemap(buf_reader)?,

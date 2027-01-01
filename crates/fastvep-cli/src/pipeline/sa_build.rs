@@ -1,5 +1,6 @@
 //! `fastvep sa-build` / `sa-convert`: build supplementary annotation files.
 
+use super::can_be_read_again;
 use super::custom::{
     classify_custom_input, resolve_custom_name, run_custom_bed_build, run_custom_vcf_build,
     run_oga_build,
@@ -8,7 +9,7 @@ use anyhow::{Context, Result};
 use flate2::read::MultiGzDecoder;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufWriter, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufWriter, Read};
 use std::path::Path;
 
 thread_local! {
@@ -60,6 +61,12 @@ fn extra_info_for(
             "--extra-info is supported for --source {}, not {source}. For another VCF, \
              --source custom_vcf --info-fields stores the INFO keys you name.",
             EXTRA_INFO_SOURCES.join(", ")
+        );
+    }
+    if !can_be_read_again(input) {
+        anyhow::bail!(
+            "--extra-info takes the types of its keys from the header before the build reads the \
+             file, and {input} can be read only once. Give it a file and not a pipe."
         );
     }
     let header =
@@ -157,6 +164,10 @@ pub(crate) fn refuse_empty_build(
 /// seven months old reads the same as one from this week. A release that dates itself is stamped
 /// with the date, and the server reports it.
 fn vcf_file_date(input: &str) -> Option<String> {
+    // What is read of a pipe here, the build would not have.
+    if !can_be_read_again(input) {
+        return None;
+    }
     let reader = io::BufReader::new(open_sa_input(input, None).ok()?);
     for line in reader.lines().take(5_000) {
         let line = line.ok()?;
@@ -221,31 +232,40 @@ pub(crate) fn standard_chrom_map(
 /// Detection is by the gzip magic bytes (`0x1f 0x8b`) first, falling back to the
 /// `.gz`/`.bgz` extension — mirroring `wrap_maybe_gzip_reader` on the annotate
 /// path so a bgzipped source with a non-standard name (e.g. `gnomad.sites.vcf`)
-/// still decodes instead of silently parsing to zero records. The file is
-/// seekable, so we sniff and rewind rather than chaining the peeked bytes.
+/// still decodes instead of silently parsing to zero records. The input can be a
+/// pipe (`-i <(zcat ...)`, `-i /dev/stdin`), which has no way back to its start,
+/// so what was peeked at is put in front of the rest.
 ///
 /// When `byte_counter` is supplied the raw (still-compressed) file is wrapped in
 /// a `CountingReader` *before* decompression, so progress reflects compressed
 /// bytes consumed against the on-disk file size.
-fn open_sa_input(
+pub(crate) fn open_sa_input(
     input: &str,
     byte_counter: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 ) -> Result<Box<dyn io::Read>> {
-    let mut file = File::open(input).with_context(|| format!("Opening input file: {}", input))?;
-    let mut magic = [0u8; 2];
-    let n = file.read(&mut magic)?;
-    file.seek(SeekFrom::Start(0))?;
-    let is_gzip =
-        (n == 2 && magic == [0x1f, 0x8b]) || input.ends_with(".gz") || input.ends_with(".bgz");
-
-    let raw: Box<dyn io::Read> = match byte_counter {
+    let file = File::open(input).with_context(|| format!("Opening input file: {}", input))?;
+    let mut raw: Box<dyn io::Read> = match byte_counter {
         Some(bytes) => Box::new(crate::progress::CountingReader { inner: file, bytes }),
         None => Box::new(file),
     };
+    let mut magic = Vec::with_capacity(2);
+    raw.by_ref().take(2).read_to_end(&mut magic)?;
+    let is_gzip = magic == [0x1f, 0x8b] || input.ends_with(".gz") || input.ends_with(".bgz");
+
+    let raw = io::Cursor::new(magic).chain(raw);
     if is_gzip {
         Ok(Box::new(MultiGzDecoder::new(raw)))
     } else {
-        Ok(raw)
+        Ok(Box::new(raw))
+    }
+}
+
+/// The bytes that an `sa-build` input has, for the progress of reading it, and 0 for a pipe: what it
+/// reports as its size is what it holds at the moment.
+fn input_size(input: &str) -> u64 {
+    match std::fs::metadata(input) {
+        Ok(file) if file.is_file() => file.len(),
+        _ => 0,
     }
 }
 
@@ -282,7 +302,7 @@ where
     let assembly_label = header.assembly.clone();
     let mut writer = fastvep_sa::writer::SaWriter::new(header);
 
-    let file_size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    let file_size = input_size(input);
     let byte_counter = Arc::new(AtomicU64::new(0));
     let reader = open_sa_input(input, Some(Arc::clone(&byte_counter)))?;
     let buf_reader = io::BufReader::new(reader);
@@ -344,15 +364,16 @@ fn iter_phylop_auto<'a, R: BufRead + 'a>(
     mut reader: R,
     chrom_to_idx: &'a HashMap<String, u16>,
 ) -> Box<dyn Iterator<Item = Result<fastvep_sa::common::AnnotationRecord>> + 'a> {
-    let mut peek = [0u8; 16];
-    let n = match reader.read(&mut peek) {
-        Ok(n) => n,
-        Err(e) => return Box::new(std::iter::once(Err(e).context("Peeking phyloP input"))),
-    };
-    let prefix = std::str::from_utf8(&peek[..n]).unwrap_or("");
-    let chained = std::io::Cursor::new(peek[..n].to_vec()).chain(reader);
-    let buf = io::BufReader::new(chained);
-    if prefix.trim_start().starts_with("fixedStep") {
+    // Not one `read`, which can give less than it is asked for.
+    let mut peek = Vec::with_capacity(16);
+    if let Err(e) = reader.by_ref().take(16).read_to_end(&mut peek) {
+        return Box::new(std::iter::once(Err(e).context("Peeking phyloP input")));
+    }
+    let is_wigfix = String::from_utf8_lossy(&peek)
+        .trim_start()
+        .starts_with("fixedStep");
+    let buf = io::BufReader::new(io::Cursor::new(peek).chain(reader));
+    if is_wigfix {
         Box::new(fastvep_sa::sources::scores::iter_wigfix(buf, chrom_to_idx))
     } else {
         Box::new(fastvep_sa::sources::scores::iter_score_tsv(
@@ -1331,7 +1352,7 @@ fn open_sa_reader_with_meter(
     use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
 
-    let file_size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    let file_size = input_size(input);
     let byte_counter = Arc::new(AtomicU64::new(0));
     let reader = open_sa_input(input, Some(Arc::clone(&byte_counter)))?;
     let buf_reader = io::BufReader::new(reader);
