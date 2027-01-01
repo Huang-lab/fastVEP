@@ -14,7 +14,9 @@
 
 use fastvep_annotate::AnnotationContext;
 use fastvep_classification::{AcmgConfig, Source};
-use fastvep_cli::pipeline::{run_annotate, run_sa_build, AnnotateConfig, PickFlags};
+use fastvep_cli::pipeline::{
+    run_annotate, run_sa_build, run_sa_build_v2, AnnotateConfig, PickFlags,
+};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -38,6 +40,13 @@ fn alt_at(pos: usize) -> char {
     } else {
         'A'
     }
+}
+
+/// The alternate allele that [`Fixture::with_gnomad_records_at`] gives gnomAD at a place, which is not the
+/// one that the variants of the fixture have.
+fn alt_in_gnomad_at(place: usize) -> char {
+    let other = |base: &char| *base != reference_at(place) && *base != alt_at(place);
+    "GT".chars().find(other).unwrap()
 }
 
 struct Fixture {
@@ -92,6 +101,35 @@ impl Fixture {
         run_sa_build(
             "gnomad",
             vcf.to_str().unwrap(),
+            sa.join("gnomad").to_str().unwrap(),
+            "GRCh38",
+            None,
+            &[],
+            false,
+        )
+        .unwrap();
+        self
+    }
+
+    /// A gnomAD database as `sa-build` writes it by default, with a record at each of `places` of
+    /// chromosome 1, called in 1.4 million chromosomes. Its alternate allele is not the one that the
+    /// variants of the fixture have.
+    fn with_gnomad_records_at(self, places: impl IntoIterator<Item = usize>) -> Self {
+        let sa = self.dir.path().join("sa");
+        fs::create_dir_all(&sa).unwrap();
+        let mut vcf =
+            String::from("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
+        for place in places {
+            let (reference, alternate) = (reference_at(place), alt_in_gnomad_at(place));
+            vcf.push_str(&format!(
+                "1\t{place}\t.\t{reference}\t{alternate}\t.\tPASS\tAF=1e-6;AC=1;AN=1400000;nhomalt=0\n"
+            ));
+        }
+        let input = self.dir.path().join("gnomad.vcf");
+        fs::write(&input, vcf).unwrap();
+        run_sa_build_v2(
+            "gnomad",
+            input.to_str().unwrap(),
             sa.join("gnomad").to_str().unwrap(),
             "GRCh38",
             None,
@@ -406,4 +444,194 @@ fn a_gnomad_database_that_cannot_be_read_does_not_make_a_variant_absent_from_the
         "{stderr}"
     );
     assert!(stderr.contains("gnomad.osa"), "{stderr}");
+}
+
+/// The first 200 bases of the gene, and elsewhere on the chromosome enough of the same for a database
+/// that shows where gnomAD looked.
+fn exons() -> impl Iterator<Item = usize> {
+    (1..=200).chain((0..20).flat_map(|n| 10_000 + n * 1_000..10_100 + n * 1_000))
+}
+
+/// What PM2 says of each variant, by its position: whether it was evaluated, and met.
+fn pm2_of(variants: &[Value]) -> Vec<(u64, bool, bool)> {
+    let of = |variant: &Value| {
+        let pm2 = criterion(variant, "PM2");
+        let is = |key: &str| pm2[key].as_bool().unwrap();
+        (
+            variant["start"].as_u64().unwrap(),
+            is("evaluated"),
+            is("met"),
+        )
+    };
+    variants.iter().map(of).collect()
+}
+
+/// gnomAD's exomes reach the exons and a little beyond. A variant deep in an intron has no record there
+/// whether nobody carries it or everybody, and PM2 read that as "absent from the population".
+#[test]
+fn a_variant_where_gnomad_did_not_look_is_not_called_absent_from_the_population() {
+    let fixture = Fixture::new(&[100, 210, 211, 300]).with_gnomad_records_at(exons());
+    let from_the_library = fixture.annotate_in_library(&fixture.library(true));
+    for variants in [fixture.annotate(true), from_the_library] {
+        assert_eq!(
+            pm2_of(&variants),
+            [
+                (100, true, true),
+                (210, true, true),
+                (211, false, false),
+                (300, false, false)
+            ]
+        );
+        let pm2 = criterion(&variants[3], "PM2");
+        let summary = pm2["summary"].as_str().unwrap();
+        let reason = "none nearby that shows that gnomAD looked at this place in 2000 chromosomes";
+        assert!(summary.contains(reason), "{pm2}");
+        assert_eq!(pm2["details"]["gnomad_survey"], "not_shown", "{pm2}");
+        let looked = criterion(&variants[0], "PM2");
+        assert_eq!(looked["details"]["gnomad_survey"], "looked", "{looked}");
+    }
+}
+
+/// The two alleles of a record are in two places: one is a deletion that reaches the exon, and the other an
+/// SNV deep in the intron that is written with the bases of the deletion. It was absent from gnomAD, since
+/// gnomAD looked at the exon, and alone in its record it was not. Nor does a record of the one say anything
+/// of the other.
+#[test]
+fn an_allele_is_looked_for_where_it_is_and_not_where_its_record_is() {
+    let bases = |from: usize, to: usize| (from..=to).map(reference_at).collect::<String>();
+    let snv = |at: usize| (bases(at, at), alt_at(at).to_string());
+    // as the record of a deletion of 190-320 has an SNV within it
+    let (first, whole) = (bases(189, 189), bases(189, 320));
+    let padded = |at: usize| bases(189, at - 1) + &snv(at).1 + &bases(at + 1, 320);
+    let record = |pos: usize, (reference, alternate): &(String, String)| {
+        format!("1\t{pos}\t.\t{reference}\t{alternate}\t.\tPASS\t.\n")
+    };
+    let beside = |at: usize| (whole.clone(), format!("{first},{}", padded(at)));
+    let in_gnomad = bases(189, 194) + &alt_in_gnomad_at(195).to_string() + &bases(196, 320);
+    let fixture = Fixture::new(&[]).with_gnomad_records_at(exons());
+    let vcf = fs::read_to_string(fixture.path("in.vcf")).unwrap()
+        + &record(189, &(whole.clone(), first.clone()))
+        + &record(189, &beside(195))
+        + &record(189, &beside(300))
+        + &record(
+            189,
+            &(whole.clone(), format!("{in_gnomad},{}", padded(300))),
+        )
+        + &record(195, &snv(195))
+        + &record(300, &snv(300));
+    fs::write(fixture.path("in.vcf"), vcf).unwrap();
+
+    let from_the_library = fixture.annotate_in_library(&fixture.library(true));
+    for variants in [fixture.annotate(true), from_the_library] {
+        // by allele, and whether PM2 was evaluated for it
+        let evaluated = |variant: &Value| {
+            let rows = variant["transcript_consequences"].as_array().unwrap();
+            let pm2_of = |row: &Value| {
+                let criteria = row["acmg"]["criteria"].as_array().unwrap();
+                let is_it = |c: &&Value| c["code"].as_str().unwrap().starts_with("PM2");
+                let pm2 = criteria.iter().find(is_it).unwrap();
+                assert_eq!(pm2["evaluated"], pm2["met"], "{pm2}");
+                let deletion = row["variant_allele"] == "-";
+                (deletion, pm2["met"].as_bool().unwrap())
+            };
+            rows.iter().map(pm2_of).collect::<Vec<_>>()
+        };
+        let all: Vec<_> = variants.iter().map(evaluated).collect();
+        assert_eq!(all.len(), 6);
+        assert_eq!(all[0], [(true, true)]);
+        assert_eq!(all[1], [(true, true), (false, true)]);
+        assert_eq!(all[2], [(true, true), (false, false)]);
+        assert_eq!(all[3], [(false, true), (false, false)]);
+        assert_eq!(all[4], [(false, true)]);
+        assert_eq!(all[5], [(false, false)]);
+    }
+}
+
+/// The databases find `chr1` by `1` and not by `Chr1`, which was the same name to what said which
+/// chromosomes they hold: no variant of such a VCF had a record, and all were absent from gnomAD.
+#[test]
+fn a_chromosome_that_gnomad_has_by_another_name_is_not_one_without_records() {
+    for (name, covered) in [("chr1", true), ("Chr1", false), ("CHR1", false)] {
+        let fixture = Fixture::new(&[100]).with_gnomad_records_at(exons());
+        for file in ["in.vcf", "genes.gff3"] {
+            let text = fs::read_to_string(fixture.path(file)).unwrap();
+            let renamed = text.replace("\n1\t", &format!("\n{name}\t"));
+            fs::write(fixture.path(file), renamed).unwrap();
+        }
+        let fasta = fs::read_to_string(fixture.path("genome.fa")).unwrap();
+        fs::write(
+            fixture.path("genome.fa"),
+            fasta.replace(">1", &format!(">{name}")),
+        )
+        .unwrap();
+        let sa = fixture.path("sa");
+        let (output, variants) = run_binary(&fixture, &["--acmg", "--sa-dir", &sa]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(pm2_of(&variants), [(100, covered, covered)], "{name}");
+        let warned = stderr.contains("hold nothing of chromosomes 1,");
+        assert_eq!(warned, !covered, "{name}: {stderr}");
+        let lacks = fixture.library(true).gnomad_lacks();
+        assert_eq!(lacks.is_empty(), covered, "{name}: {lacks:?}");
+    }
+}
+
+/// A run says for how many variants it was so, and a setting reads each of them as absent.
+#[test]
+fn a_run_says_how_many_variants_gnomad_did_not_look_at() {
+    let fixture = Fixture::new(&[100, 210, 211, 300]).with_gnomad_records_at(exons());
+    let sa = fixture.path("sa");
+    let run = |settings: &str| {
+        let toml = fixture.path("acmg.toml");
+        fs::write(&toml, settings).unwrap();
+        let options = ["--acmg", "--sa-dir", &sa, "--acmg-config", &toml];
+        let (output, variants) = run_binary(&fixture, &options);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        let notes: Vec<String> = stderr
+            .lines()
+            .filter(|line| line.starts_with("note: ") && line.contains("PM2"))
+            .map(String::from)
+            .collect();
+        (pm2_of(&variants), notes)
+    };
+    let met = |variants: &[(u64, bool, bool)]| variants.iter().filter(|(.., met)| *met).count();
+
+    let (variants, notes) = run("");
+    assert_eq!(met(&variants), 2);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("note: 2 variant(s) have no gnomAD record and none nearby"),
+        "{notes:?}"
+    );
+    // 210 is ten bases from the last record
+    let (variants, _) = run("pm2_absence_flank = 9");
+    assert_eq!(met(&variants), 1);
+    let (variants, notes) = run("pm2_absence_flank = 0");
+    assert_eq!(met(&variants), 4);
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// A database that was cut to the places of some variants has nothing around a new one, and a database
+/// of a few records neither. Its word is taken, as it was, and the run says so.
+#[test]
+fn a_gnomad_that_cannot_show_where_it_looked_is_taken_at_its_word() {
+    let places = (0..1_500).map(|n| 10_000 + n * 1_000);
+    for fixture in [
+        Fixture::new(&[100, 300]).with_gnomad_records_at(places),
+        Fixture::new(&[100, 300]).with_gnomad_records_at(1..=200),
+    ] {
+        let variants = fixture.annotate(true);
+        assert_eq!(pm2_of(&variants), [(100, true, true), (300, true, true)]);
+        // each of them says what it rests on
+        let pm2 = criterion(&variants[0], "PM2");
+        assert_eq!(pm2["details"]["gnomad_survey"], "cannot_say", "{pm2}");
+        let sa = fixture.path("sa");
+        let (output, _) = run_binary(&fixture, &["--acmg", "--sa-dir", &sa]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("note: 2 variant(s) have no record in a gnomAD database that cannot"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("none nearby that shows"), "{stderr}");
+    }
 }

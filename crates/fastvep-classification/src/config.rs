@@ -298,6 +298,18 @@ pub struct AcmgConfig {
     /// that coverage.
     #[serde(default = "default_true")]
     pub pm2_absent_when_no_record: bool,
+    /// How far from a variant gnomAD's records can be, in bases, for its missing record to mean
+    /// that nobody in gnomAD carries it. Default `50`.
+    ///
+    /// gnomAD has no record either of a variant in a place that it did not look at, which for the
+    /// exomes is most of the genome. So PM2 reads a missing record as absence if the variant has a
+    /// record on each side within this distance that was called in
+    /// [`Self::min_an_for_frequency_criteria`] chromosomes, or one within ten bases that was called in
+    /// most of them (`fastvep-sa`'s `survey` has the measurements). A database whose records do not
+    /// show where gnomAD looked, because it was cut to the places of some variants, is taken at its
+    /// word. `0` takes every database at its word.
+    #[serde(default = "default_pm2_absence_flank")]
+    pub pm2_absence_flank: u64,
     /// Minimum allele count (AC) required to fire BS2 on a dominant gene from
     /// gnomAD observations alone. Singleton / doubleton observations of a
     /// novel allele in a 100K-cohort are not sufficient evidence that the
@@ -908,6 +920,7 @@ impl Default for AcmgConfig {
             pm1_hotspot_min_pathogenic: 3,
             pm2_downgrade_to_supporting: true,
             pm2_absent_when_no_record: true,
+            pm2_absence_flank: default_pm2_absence_flank(),
             bs2_ad_min_ac: 5,
             bs2_ad_prevalence_threshold: 3e-4,
             bs2_ar_min_hom: 2,
@@ -1275,6 +1288,9 @@ fn default_pm1_window() -> u64 {
 }
 fn default_pm1_threshold() -> u32 {
     3
+}
+fn default_pm2_absence_flank() -> u64 {
+    50
 }
 fn default_true() -> bool {
     true

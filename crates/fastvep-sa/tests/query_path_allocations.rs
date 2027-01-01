@@ -12,7 +12,7 @@
 //! runs, and a count of the whole process took those into the window, which failed a test of this
 //! kind on a CI runner.
 
-use fastvep_cache::annotation::AnnotationProvider;
+use fastvep_cache::annotation::{AnnotationProvider, Reach};
 use fastvep_sa::common::AnnotationRecord;
 use fastvep_sa::fields::{Field, FieldType};
 use fastvep_sa::index::IndexHeader;
@@ -227,4 +227,41 @@ fn resolving_a_chromosome_allocates_nothing_on_any_reader() {
              canonical name; resolving a spelling must be free"
         );
     }
+}
+
+/// The classifier asks this for every variant that gnomAD has no record of, which in a genome is most
+/// of them.
+#[test]
+fn asking_whether_a_place_was_looked_at_allocates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gnomad.osa2");
+    let mut fields = one_int_field();
+    fields[0].alias = "allAn".into();
+    let records: Vec<Osa2Record> = (0..2_000)
+        .map(|i| Osa2Record {
+            chrom: "chr1".into(),
+            position: 10_000 + i * 2,
+            ref_allele: b"A".to_vec(),
+            alt_allele: b"G".to_vec(),
+            values: vec![100_000],
+            json_blob: None,
+        })
+        .collect();
+    Osa2Writer::new(v2_metadata(), fields)
+        .write_all(std::fs::File::create(&path).unwrap(), &records)
+        .unwrap();
+    let reader = Osa2Reader::open(&path).unwrap();
+    let reach = Reach {
+        called: 2_000,
+        flank: 50,
+    };
+    let surveyed = |place| reader.surveyed("1", place, place, reach).unwrap();
+    assert_eq!(surveyed(11_001), Some(true));
+    let allocs = allocations_during(|| {
+        for _ in 0..1_000 {
+            assert_eq!(surveyed(11_001), Some(true));
+            assert_eq!(surveyed(50_000), Some(false));
+        }
+    });
+    assert_eq!(allocs, 0, "2000 questions allocated {allocs} times");
 }

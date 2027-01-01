@@ -165,7 +165,12 @@ impl Trio {
                 let companion = clinvar.as_ref().map(|clinvar| {
                     let of_the_gene = rows.iter().filter(|(symbol, ..)| *symbol == gene);
                     // the databases answer for the allele, whatever the row
-                    let (gnomad, sources) = gnomad_record(&rows[0].2.supplementary, sources);
+                    let (gnomad, mut sources) = gnomad_record(&rows[0].2.supplementary, sources);
+                    if gnomad.is_none() {
+                        let query = AlleleQuery::new(vf, alt, annotator.sequence);
+                        let config = classifier.config;
+                        sources = coverage.sources_without_a_record(sources, &query, config);
+                    }
                     Companion {
                         allele: allele.clone(),
                         descriptions: of_the_gene

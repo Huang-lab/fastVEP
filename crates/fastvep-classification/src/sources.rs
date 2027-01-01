@@ -198,6 +198,25 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
+/// What the records that gnomAD has around a variant show of its place, where it has none of the
+/// variant itself.
+///
+/// gnomAD publishes what somebody carries. It has no record of a variant that nobody in it carries,
+/// which is what PM2 is about, and none of any variant in a place that it never looked at: its exomes
+/// hold the exons and what is beside them, and of a variant deep in an intron they say "no record"
+/// whether everybody carries it or nobody does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Survey {
+    /// It looked there.
+    Looked,
+    /// They do not show that it did. It did not, or the database holds a part of its records and not
+    /// those of this place.
+    NotShown,
+    /// They do not show where it looked, here or anywhere: the database holds single places, or a few.
+    CannotSay,
+}
+
 /// Which sources of the reference stack a run has open.
 ///
 /// `Default` is "none": the safe reading of a value nobody filled in is that nothing was
@@ -211,6 +230,9 @@ pub struct LoadedSources {
     /// Sources that are loaded and whose lookup failed for the variant that this copy is for: see
     /// [`LoadedSources::without_answer`].
     unread: u16,
+    /// What gnomAD's records around the variant that this copy is for show: see
+    /// [`LoadedSources::with_gnomad_survey`].
+    gnomad_survey: Option<Survey>,
 }
 
 impl LoadedSources {
@@ -273,6 +295,20 @@ impl LoadedSources {
         self.unread & (1 << source as u16) == 0
     }
 
+    /// These sources, for a variant that gnomAD has no record of, with what its records around the
+    /// variant show.
+    pub fn with_gnomad_survey(mut self, survey: Survey) -> Self {
+        self.gnomad_survey = Some(survey);
+        self
+    }
+
+    /// What gnomAD's records around the variant show, or `None` where nobody asked: gnomAD has a record
+    /// of the variant or none of its chromosome, or the configuration takes every missing one for
+    /// absence.
+    pub fn gnomad_survey(self) -> Option<Survey> {
+        self.gnomad_survey
+    }
+
     /// The sources of the stack that are not loaded, in the order of [`REFERENCE_STACK`].
     pub fn missing(self) -> impl Iterator<Item = &'static SourceInfo> {
         REFERENCE_STACK.iter().filter(move |s| !self.has(s.source))
@@ -328,6 +364,20 @@ mod tests {
         assert!(for_a_variant.covers_variant(Source::Clinvar));
         // The marking belongs to the copy.
         assert!(loaded.covers_variant(Source::Gnomad));
+    }
+
+    #[test]
+    fn what_gnomad_shows_of_one_variants_place_is_of_that_variant() {
+        let loaded = LoadedSources::all();
+        assert_eq!(loaded.gnomad_survey(), None);
+        let for_a_variant = loaded.with_gnomad_survey(Survey::NotShown);
+        assert_eq!(for_a_variant.gnomad_survey(), Some(Survey::NotShown));
+        // It is loaded, holds the chromosome and answered, and the run has the stack it had.
+        assert!(for_a_variant.has(Source::Gnomad));
+        assert!(for_a_variant.covers_variant(Source::Gnomad));
+        assert!(for_a_variant.answered(Source::Gnomad));
+        assert_eq!(for_a_variant.shortfall(), None);
+        assert_eq!(loaded.gnomad_survey(), None);
     }
 
     /// A lookup that failed is neither "no record" nor "not loaded": the four criteria that read the

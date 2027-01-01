@@ -10,7 +10,7 @@ pub mod variant_class;
 
 pub use annotation_types::GeneAnnotation;
 pub use chrom::{
-    chrom_alias_map, chrom_alias_map_of, chrom_aliases, chromosome_of_accession,
+    by_contig, chrom_alias_map, chrom_alias_map_of, chrom_aliases, chromosome_of_accession,
     looks_like_refseq_accession, refseq_primary_accessions, resolve_contig, same_contig,
     ucsc_contig_accession, ChromSynonyms, LazyContigMap,
 };

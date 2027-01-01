@@ -103,11 +103,15 @@ pm2_ad_af_threshold = 0.00004  # PM2: AD/unknown — "extremely rare", not stric
 pm2_ar_af_threshold = 0.00007  # PM2: recessive-only - AF ≤ 0.00007 (0.007%); equals the Hearing Loss VCEP's threshold, swept for the manuscript: flat
 pm2_af_threshold = 0.0001      # Legacy single-threshold field, retained for back-compat
                                # with pre-PR4 configs; not consulted in the default path.
-pm2_absent_when_no_record = true  # PM2: a variant with no gnomAD record is read as absent (unless ClinVar's own
-                               # population frequencies say it is not extremely rare). Coverage is not read, so
-                               # this includes sites that gnomAD could not see; false leaves PM2 not evaluated
-                               # wherever there is no record. A run with no gnomAD database loaded at all never
-                               # reads a missing record as absence, whatever this says. See limitation 30.
+pm2_absent_when_no_record = true  # PM2: a variant with no gnomAD record is read as absent, unless ClinVar's own
+                               # population frequencies say it is not extremely rare or gnomAD did not look at
+                               # its place (the next setting). false leaves PM2 not evaluated wherever there is
+                               # no record. A run with no gnomAD database loaded at all never reads a missing
+                               # record as absence, whatever this says. See "Missing sources".
+pm2_absence_flank = 50         # PM2: gnomAD looked at a place if it has a record on each side within this many
+                               # bases that was called in min_an_for_frequency_criteria chromosomes, or one within
+                               # 10 bases that was called in most of them. 0 takes every missing record for absence.
+                               # See "Missing sources".
 
 # ── REVEL thresholds (ClinGen SVI calibrated, Pejaver 2022) ──
 pp3_revel_supporting = 0.644   # PP3 Supporting
@@ -944,19 +948,38 @@ The output files are not changed by it, so a script that discards stderr does no
 A criterion that reads a source that is not loaded reports `evaluated: false`.
 PM2 used to be the exception: it read a variant with no gnomAD record as absent from controls whether or not a gnomAD database was loaded, so a run without one met PM2 for every variant it classified.
 It now declines when no gnomAD database is loaded, whatever `pm2_absent_when_no_record` says, and so do BA1, BS1 and BS2.
-That setting is about a database that is loaded and holds no record of the variant (limitation 30), which is a different statement.
+That setting is about a database that is loaded and holds no record of the variant, which is a different statement.
 
 A source can also be loaded and hold only some of the genome, and for gnomAD that is the same mistake.
 A database built for some chromosomes (one shard of a per-chromosome build, a region-restricted build, a chromosome that failed to build and was not noticed) opens without complaint and says "no record" for every variant of the others, which PM2 reads as absence from the population.
 A deployment script of this project once built a gnomAD of chromosome X alone.
-The classifier is told, for each variant, whether the gnomAD databases that are loaded hold its chromosome, and declines PM2, BA1, BS1 and BS2 for a variant on one that they do not (`holds no record of chromosome 1`), whatever the genome; chromosomes are compared without their `chr` prefix, and the shards of one source count as the union of what they hold.
+The classifier is told, for each variant, whether the gnomAD databases that are loaded hold its chromosome, and declines PM2, BA1, BS1 and BS2 for a variant on one that they do not (`holds no record of chromosome 1`), whatever the genome.
+The chromosome is looked for by the names that a database finds it by, which are `chr1`, `1` and its RefSeq accession and not `Chr1`, and the shards of one source count as the union of what they hold.
 The command line says which chromosomes of the gene model the loaded gnomAD lacks (`warning: --acmg: the gnomAD databases that are loaded hold nothing of chromosomes ...`), and the web server counts a gnomAD that lacks a chromosome of the gene model's autosomes or X as missing, so the genome is not classified until it is built (Y and the mitochondrial genome are left out of that, because the gnomAD of GRCh37 has no Y: a variant there is declined one by one).
 A database that cannot say which chromosomes it holds is read as holding all of them.
 
 The third case is a gnomAD file that is damaged where the variant is.
 The lookup fails, the variant has no gnomAD record, and PM2, PM3, BA1, BS1 and BS2 are not evaluated for it (`a gnomAD database could not be read for this variant`).
+So it is for a variant without a record beside a damaged part, where the records that can be read do not show what the next paragraphs ask of them.
 BP3 does the same when the repeat track cannot be read.
 For the other seven sources, a variant whose lookup failed is classified as it is when the source is not loaded.
+
+The fourth case is a gnomAD that is loaded and intact, and did not look where the variant is.
+gnomAD publishes the variants that somebody carries, so it has no record of a variant that none of its participants has, and none either of a variant in a place that it did not sequence, which for the exomes is most of the genome.
+PM2 tells the two apart by the records beside the variant.
+It reads a missing record as absence if the variant has a record on each side within `pm2_absence_flank` bases (50) that was called in at least `min_an_for_frequency_criteria` chromosomes (2,000), or one within 10 bases that was called in at least 70% of what is usual for its chromosome in that database, the number that nine records in ten do not exceed.
+The second is for the edge of a database that was cut to regions, where no record follows although gnomAD looked there.
+At the edge of gnomAD's own coverage no record follows either, and the last ones were called in fewer chromosomes.
+The place of a variant is that of the bases its allele changes, whatever its VCF record spans for another allele.
+Elsewhere PM2 is not evaluated (`no gnomAD record, and the database has none nearby that shows that gnomAD looked at this place`), and neither is PM3, which asks for the same rarity.
+ClinVar's own population frequencies are read first, because a variant that they show to be common is not rare wherever it lies.
+
+Not every database can show where gnomAD looked.
+One that was cut to the places of somebody's variants has no records beside them, one of a few records shows little, and a v1 `.osa` keeps its allele numbers inside the text of each record.
+fastVEP tells these by their format and by how their records lie, and takes them at their word, which is that a missing record is absence.
+PM2 says for each variant without a record which of the three it was, in its summary and in `details.gnomad_survey`: `looked`, `not_shown` or `cannot_say`.
+The command line says at the end of a run how many variants were of the last two kinds.
+[ACMG_SETUP.md](ACMG_SETUP.md#gnomad-sites-allele-level) says how to cut a database that can show it, and limitation 30 how often the rule is wrong.
 
 `fastvep-web` goes further than a warning, because the people who read its answers are not the ones who built its databases: it refuses to classify a genome that lacks any of the nine sources, and `GET /api/status` and `GET /api/genomes` say which genomes can be classified.
 The nine sources are named once, in `crates/fastvep-classification/src/sources.rs` (`REFERENCE_STACK`), with the criteria that read each of them and what a classification loses without it.
@@ -1034,7 +1057,7 @@ The gene-disease validity gate degrades the other way round, and deliberately: w
 | **PS3** | Strong | Functional studies show damaging. Read from `--functional-evidence`; suppresses PP3/BP4/BP7 for that variant (SVI ranks experimental evidence above prediction) | Curated TSV | Yes (with file) |
 | **PS4** | Strong | Prevalence in affected >> controls | Case-control statistics (NotEvaluated by default; ClinVar review-stars proxy is invalid per SVI, opt in via `use_clinvar_stars_as_ps4_proxy`) | No (Partial in proxy mode) |
 | **PM1** | Moderate | Mutational hotspot / critical domain **without benign variation** - both halves of Richards 2015's wording are tested, so a window that also holds benign ClinVar missense does not count. NotEvaluated where the gene has no established gene-disease relationship: a cluster of assertions in an uncurated gene is not evidence of a critical region | ClinVar protein density (both directions) + ClinGen GDV | Yes (with .oga) |
-| **PM2** | Supporting* | Absent/rare in population databases - inheritance-aware: AD/unknown fires at AF ≤ 0.00004 (published VCEP practice and a sweep; see "Choosing the PM2 threshold for dominant genes"), recessive-only at AF ≤ 0.00007 (equal to the Hearing Loss VCEP's recessive threshold, swept for the ACMG manuscript and flat; SVI v1.0 lowers PM2 to Supporting and gives no frequency). NotEvaluated wherever BA1/BS1/BS2 are: absence is only evidence when the database could have seen the variant | gnomAD AF + QC flags + inheritance (ClinGen's curated mode, or the words of an OMIM phenotype) | Yes |
+| **PM2** | Supporting* | Absent/rare in population databases - inheritance-aware: AD/unknown fires at AF ≤ 0.00004 (published VCEP practice and a sweep; see "Choosing the PM2 threshold for dominant genes"), recessive-only at AF ≤ 0.00007 (equal to the Hearing Loss VCEP's recessive threshold, swept for the ACMG manuscript and flat; SVI v1.0 lowers PM2 to Supporting and gives no frequency). NotEvaluated wherever BA1/BS1/BS2 are, and for a variant without a record where those beside it do not show that gnomAD looked ([Missing sources](#missing-sources)): absence is only evidence when the database could have seen the variant | gnomAD AF + QC flags + the records beside the variant + inheritance (ClinGen's curated mode, or the words of an OMIM phenotype) | Yes |
 | **PM3** | Supporting, Moderate* | In trans with pathogenic (recessive); points-based per SVI v1.0 Table 1 (in-trans/P or LP=1.0pt, unphased/P=0.5pt, unphased/LP=0.25pt, hom=0.5pt or 1.0pt if `pm3_non_consanguineous`), given once for the one proband of a run; both alleles must meet the PM2 rarity threshold | VCF genotypes + ClinVar + gnomAD | Yes (with a proband) |
 | **PM4** | Moderate | Protein length change (in-frame/stop-loss). Not applied where HGVS places the change wholly inside an intron beyond ±2: no exon base is edited, so the protein is unchanged | Consequence type + HGVS placement | Yes |
 | **PM5** | Moderate | Different pathogenic missense at same residue | ClinVar protein index | Yes (with .oga) |
@@ -1167,7 +1190,7 @@ An X-linked recessive disease is not one: a boy has one X, whose genotype is wri
 The ClinGen SVI recommendation (v1.0, "Allele Frequency") makes PM3 "contingent on the allele frequency of the variant being assessed and the variant presumably on the other allele both being sufficiently rare (meets PM2 threshold)", to avoid applying it to "high frequency variants that are likely to occur in trans with P/LP variants based on frequency".
 So the variant has to pass the test PM2 applies, the same function with the same thresholds (4e-5 or 7e-5 by gene inheritance, or a per-gene `pm2_af_threshold`), and a companion scores only if it passes the same test.
 A common allele is homozygous in a recessive gene because it is common, so a homozygous proband at an allele frequency of 0.3 is no evidence, and earns `BA1` and no `PM3`.
-Where PM2 itself cannot be assessed (gnomAD rejected the site, the record has no frequency, or no gnomAD database is loaded) PM3 is reported as not evaluated.
+Where PM2 itself cannot be assessed (gnomAD rejected the site or did not look at it, the record has no frequency, or no gnomAD database is loaded) PM3 is reported as not evaluated.
 A companion in that state is not counted, and PM3 is reported as not evaluated if it rests on that one.
 A companion left out for its frequency is named in `details.breakdown` (`skipped(c.1521_1523del): too frequent (does not meet PM2)`), and the variant's own test is in `details.pm2_rarity`.
 A gene with an AD and an AR disease is read as the cautious reading for PM2's threshold (the AD one), and PM3's frequency test follows it in the call for the gene as a whole; the entry for the recessive disease in `per_disorder` applies the recessive threshold, to the variant and to its companion.
@@ -1666,15 +1689,19 @@ Output (JSON / VCF CSQ / TSV)
     BA1 alone is Benign, so the doubling changes a call only beside BS1 without BA1: 1,301 variants (443 on the X chromosome), all called Benign, of which 1,298 are ClinVar benign-side variants and 3 are ClinVar VUS variants, and none is a ClinVar pathogenic-side variant.
     It was left as it was because the benchmark shows no harm from it, and setting the arm aside would only lower the call of variants that ClinVar also calls benign-side; an X-linked gene with a pathogenic variant at such a frequency would be the case that decides it (`manuscript/acmg`, Section 3.8).
 
-30. **PM2 reads a variant with no gnomAD record as absent, whether or not gnomAD could have seen the site.**
-    The classifier reads no coverage: a database holds the records of the variants that gnomAD called, and a variant that is not among them has no record and no allele number to say whether its site was covered.
-    A run with no gnomAD database loaded at all is not this case: PM2 is not evaluated for it, because no variant has a record there to be missing.
-    Nor is an allele that its VCF record writes with bases that it does not change, because another allele of the record is longer: it is looked up by the change alone ([SUPPLEMENTARY_ANNOTATIONS.md](SUPPLEMENTARY_ANNOTATIONS.md#how-an-allele-is-looked-up)).
-    With `pm2_absent_when_no_record = true`, the default, PM2 is met for such a variant unless ClinVar's own population frequencies show that it is not extremely rare, and that includes sites that the exomes do not cover.
-    The reviewer of the benchmark gave a site covered in under half of gnomAD's exomes (PRODH) as a reason for one of the PVS1 calls on a ClinVar benign-side variant.
-    Setting it to `false` leaves PM2 not evaluated wherever there is no record, which on the benchmark costs 0.22 points of agreement and 2.9 points of pathogenic-side recall (`manuscript/acmg`, Section 3.4 and Figure 3A).
-    The joint release does not change the rule: a variant that is in neither callset is still read as absent, and nothing says whether its site was covered.
-    A PM2 that asked for coverage would need gnomAD's coverage tracks as a source, which is not built (`manuscript/acmg`, Section 4.4).
+30. **Whether gnomAD looked at the place of a variant that it has no record of is inferred from the records beside it, and the inference can be wrong.**
+    A database holds the records of the variants that gnomAD saw, and a place where it saw none has no record and no allele number ([Missing sources](#missing-sources) has the rule).
+    gnomAD also publishes the allele number of every place that its v4.1 exomes called, and [`23_missing_gnomad_records.py`](../analysis/acmg_benchmark/scripts/23_missing_gnomad_records.py) measures the rule against it.
+    Of the 136,072 records of the benchmark that the exomes have no record of, mitochondrial ones aside, 6,589 lie where fewer than 2,000 chromosomes were called.
+    PM2 is met for one of these, where it is for 753 when every missing record is read as absence, and one record at a place that was called loses it.
+    In a whole genome nearly every variant that the exomes have no record of lies where they did not look: 3,716,220 of 3,716,343 in GIAB's Ashkenazi trio, of its records with one alternate allele.
+    PM2 is met for 446 of these 3,716,220, where it is for 3,705,381 without the rule, and 6 of the other 123 lose it.
+    2,000 chromosomes, the number that BA1 and BS1 ask of a record, is a low bar: the PRODH site that the reviewer of the benchmark named for its low coverage was called in 26,422 of at most 1,461,894 chromosomes, and it counts as looked at.
+    Against the benchmark's gnomAD, the whole of the v4.1 exomes, the rule withholds PM2 from 753 of the 673,278 variants (178 of ClinVar's pathogenic side, 352 of its benign side and 223 VUS).
+    Three calls change, each from Pathogenic to Likely pathogenic, so that 431,724 agree exactly where 431,727 do without it, and 534,335 agree in direction either way, with the same 27 reference-discordant benign calls and 24 pathogenic ones.
+    The other numbers of this document and those of `manuscript/acmg` were measured without the rule.
+    `pm2_absence_flank = 0` turns it off, and `pm2_absent_when_no_record = false` leaves PM2 not evaluated wherever there is no record, which on the benchmark costs 0.22 points of agreement and 2.9 points of pathogenic-side recall (`manuscript/acmg`, Section 3.4 and Figure 3A).
+    An allele that its VCF record writes with bases that it does not change, because another allele of the record is longer, is looked up by the change alone ([SUPPLEMENTARY_ANNOTATIONS.md](SUPPLEMENTARY_ANNOTATIONS.md#how-an-allele-is-looked-up)).
 
 ## The frequency dead zone between PM2 and BS1
 

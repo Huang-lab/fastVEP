@@ -167,12 +167,20 @@ For a panel or exome workflow that is a few hundred megabytes instead of a few h
 ```bash
 # Region-restricted (recommended). targets.bed is your capture target, panel,
 # or the merged regions of the VCFs you plan to annotate.
+# Pad each region by 100 bases, and merge the ones that then overlap ("Pad the regions", below).
+sort -k1,1 -k2,2n targets.bed | awk -v OFS='\t' '
+  $2 !~ /^[0-9]+$/ { next }          # header lines
+  { from = ($2 > 100 ? $2 - 100 : 0); to = $3 + 100 }
+  $1 == chrom && from <= end { if (to > end) end = to; next }
+  { if (chrom != "") print chrom, start, end; chrom = $1; start = from; end = to }
+  END { if (chrom != "") print chrom, start, end }' > padded.bed
+
 BASE=https://storage.googleapis.com/gcp-public-data--gnomad/release/4.1/vcf/exomes/gnomad.exomes.v4.1.sites
 for chr in {1..22} X Y; do
   url="${BASE}.chr${chr}.vcf.bgz"
   tabix -h "$url" "chr${chr}:1-1000" 2>/dev/null | grep '^#' > gnomad_chr${chr}.vcf
   # gnomAD is chr-prefixed; accept a BED written either way and normalise.
-  awk -v c="chr${chr}" -v n="${chr}" '$1==c || $1==n {print c":"$2+1"-"$3}' targets.bed \
+  awk -v c="chr${chr}" -v n="${chr}" '$1==c || $1==n {print c":"$2+1"-"$3}' padded.bed \
     | xargs -n 200 tabix "$url" >> gnomad_chr${chr}.vcf
   bgzip -f gnomad_chr${chr}.vcf
   fastvep sa-build --source gnomad -i gnomad_chr${chr}.vcf.gz \
@@ -182,6 +190,16 @@ done
 ```
 
 To build whole-genome coverage instead, download each `.vcf.bgz` in full and run the same `sa-build` on it.
+
+**Pad the regions, so that PM2 can tell a variant that nobody carries from a place that gnomAD did not look at.**
+gnomAD has no record of either, and PM2 tells them apart by the records beside the variant ([ACMG.md](ACMG.md#missing-sources)): it reads a missing record as absence if gnomAD has one on each side within 50 bases, or a well covered one within 10.
+A database that was cut to regions holds those records only if the regions do, so it serves the VCFs whose variants lie in them.
+For another VCF, cut another one or build the whole: a variant outside of the regions has no record nearby, and PM2 is not evaluated for it whether gnomAD looked there or not.
+One that was cut to the places of your variants, without padding, holds single places: it cannot show where gnomAD looked, fastVEP takes its word that a missing record is absence, and the run says so at its end.
+Regions that overlap have to be merged, because their records come twice and out of order, and `sa-build` stops at a file that returns to a stretch it has finished.
+
+The exomes release cannot say that a variant deep in an intron or between genes is absent from the population, because it did not look there, and PM2 is not evaluated for it.
+For a genome, build the joint release, below.
 
 Every `.osa`/`.osa2` in `--sa-dir` is loaded, and the JSON key comes from the source type rather than the filename, so `gnomad_chr1` and `gnomad_chr2` both register under `gnomad`.
 Per-chromosome files are the easier shape: they make the build resumable and let you add a chromosome later.
@@ -204,7 +222,7 @@ The benchmark of the manuscript still reads the exomes, because every other numb
 Three things about the joint release differ from the exomes and genomes releases, and the first is why the script below exists:
 
 - A joint record carries about 11 KB of INFO (every group by sex, for three callsets), so 200 of the benchmark's regions on chr22 come to 5.1 GB uncompressed.
-  `analysis/acmg_benchmark/scripts/sa_sources/build_gnomad_release_per_chrom.sh joint` extracts the regions your BED names and keeps only the INFO keys the builder reads, about 3% of that; name chromosomes after `joint` to build only those, and `JOBS=8` runs eight at a time (the default is four).
+  `analysis/acmg_benchmark/scripts/sa_sources/build_gnomad_release_per_chrom.sh joint` extracts the regions of the BED that `REGIONS` names (give it `padded.bed`, above) and keeps only the INFO keys the builder reads, about 3% of that; name chromosomes after `joint` to build only those, and `JOBS=8` runs eight at a time (the default is four).
   The 24,350 regions of the benchmark took about 6 hours on one machine, limited by the network and not by the script (19 chromosomes took 4 hours 46 minutes at about 10 MB/s), and the 24 databases total 610 MB, against 369 MB for the exomes.
   The script retries a batch that fails and builds nothing for a chromosome with a batch that still fails, because a hole in a frequency database reads as "absent from gnomAD", and a stopped run resumes after the last batch that finished.
 - **The joint release declares no `lcr`, `segdup` or `non_par` flag** (in the headers read on 4 November 2026).
@@ -431,7 +449,7 @@ BP3 carries the distinction instead.
 
 When something reads zero, the three usual causes are:
 
-1. **Contig naming.** `chr1` in one file and `1` in the other. This is the most common one by a distance.
+1. **Contig naming.** `chr1`, `1` and the RefSeq accession are one chromosome to fastVEP, and another spelling (`Chr1`) is not.
 2. **Assembly.** A GRCh37 source against GRCh38 input produces no matches and no error.
 3. **An empty build.** Check the source file, not the database.
 

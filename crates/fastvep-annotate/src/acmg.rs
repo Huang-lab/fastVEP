@@ -30,16 +30,25 @@ pub struct Classifier<'a> {
     pub sources: LoadedSources,
     /// Which chromosomes the gnomAD databases hold, so that a variant on another is not called
     /// absent from the population: a database of some chromosomes says "no record" for the rest.
-    pub coverage: &'a SourceCoverage,
+    pub coverage: &'a SourceCoverage<'a>,
     /// The samples whose genotypes PS2, PM3, PM6 and BP2 read, for a run that names them.
     pub trio: Option<&'a Trio>,
+}
+
+/// Whether `rows` are about `allele` and gnomAD has no record of it. A database answers for an allele
+/// whatever the transcript, so the first row of it says it for all.
+fn lacks_a_gnomad_record(rows: &[TranscriptVariation], allele: &Allele) -> bool {
+    let mut alleles = rows.iter().flat_map(|row| &row.allele_annotations);
+    let row = alleles.find(|aa| aa.allele == *allele);
+    row.is_some_and(|aa| !aa.supplementary.iter().any(|(key, _)| key == "gnomad"))
 }
 
 /// What the classification reads of a record, whichever allele and transcript it is about.
 struct Record<'v> {
     vf: &'v VariationFeature,
-    /// One for each alternate allele.
-    alleles: Vec<AlleleQuery<'v>>,
+    /// Each alternate allele, and what the sources can say of it.
+    alleles: Vec<(AlleleQuery<'v>, LoadedSources)>,
+    /// The sources for an allele that is none of them.
     sources: LoadedSources,
     calls: TrioCalls,
     /// One for each alternate allele, `None` for one that the proband does not have beside another.
@@ -79,7 +88,7 @@ impl Classifier<'_> {
         // Taken out of the record, and the alleles out of their row, so that the rest of each can be
         // read beside them.
         let mut rows = std::mem::take(&mut vf.transcript_variations);
-        let record = self.record(vf, sequence);
+        let record = self.record(vf, &rows, sequence);
         let mut row_transcripts = RowTranscripts::new(transcripts);
         for row in &mut rows {
             let mut alleles = std::mem::take(&mut row.allele_annotations);
@@ -114,14 +123,24 @@ impl Classifier<'_> {
     fn record<'v>(
         &self,
         vf: &'v VariationFeature,
+        rows: &[TranscriptVariation],
         sequence: Option<&'v dyn SequenceProvider>,
     ) -> Record<'v> {
-        let alleles: Vec<_> = (0..vf.alt_alleles.len())
-            .map(|alt| AlleleQuery::new(vf, alt, sequence))
-            .collect();
+        let sources = self.coverage.sources_for(self.sources, vf);
+        let allele = |alt: usize| {
+            let query = AlleleQuery::new(vf, alt, sequence);
+            if !lacks_a_gnomad_record(rows, &vf.alt_alleles[alt]) {
+                return (query, sources);
+            }
+            let coverage = self.coverage;
+            let sources = coverage.sources_without_a_record(sources, &query, self.config);
+            coverage.count(sources.gnomad_survey());
+            (query, sources)
+        };
+        let alleles: Vec<_> = (0..vf.alt_alleles.len()).map(allele).collect();
         let calls = self.trio.map(|trio| trio.calls(vf)).unwrap_or_default();
         let carried = |trio| {
-            let changes = alleles.iter().map(AlleleQuery::change);
+            let changes = alleles.iter().map(|(allele, _)| allele.change());
             changes
                 .zip(1..)
                 .map(|(change, number)| CarriedAllele::new(trio, vf, number, change, &calls))
@@ -131,7 +150,7 @@ impl Classifier<'_> {
             vf,
             carried: self.trio.map(carried).unwrap_or_default(),
             alleles,
-            sources: self.coverage.sources_for(self.sources, vf),
+            sources,
             calls,
         }
     }
@@ -148,7 +167,10 @@ impl Classifier<'_> {
         let vf = record.vf;
         let chromosome = &vf.position.chromosome;
         let alt = vf.alt_alleles.iter().position(|alt| *alt == aa.allele);
-        let allele = alt.map(|alt| &record.alleles[alt]);
+        let (allele, sources) = match alt.map(|alt| &record.alleles[alt]) {
+            Some((allele, sources)) => (Some(allele), *sources),
+            None => (None, record.sources),
+        };
         // A genotype numbers the alternate alleles from 1, in the order of the record.
         let genotype =
             |call: &Option<GenotypeCall>| Some(genotype_of(call.as_ref()?, alt? as u32 + 1));
@@ -169,7 +191,7 @@ impl Classifier<'_> {
             exon: aa.exon,
             protein_length: aa.protein_length,
             escapes_nmd: aa.escapes_nmd,
-            sources: record.sources,
+            sources,
             // `None` for an allele with no coordinate to look up, which is the "cannot tell" that
             // the classifier returns for an index that is not loaded
             same_splice_position_pathogenic: allele.and_then(|allele| {

@@ -29,7 +29,7 @@ pub use sa_extract::{
     same_splice_position_pathogenic, AnnotatedAllele, ClassificationInput, ClinvarData,
     CompanionVariant, CompanionVariants, GenotypeInfo, GnomadData, Phase, PhaseEvidence,
 };
-pub use sources::{LoadedSources, Source, SourceInfo, SourceScope, REFERENCE_STACK};
+pub use sources::{LoadedSources, Source, SourceInfo, SourceScope, Survey, REFERENCE_STACK};
 pub use types::{
     AcmgClassification, AcmgResult, DisorderClassification, DisorderRef, EvidenceCounts,
     EvidenceCriterion,

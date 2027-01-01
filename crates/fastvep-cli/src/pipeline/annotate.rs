@@ -1186,8 +1186,7 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
                  and a VUS can mean that nothing was checked. See docs/ACMG_SETUP.md."
             );
         }
-        let wanted = fastvep_annotate::expected_chromosomes(transcript_provider.chromosomes());
-        let lacks = coverage.gnomad_lacks(&wanted);
+        let lacks = coverage.gnomad_lacks(transcript_provider.chromosomes());
         if !lacks.is_empty() {
             eprintln!(
                 "warning: --acmg: the gnomAD databases that are loaded hold nothing of chromosomes {}, \
@@ -1525,6 +1524,9 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
     // After the meter, so a run that lost annotations says so last and the
     // warning is not buried in progress output.
     fastvep_annotate::report_sa_lookup_errors();
+    for line in coverage.report_lines() {
+        eprintln!("{line}");
+    }
     fastvep_annotate::report_ref_mismatches();
     if let Some(note) = var_provider.as_ref().and_then(|vp| vp.finish()) {
         eprintln!("{note}");

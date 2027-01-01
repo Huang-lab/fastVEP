@@ -27,6 +27,7 @@ mod payload;
 pub mod reader;
 pub mod reader_v2;
 pub mod sources;
+mod survey;
 pub mod var32;
 mod vcf;
 pub mod writer;

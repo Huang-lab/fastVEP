@@ -21,9 +21,7 @@ mod variant;
 
 pub use acmg::{splice_context, Classifier, RowTranscripts};
 pub use colocated::known_cells;
-pub use coverage::{
-    describe_chromosomes, expected_chromosomes, normalize_chromosome, SourceCoverage,
-};
+pub use coverage::{describe_chromosomes, SourceCoverage};
 pub use hgvs_normalize::{
     clipped_span, convert_ins_to_dup_range, convert_ins_to_dup_range_noncoding, hgvs_allele,
     hgvs_allele_on_transcript, hgvs_placement, hgvsc_shifted, hgvsg_clipped, hgvsg_per_alt,
@@ -290,8 +288,8 @@ impl AnnotationContext {
         self.transcript_provider.transcript_count()
     }
 
-    /// Which chromosomes the loaded gnomAD databases hold.
-    pub fn coverage(&self) -> SourceCoverage {
+    /// What the loaded gnomAD databases can answer for.
+    pub fn coverage(&self) -> SourceCoverage<'_> {
         SourceCoverage::of(&self.sa_providers)
     }
 
@@ -303,8 +301,8 @@ impl AnnotationContext {
     /// A gnomAD of some chromosomes only is loaded and answers "no record" for the rest, which
     /// PM2 reads as absence from the population; see [`coverage`].
     pub fn gnomad_lacks(&self) -> Vec<String> {
-        let wanted = expected_chromosomes(self.transcript_provider.chromosomes());
-        self.coverage().gnomad_lacks(&wanted)
+        let model = self.transcript_provider.chromosomes();
+        self.coverage().gnomad_lacks(model)
     }
 
     /// Which sources of the classifier's reference stack are loaded.

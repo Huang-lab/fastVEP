@@ -18,7 +18,9 @@
 //! alternate alleles where that matters: with one of each, a variant that was its own partner once
 //! per transcript, and an allele that was read as another's, looked right.
 
-use fastvep_cli::pipeline::{run_annotate, run_sa_build, AnnotateConfig, PickFlags};
+use fastvep_cli::pipeline::{
+    run_annotate, run_sa_build, run_sa_build_v2, AnnotateConfig, PickFlags,
+};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -866,22 +868,78 @@ fn a_partner_that_could_not_be_looked_up_is_not_one_that_is_not_there() {
     });
 }
 
-/// The frequency of a partner is not known where gnomAD could not be read for it, and a partner that may
-/// be frequent earns nothing.
+/// Put a gnomAD as `sa-build` writes it by default in the place of the world's: a record of `C>T` at
+/// each base of the second exon and on to `end`, and as many elsewhere as show where gnomAD looked.
+fn with_gnomad_as_far_as(dir: &Path, end: u64) {
+    let sa = dir.join("sa");
+    for file in ["gnomad.osa", "gnomad.osa.idx"] {
+        fs::remove_file(sa.join(file)).unwrap();
+    }
+    let elsewhere = (0..20).flat_map(|n| 10_000 + n * 1_000..10_100 + n * 1_000);
+    let mut vcf =
+        String::from("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
+    for place in (161..=end).chain(elsewhere) {
+        vcf.push_str(&format!(
+            "1\t{place}\t.\tC\tT\t.\tPASS\tAF=1e-6;AC=1;AN=1400000;nhomalt=0\n"
+        ));
+    }
+    let input = dir.join("gnomad.vcf");
+    fs::write(&input, vcf).unwrap();
+    run_sa_build_v2(
+        "gnomad",
+        input.to_str().unwrap(),
+        sa.join("gnomad").to_str().unwrap(),
+        "GRCh38",
+        None,
+        &[],
+        false,
+    )
+    .unwrap();
+}
+
+/// The frequency of a partner is not known where gnomAD could not be read for it or did not look at its
+/// place, and a partner that may be frequent earns nothing. The one at 331 is in the third exon.
 #[test]
 fn a_partner_of_unknown_frequency_does_not_count() {
     let trio = trio_vcf(&[(165, "0|1", "0/1", "0/0"), (331, "1|0", "0/0", "0/1")]);
+    let of_gnomad = |gnomad| world(&[(331, gnomad)], &[(331, "Pathogenic")], &trio);
+    let is_unknown = |which: &str, all: &[Row]| {
+        let pm3 = criterion(at(all, 165), "PM3");
+        assert_eq!(pm3["met"], false, "{which}: {pm3}");
+        assert_eq!(pm3["evaluated"], false, "{which}: {pm3}");
+    };
+
     // gnomAD has the partner in 30% of its chromosomes, and cannot be read there
-    let damaged = world(&[(331, COMMON)], &[(331, "Pathogenic")], &trio);
+    let damaged = of_gnomad(COMMON);
     each_way(damaged.path(), |which, all| {
         assert_eq!(pm3_points(all, 165), 0.0, "{which}: {}", at(all, 165));
     });
     damage(&damaged.path().join("sa/gnomad.osa"));
-    each_way(damaged.path(), |which, all| {
-        let pm3 = criterion(at(all, 165), "PM3");
-        assert_eq!(pm3["met"], false, "{which}: {pm3}");
-        assert_eq!(pm3["evaluated"], false, "{which}: {pm3}");
-    });
+    each_way(damaged.path(), is_unknown);
+
+    // It has nothing of the partner, and looked at the second exon only, or at the third too. The
+    // partner is written alone, and as the second allele of a record whose first is a deletion that
+    // reaches from the one exon into the other.
+    let (from, to) = (215, 335);
+    let bases = &reference()[from - 1..to];
+    let (before, after) = (&bases[..331 - from], &bases[331 - from + 1..]);
+    let beside_a_deletion = format!(
+        "{}1\t{from}\t.\t{bases}\t{},{before}A{after}\t.\tPASS\t.\tGT:DP:GQ:PS\t2|0\t0/0\t0/2\n",
+        trio_vcf(&[(165, "0|1", "0/1", "0/0")]),
+        &bases[..1],
+    );
+    for vcf in [&trio, &beside_a_deletion] {
+        let of_gnomad_as_far_as = |end| {
+            let tmp = of_gnomad(RARE);
+            with_gnomad_as_far_as(tmp.path(), end);
+            fs::write(tmp.path().join("trio.vcf"), vcf).unwrap();
+            tmp
+        };
+        each_way(of_gnomad_as_far_as(220).path(), is_unknown);
+        each_way(of_gnomad_as_far_as(380).path(), |which, all| {
+            assert_eq!(pm3_points(all, 165), 1.0, "{which}: {}", at(all, 165));
+        });
+    }
 }
 
 /// The VCF is read once for the partners and once for the variants, and one that comes through a pipe
