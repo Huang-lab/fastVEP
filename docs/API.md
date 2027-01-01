@@ -497,3 +497,4 @@ Requests beyond `--max-concurrent` queue rather than fail, which is why raising 
 Use `fastvep-web`, the axum server documented here.
 
 The older `fastvep web` subcommand still works, but it is single-threaded, and it serves only `/api/status`, `/api/annotate`, and `/api/upload-gff3` (no `/api/genomes` or `/api/load-genome`).
+It lets everyone who can reach it replace the gene model, with no switch to forbid it, so it listens on `127.0.0.1` unless `--bind` names another address.
