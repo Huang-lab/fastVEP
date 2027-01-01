@@ -1,6 +1,6 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
 use std::time::Duration;
 
 use fastvep_annotate::AnnotationContext;
@@ -18,7 +18,12 @@ const MAX_CONTENT_LENGTH: usize = 100 * 1024 * 1024; // 100 MiB
 /// threaded, blocking) server indefinitely.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub fn run_server(port: u16, gff3: Option<String>, fasta: Option<String>) -> Result<()> {
+pub fn run_server(
+    bind: IpAddr,
+    port: u16,
+    gff3: Option<String>,
+    fasta: Option<String>,
+) -> Result<()> {
     let mut ctx = AnnotationContext::new(
         gff3.as_deref(),
         fasta.as_deref(),
@@ -26,10 +31,18 @@ pub fn run_server(port: u16, gff3: Option<String>, fasta: Option<String>) -> Res
         5000,
     )?;
 
-    let addr = format!("0.0.0.0:{}", port);
-    let listener = TcpListener::bind(&addr)?;
+    let listener =
+        TcpListener::bind((bind, port)).with_context(|| format!("Listening on {bind}:{port}"))?;
 
-    eprintln!("fastVEP web interface running at http://localhost:{}", port);
+    eprintln!(
+        "fastVEP web interface running at http://{}",
+        listener.local_addr()?
+    );
+    if !bind.is_loopback() {
+        // What one client uploads is what the next variant of every other client is annotated
+        // against.
+        eprintln!("Other machines can reach it, without a login, and can replace its gene model.");
+    }
     eprintln!("Press Ctrl+C to stop.");
 
     for stream in listener.incoming() {
