@@ -145,7 +145,7 @@ A UI can read the first to decide whether to offer its model-replacing controls 
 
 `default_genome` is the name of the genome that a request naming none is answered from, and the model fields above describe that genome.
 A server that sends it can also answer from any other genome of its `--data-dir` when a request names one.
-A server that does not send it, such as the older `fastvep web`, answers only from the gene model it started with.
+A server that does not send it, such as the older `fastvep web`, has one gene model for every request: the one it started with, or the last one that was uploaded.
 
 `total_genomes` counts the analysis runs that named a genome, plus the `/api/load-genome` calls of a server that allows them.
 
