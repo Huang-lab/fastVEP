@@ -24,8 +24,10 @@ fastvep-core            Consequence (41 SO terms), Allele, VariantType, Impact
           fastvep-web     the axum production server
 ```
 
-`fastvep-annotate` and `fastvep-cli` both drive annotation, and their per-variant loops have drifted apart before.
-A change to one is usually a change to both, so check the other before calling the work done.
+One `VariantAnnotator` (`crates/fastvep-annotate/src/variant.rs`) annotates a variant, for `fastvep annotate` and for the library that the web servers run.
+They had a loop each until fixes to one had been missing from the other too often, so what differs between them is a field of it, never a second copy.
+What each still does by itself is around it: loading the gene models and the databases, attaching the sequences, parsing the VCF.
+A change there is usually a change to both, so check the other before calling the work done.
 
 ## The loop
 

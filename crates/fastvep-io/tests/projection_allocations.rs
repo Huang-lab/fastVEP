@@ -152,7 +152,6 @@ fn projection_allocations_stay_within_budget_with_and_without_a_payload() {
         most_severe_consequence: Some(Consequence::MissenseVariant),
         variant_type: VariantType::Snv,
         sv: None,
-        supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
         unread_sources: Vec::new(),
     };

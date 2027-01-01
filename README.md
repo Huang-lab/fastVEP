@@ -30,7 +30,7 @@ Bug reports and feature requests belong in [GitHub issues](https://github.com/Hu
 - **ACMG-AMP Classification** - `--acmg` runs the full Richards 2015 + ClinGen SVI rule set (28 criteria, configurable thresholds, trio / compound-het support via `--proband`/`--mother`/`--father`) for sequence changes; a structural variant is given no classification. The implementation and its benchmark against ClinVar are described in [Huang, Ganapathi and Chung 2026, medRxiv](https://doi.org/10.64898/2026.11.16.26368228)
 - **VEP `--merged` Cache** — `--gff3` is repeatable on `annotate` and `cache`; combine Ensembl + RefSeq in a single run with per-transcript SOURCE labels
 - **`--sa-only` Mode** — Skip the default CSQ pipeline and emit only supplementary annotations, useful for re-annotating already-annotated VCFs
-- **Gzipped inputs** — `annotate` auto-detects gzip-compressed VCF, GFF3, and FASTA by magic bytes, with a `.gz` / `.bgz` filename fallback. A `.gff3.gz` that has a `.tbi` is still read through tabix. A `.fai` applies only to an uncompressed FASTA, because its offsets address that file; a gzipped FASTA is loaded into memory
+- **Gzipped inputs** — `annotate` auto-detects gzip-compressed VCF, GFF3, and FASTA by magic bytes, with a `.gz` / `.bgz` filename fallback. A `.gff3.gz` that has a `.tbi` is still read through tabix, unless the VCF comes through a pipe (`-i -`): the regions to read are found by reading the VCF, which a pipe allows once, so all of the GFF3 is read. A `.fai` applies only to an uncompressed FASTA, because its offsets address that file; a gzipped FASTA is loaded into memory
 - **Web Interface** — Built-in web GUI for interactive variant annotation
 - **GFF3 Annotation Support** — Load gene models from standard GFF3 files (any organism)
 
@@ -791,10 +791,10 @@ crates/
                        # Source parsers: ClinVar, gnomAD (incl. v4.1 joint), dbSNP, COSMIC,
                        # 1000G, TOPMed, MitoMap, PhyloP, GERP, DANN, REVEL, SpliceAI,
                        # PrimateAI, dbNSFP, plus user-supplied custom_vcf / custom_bed.
-  fastvep-annotate/     # Shared annotation engine (AnnotationContext, used by both web servers; the
-                       #   `fastvep annotate` loop is in fastvep-cli and calls the same helpers):
-                       #   variant overlap, consequence prediction, HGVS, SA/gene SA
-                       #   provider loading, and the pick (the --pick criteria)
+  fastvep-annotate/     # The annotation of a variant (VariantAnnotator, which `fastvep annotate`
+                       #   and AnnotationContext, used by both web servers, both run):
+                       #   variant overlap, consequence prediction, HGVS, SA/gene SA,
+                       #   the pick (the --pick criteria), and the ACMG inputs
   fastvep-classification/ # ACMG-AMP variant classification engine (Richards 2015 +
                        #   ClinGen SVI). 28 criteria, trio/compound-het support,
                        #   configurable thresholds via TOML

@@ -13,11 +13,10 @@
 //! fastVEP returned two on all 168. Genome-wide over a 20,241-variant HG002
 //! sample that was 1,390 of 1,538 disagreeing HGVSc rows.
 //!
-//! These tests go through `hgvsc_shifted`, which is the intronic path
-//! both annotation loops call, so a regression in either one fails here.
+//! These tests go through `hgvsc_shifted`, which is the path of a run.
 
 use anyhow::{anyhow, Result};
-use fastvep_annotate::hgvsc_shifted;
+use fastvep_annotate::{hgvs_allele_on_transcript, hgvsc_shifted};
 use fastvep_cache::providers::SequenceProvider;
 use fastvep_core::{Allele, Strand};
 use fastvep_genome::{Exon, Gene, Transcript};
@@ -111,46 +110,50 @@ fn transcript(strand: Strand) -> Transcript {
     }
 }
 
-fn revcomp(bases: &[u8]) -> Vec<u8> {
-    bases
-        .iter()
-        .rev()
-        .map(|b| match b.to_ascii_uppercase() {
-            b'A' => b'T',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'T' => b'A',
-            other => other,
-        })
-        .collect()
+/// The HGVSc of one change, by the path of a run: the allele is read against the transcript, and
+/// the shift with it.
+fn describe(
+    reference: Option<&dyn SequenceProvider>,
+    tr: &Transcript,
+    (start, end): (u64, u64),
+    genomic_ref: Allele,
+    genomic_alt: Allele,
+) -> Option<String> {
+    let change = hgvs_allele_on_transcript(
+        reference,
+        "1",
+        tr,
+        start,
+        end,
+        &genomic_ref,
+        &genomic_alt,
+        None,
+    )?;
+    hgvsc_shifted(reference, "1", tr, "ENST00000000001.1", &change)
+        .ok()
+        .map(|(hgvsc, _)| hgvsc)
 }
 
-/// Annotate one spelling of an intronic insertion, the way both per-variant
-/// loops do: the shift reads the genomic alleles, the notation is written from
-/// the transcript-oriented pair.
-fn hgvsc_for_insertion(strand: Strand, vcf_pos: u64, ins: &[u8]) -> Option<String> {
-    let reference = reference();
-    let tr = transcript(strand);
-    let genomic_alt = Allele::Sequence(ins.to_vec());
-    let hgvs_alt = match strand {
-        Strand::Forward => genomic_alt.clone(),
-        Strand::Reverse => Allele::Sequence(revcomp(ins)),
-    };
-    hgvsc_shifted(
-        Some(&reference),
-        "1",
-        &tr,
-        "ENST00000000001.1",
-        // Ensembl's convention for an insertion: start is one past end.
-        vcf_pos + 1,
-        vcf_pos,
-        &Allele::Deletion,
-        &genomic_alt,
-        &Allele::Deletion,
-        &hgvs_alt,
-        Some(1),
-        Some(40),
+/// Describe `ins` inserted after `vcf_pos`. Ensembl's convention for an insertion is a start one past
+/// its end.
+fn describe_insertion(
+    reference: Option<&dyn SequenceProvider>,
+    tr: &Transcript,
+    vcf_pos: u64,
+    ins: &[u8],
+) -> Option<String> {
+    let inserted = Allele::Sequence(ins.to_vec());
+    describe(
+        reference,
+        tr,
+        (vcf_pos + 1, vcf_pos),
+        Allele::Deletion,
+        inserted,
     )
+}
+
+fn hgvsc_for_insertion(strand: Strand, vcf_pos: u64, ins: &[u8]) -> Option<String> {
+    describe_insertion(Some(&reference()), &transcript(strand), vcf_pos, ins)
 }
 
 /// Every position of the repeat is the same variant, so every spelling must
@@ -248,20 +251,12 @@ fn every_spelling_of_an_intronic_deletion_agrees() {
     let spellings: Vec<String> = (21..79)
         .step_by(2)
         .map(|start| {
-            let deleted: &[u8] = b"TG";
-            hgvsc_shifted(
+            describe(
                 Some(&reference),
-                "1",
                 &tr,
-                "ENST00000000001.1",
-                start,
-                start + 1,
-                &Allele::Sequence(deleted.to_vec()),
-                &Allele::Deletion,
-                &Allele::Sequence(deleted.to_vec()),
-                &Allele::Deletion,
-                Some(1),
-                Some(40),
+                (start, start + 1),
+                Allele::Sequence(b"TG".to_vec()),
+                Allele::Deletion,
             )
             .unwrap_or_else(|| panic!("no HGVSc at position {start}"))
         })
@@ -280,20 +275,7 @@ fn every_spelling_of_an_intronic_deletion_agrees() {
 #[test]
 fn no_reference_still_produces_a_description() {
     let tr = transcript(Strand::Forward);
-    let out = hgvsc_shifted(
-        None,
-        "1",
-        &tr,
-        "ENST00000000001.1",
-        41,
-        40,
-        &Allele::Deletion,
-        &Allele::Sequence(b"TG".to_vec()),
-        &Allele::Deletion,
-        &Allele::Sequence(b"TG".to_vec()),
-        Some(1),
-        Some(40),
-    );
+    let out = describe_insertion(None, &tr, 40, b"TG");
     assert_eq!(out.as_deref(), Some("ENST00000000001.1:c.20+20_20+21insTG"));
 }
 
@@ -334,23 +316,11 @@ fn a_partial_shift_rotates_the_insert_the_same_way_on_both_strands() {
                     let answers: std::collections::BTreeSet<String> = forms
                         .iter()
                         .map(|(pos, genomic)| {
-                            let hgvs_alt = match strand {
-                                Strand::Forward => Allele::Sequence(genomic.clone()),
-                                Strand::Reverse => Allele::Sequence(revcomp(genomic)),
-                            };
-                            hgvsc_shifted(
+                            describe_insertion(
                                 Some(&reference),
-                                "1",
                                 &wide_transcript(strand),
-                                "ENST00000000001.1",
-                                pos + 1,
                                 *pos,
-                                &Allele::Deletion,
-                                &Allele::Sequence(genomic.clone()),
-                                &Allele::Deletion,
-                                &hgvs_alt,
-                                Some(1),
-                                Some(40),
+                                genomic,
                             )
                             .unwrap_or_else(|| {
                                 panic!(
@@ -419,27 +389,13 @@ fn wide_transcript(strand: Strand) -> Transcript {
 // exon's end walked over the splice junction into the next exon.
 // ---------------------------------------------------------------------------
 
-/// Annotate a one-base deletion the way both per-variant loops do.
 fn hgvsc_for_deletion(reference: &str, tr: &Transcript, pos: u64, base: u8) -> Option<String> {
-    let reference = MemRef(reference.to_string());
-    let genomic_ref = Allele::Sequence(vec![base]);
-    let hgvs_ref = match tr.strand {
-        Strand::Forward => genomic_ref.clone(),
-        Strand::Reverse => Allele::Sequence(revcomp(&[base])),
-    };
-    hgvsc_shifted(
-        Some(&reference),
-        "1",
+    describe(
+        Some(&MemRef(reference.to_string())),
         tr,
-        "ENST00000000001.1",
-        pos,
-        pos,
-        &genomic_ref,
-        &Allele::Deletion,
-        &hgvs_ref,
-        &Allele::Deletion,
-        Some(1),
-        Some(40),
+        (pos, pos),
+        Allele::Sequence(vec![base]),
+        Allele::Deletion,
     )
 }
 

@@ -1,11 +1,12 @@
-//! The two per-variant loops, `fastvep annotate`'s and the library's (the one the web server runs),
-//! write the same consequences and descriptions for the same input.
+//! `fastvep annotate` and the library (which the web server runs) write the same consequences and
+//! descriptions for the same input.
 //!
-//! They are two copies of one job, and they have drifted apart before: a rule added to one was
-//! missing from the other until a probe found it. This runs the CLI over each of the committed
-//! worlds and the library over the same file and gene models, and compares what each says of every
-//! (variant, allele, transcript): the consequence terms, the impact, the residues and codons, the
-//! positions, `HGVSc`, `HGVSp` and `HGVSg`.
+//! One `VariantAnnotator` annotates a variant for both. They were two loops until a rule added to one
+//! had been missing from the other often enough, and what can still differ is what each hands to it
+//! and reads around it: the gene models, the sequences, the VCF parsing, the settings. This runs the
+//! CLI over each of the committed worlds and the library over the same file and gene models, and
+//! compares what each says of every (variant, allele, transcript): the consequence terms, the impact,
+//! the residues and codons, the positions, `HGVSc`, `HGVSp` and `HGVSg`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use fastvep_cli::pipeline::{run_annotate, AnnotateConfig, ColumnFlags, PickFlags
 use serde_json::Value;
 use tempfile::TempDir;
 
-/// What each loop writes for one (allele, transcript), the fields both write.
+/// What each entry point writes for one (allele, transcript), the fields both write.
 const FIELDS: &[&str] = &[
     "consequence_terms",
     "impact",
@@ -53,7 +54,7 @@ fn fixture(world: &str, name: &str) -> PathBuf {
 /// named by its start and its alleles, which a dozen of them share.
 type Key = (String, u64, u64, String, String, String, String);
 
-/// The rows of every variant to the fields above, from the JSON either loop writes: one for each
+/// The rows of every variant to the fields above, from the JSON either writes: one for each
 /// transcript and allele, and for a variant with no transcript beside it the rows of the alleles'
 /// `intergenic_variant`.
 fn by_row(variants: &[Value]) -> BTreeMap<Key, BTreeMap<&'static str, Value>> {
@@ -216,7 +217,7 @@ fn compare_picked(world: &str, vcf: &Path, distance: u64, at_least: usize, pick:
 }
 
 #[test]
-fn the_two_loops_agree_on_alleles_that_are_not_plain_bases() {
+fn the_two_entry_points_agree_on_alleles_that_are_not_plain_bases() {
     // `*`, `.`, `<NON_REF>`, ambiguity codes, symbolic alleles, several ALTs, on the generated world
     compare(
         "vep_tab_world",
@@ -229,7 +230,7 @@ fn the_two_loops_agree_on_alleles_that_are_not_plain_bases() {
 /// A VCF in lower case, which a soft-masked reference gives, with an ALT that repeats another
 /// and a REF that is not the genome's, is read the same by both.
 #[test]
-fn the_two_loops_agree_on_a_vcf_that_is_not_what_a_caller_writes() {
+fn the_two_entry_points_agree_on_a_vcf_that_is_not_what_a_caller_writes() {
     let dir = TempDir::new().unwrap();
     let source = std::fs::read_to_string(fixture("vep_tab_edges", "in.vcf")).unwrap();
     let mut out = String::new();
@@ -264,7 +265,7 @@ fn the_two_loops_agree_on_a_vcf_that_is_not_what_a_caller_writes() {
 }
 
 #[test]
-fn the_two_loops_agree_on_the_world_of_frameshift_introns() {
+fn the_two_entry_points_agree_on_the_world_of_frameshift_introns() {
     compare(
         "vep_tab_fsintron",
         &fixture("vep_tab_fsintron", "in.vcf"),
@@ -274,7 +275,7 @@ fn the_two_loops_agree_on_the_world_of_frameshift_introns() {
 }
 
 #[test]
-fn the_two_loops_agree_on_the_world_of_start_codons() {
+fn the_two_entry_points_agree_on_the_world_of_start_codons() {
     compare(
         "vep_tab_initiator",
         &fixture("vep_tab_initiator", "in.vcf"),
@@ -284,7 +285,7 @@ fn the_two_loops_agree_on_the_world_of_start_codons() {
 }
 
 #[test]
-fn the_two_loops_agree_on_the_world_of_repeats_over_introns() {
+fn the_two_entry_points_agree_on_the_world_of_repeats_over_introns() {
     compare(
         "vep_tab_intron_repeat",
         &fixture("vep_tab_intron_repeat", "in.vcf"),
@@ -295,14 +296,14 @@ fn the_two_loops_agree_on_the_world_of_repeats_over_introns() {
 
 /// Structural variants: every class, placed over every kind of boundary of a transcript, breakends
 /// with and without mates, and the records Ensembl skips and the tandem repeats it turns into small
-/// variants. Both loops call one module for them, and this is what holds it to being one answer.
+/// variants.
 #[test]
-fn the_two_loops_agree_on_structural_variants() {
+fn the_two_entry_points_agree_on_structural_variants() {
     compare("vep_tab_sv", &fixture("vep_tab_sv", "in.vcf"), 1000, 15_000);
 }
 
 #[test]
-fn the_two_loops_agree_on_the_edges_of_the_generated_world() {
+fn the_two_entry_points_agree_on_the_edges_of_the_generated_world() {
     compare(
         "vep_tab_world",
         &fixture("vep_tab_edges", "in.vcf"),
@@ -311,15 +312,10 @@ fn the_two_loops_agree_on_the_edges_of_the_generated_world() {
     );
 }
 
-/// A reducing pick keeps the same rows in both loops.
-///
-/// The CLI settles it on what the predictor said, before it builds any row, and builds only the
-/// rows it chose; the library builds every row and deletes the ones the pick did not choose. They
-/// share the scoring and nothing else of it, which is the shape drift takes, so this holds them to
-/// one answer on the worlds the other tests here use, at the default distance and at one that puts
-/// every transcript of the world beside every variant.
+/// A reducing pick keeps the same rows through both, on the worlds the other tests here use, at the
+/// default distance and at one that puts every transcript of the world beside every variant.
 #[test]
-fn the_two_loops_keep_the_same_rows_under_every_reducing_pick() {
+fn the_two_entry_points_keep_the_same_rows_under_every_reducing_pick() {
     for pick in [
         PickFlags {
             pick: true,

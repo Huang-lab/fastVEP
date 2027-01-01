@@ -2963,8 +2963,8 @@ pub fn format_tab_line_with(
 /// `transcript_consequences`, `most_severe_consequence`, and per-allele
 /// ACMG metadata blocks are omitted, and per-allele supplementary
 /// annotations are surfaced under a top-level `alleles` array
-/// (`[{"allele": .., "<sa_key>": <value>, ...}]`). Variant-level
-/// `supplementary_annotations` and `gene_annotations` (if any) still emit.
+/// (`[{"allele": .., "<sa_key>": <value>, ...}]`). `gene_annotations` (if any)
+/// still emit.
 pub fn format_json(vf: &VariationFeature, sa_only: bool) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
 
@@ -3014,11 +3014,6 @@ pub fn format_json(vf: &VariationFeature, sa_only: bool) -> serde_json::Value {
             obj.insert("alleles".into(), serde_json::Value::Array(alleles));
         }
 
-        for sa in &vf.supplementary_annotations {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&sa.json_string) {
-                obj.insert(sa.json_key.clone(), val);
-            }
-        }
         if !vf.gene_annotations.is_empty() {
             let mut genes_map = serde_json::Map::new();
             for ga in &vf.gene_annotations {
@@ -3211,13 +3206,6 @@ pub fn format_json(vf: &VariationFeature, sa_only: bool) -> serde_json::Value {
         );
     }
 
-    // Supplementary annotations (pre-serialized JSON from SA providers)
-    for sa in &vf.supplementary_annotations {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&sa.json_string) {
-            obj.insert(sa.json_key.clone(), val);
-        }
-    }
-
     // Gene-level annotations
     if !vf.gene_annotations.is_empty() {
         let mut genes_map = serde_json::Map::new();
@@ -3258,8 +3246,8 @@ mod tests {
     use super::*;
     use crate::variant::{AlleleAnnotation, TranscriptVariation, VariationFeature, VcfFields};
     use fastvep_core::{
-        Allele, Consequence, GeneAnnotation, GenomicPosition, Impact, Strand,
-        SupplementaryAnnotation, TranscriptLocation, VariantType,
+        Allele, Consequence, GeneAnnotation, GenomicPosition, Impact, Strand, TranscriptLocation,
+        VariantType,
     };
     use std::sync::Arc;
 
@@ -3491,11 +3479,6 @@ mod tests {
             most_severe_consequence: None,
             variant_type: VariantType::Snv,
             sv: None,
-            supplementary_annotations: vec![SupplementaryAnnotation {
-                json_key: "customVariant".into(),
-                is_array: false,
-                json_string: r#"{"note":"top-level"}"#.into(),
-            }],
             unread_sources: vec![],
             gene_annotations: vec![
                 GeneAnnotation {
@@ -3524,7 +3507,6 @@ mod tests {
         gene_payloads: &[(&str, &str)],
     ) -> VariationFeature {
         let mut vf = projection_test_variant();
-        vf.supplementary_annotations.clear();
         vf.gene_annotations = gene_payloads
             .iter()
             .map(|(key, json)| GeneAnnotation {

@@ -6,46 +6,20 @@
 //! same block.
 
 use crate::block::{BlockEntry, SaBlock};
-use crate::common::OSA_MAGIC;
+use crate::block_cache::{next_reader_id, BlockCache};
+use crate::common::{sa_cache_budget_bytes, OSA_MAGIC};
 use crate::index::{BlockRef, SaIndex};
 use anyhow::{Context, Result};
 use fastvep_cache::annotation::{AnnotationProvider, AnnotationValue, SaMetadata};
-use lru::LruCache;
 use memmap2::Mmap;
 use std::fs::File;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock};
 
-/// Soft upper bound on entries to prevent the underlying `LruCache`'s
-/// capacity field from being a pathological size if blocks ever ended up
-/// being tiny. The byte budget is the real gate.
-const CACHE_MAX_ENTRIES: usize = 4096;
-
-/// Monotonic id handed to each `SaReader` so its blocks are namespaced in the
-/// shared cache (two shards can share a file offset without colliding). Never
-/// reused, so a dropped reader's stale entries can't alias a new reader.
-static NEXT_READER_ID: AtomicU64 = AtomicU64::new(0);
-
-/// The one shared, process-wide block cache used by every `.osa` reader.
-///
-/// **Why one shared cache (issue #75):** the block cache used to be a fixed
-/// 32 MiB *per reader*. On a dense, whole-genome source like SpliceAI — where
-/// every 8 MiB block spans only ~13 kbp of genome — a batch of coordinate-
-/// sorted variants touches far more than 4 blocks, and the `par_iter` annotate
-/// phase runs `num_threads` workers that each walk a disjoint sub-range, so the
-/// workers continually evict one another's in-flight block and re-decompress
-/// the same blocks (the reported "adding spliceai.osa made annotate ~45×
-/// slower"). A single shared, byte-budgeted, globally-LRU cache lets whichever
-/// readers are hot for the current chromosome share the whole budget while
-/// bounding total RAM regardless of how many per-chromosome shards are open —
-/// see [`crate::common::sa_cache_budget_bytes`]. The v2 `.osa2` reader has its
-/// own equivalent shared chunk cache.
-static GLOBAL_BLOCK_CACHE: std::sync::LazyLock<Mutex<BlockCache>> =
-    std::sync::LazyLock::new(|| {
-        Mutex::new(BlockCache::new(crate::common::sa_cache_budget_bytes()))
-    });
+/// The blocks of every `.osa` that is open.
+static BLOCKS: LazyLock<BlockCache<Vec<BlockEntry>>> =
+    LazyLock::new(|| BlockCache::new(sa_cache_budget_bytes()));
 
 /// Approximate in-memory footprint of a decompressed block: the BlockEntry
 /// struct slots in the `Vec`, plus the heap storage backing each entry's
@@ -61,102 +35,11 @@ fn block_bytes(entries: &[BlockEntry]) -> usize {
     slot_bytes.saturating_add(string_bytes)
 }
 
-/// A cache key: which reader a block came from, plus its file offset. The
-/// reader id namespaces entries so shards that happen to share an offset don't
-/// collide in the single shared cache.
-type CacheKey = (u64, u64);
-
-/// LRU keyed by `(reader_id, file_offset)`, with byte-based eviction. Evicts
-/// least-recently-used entries until total cached bytes is within budget.
-/// Always keeps at least one entry (the just-inserted one) so a single
-/// oversized block doesn't keep falling out from under a parallel-worker batch.
-///
-/// Byte accounting goes through `pop_lru` (explicit) and `push` (which
-/// returns the evicted entry on capacity overflow), so the inner `LruCache`
-/// can never silently drop an entry without `total_bytes` reflecting it.
-struct BlockCache {
-    lru: LruCache<CacheKey, (Arc<Vec<BlockEntry>>, usize)>,
-    total_bytes: usize,
-    budget_bytes: usize,
-}
-
-impl BlockCache {
-    fn new(budget_bytes: usize) -> Self {
-        let cap = NonZeroUsize::new(CACHE_MAX_ENTRIES).expect("non-zero");
-        Self {
-            lru: LruCache::new(cap),
-            total_bytes: 0,
-            budget_bytes,
-        }
-    }
-
-    fn get(&mut self, key: CacheKey) -> Option<Arc<Vec<BlockEntry>>> {
-        self.lru.get(&key).map(|(arc, _)| Arc::clone(arc))
-    }
-
-    /// Insert a block and hand back every block that the insert displaced.
-    ///
-    /// The displaced blocks are returned and not dropped here because `put` runs
-    /// with the cache's mutex held, and dropping the last reference to a block
-    /// frees one `String` for each of its tens of thousands of entries. On a
-    /// profile of `annotate --acmg` over 112,000 ClinVar records with ten
-    /// threads, a third of the time in the per-variant loop was threads waiting
-    /// for this mutex while one of them freed a block it had just evicted. The
-    /// caller drops the result after it has released the lock.
-    #[must_use = "dropping the displaced blocks frees them, which must happen after the cache lock is released"]
-    fn put(
-        &mut self,
-        key: CacheKey,
-        value: Arc<Vec<BlockEntry>>,
-        bytes: usize,
-    ) -> Vec<Arc<Vec<BlockEntry>>> {
-        let mut displaced = Vec::new();
-        // Replace-in-place: drop the old bytes first so the budget loop
-        // below sees the correct `total_bytes`.
-        if let Some((old, old_bytes)) = self.lru.pop(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
-            displaced.push(old);
-        }
-        // Byte-budget eviction: free space for the new block, but always
-        // leave room to insert it (cache may go above budget for a single
-        // oversized block; parallel workers must not thrash that one).
-        while self.total_bytes + bytes > self.budget_bytes && !self.lru.is_empty() {
-            if let Some((_, (evicted, ev_bytes))) = self.lru.pop_lru() {
-                self.total_bytes = self.total_bytes.saturating_sub(ev_bytes);
-                displaced.push(evicted);
-            } else {
-                break;
-            }
-        }
-        // `push` returns any entry the inner LruCache evicts to make room
-        // (capacity overflow); subtract its bytes so `total_bytes` doesn't
-        // drift if `CACHE_MAX_ENTRIES` ever bites before the byte budget.
-        if let Some((_, (evicted, ev_bytes))) = self.lru.push(key, (value, bytes)) {
-            self.total_bytes = self.total_bytes.saturating_sub(ev_bytes);
-            displaced.push(evicted);
-        }
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-        displaced
-    }
-
-    /// Number of cached blocks belonging to a specific reader. Test-only:
-    /// the shared cache holds blocks from every open reader, so counting must
-    /// filter by id.
-    #[cfg(test)]
-    fn len_for_reader(&self, reader_id: u64) -> usize {
-        self.lru
-            .iter()
-            .filter(|((rid, _), _)| *rid == reader_id)
-            .count()
-    }
-}
-
 /// Reader for .osa annotation files.
 ///
-/// Thread-safety: the reader is `Send + Sync`. Decompressed blocks live in the
-/// process-wide `GLOBAL_BLOCK_CACHE` (a `Mutex<LruCache>`); the lock is held
-/// only for the brief lookup or insert and is released across the
-/// decompression and find_match steps.
+/// Thread-safety: the reader is `Send + Sync`. Decompressed blocks live in a cache that every open
+/// `.osa` shares ([`crate::block_cache`]); its lock is held only for the brief lookup or insert and
+/// not across the decompression and find_match steps.
 pub struct SaReader {
     /// For the message about a block that cannot be read: a directory can hold a file per chromosome.
     path: PathBuf,
@@ -166,11 +49,11 @@ pub struct SaReader {
     /// Namespaces this reader's blocks in the shared cache.
     reader_id: u64,
     /// Optional private block cache with an explicit byte budget. `None` in
-    /// production, where all readers share `GLOBAL_BLOCK_CACHE`; `Some` only
-    /// via `open_with_cache_budget`, used by benchmarks and tests to pin a
+    /// production, where all readers share [`BLOCKS`]; `Some` only via
+    /// `open_with_cache_budget`, used by benchmarks and tests to pin a
     /// specific budget in isolation (the shared cache initializes its budget
     /// once, so it can't be varied in-process otherwise).
-    local_cache: Option<Mutex<BlockCache>>,
+    local_cache: Option<BlockCache<Vec<BlockEntry>>>,
     /// Count of block decompressions performed (cache misses). A diagnostic
     /// for cache thrashing: on a coordinate-sorted input each block should be
     /// decompressed ~once, so a count far above the number of distinct blocks
@@ -181,7 +64,7 @@ pub struct SaReader {
 
 impl SaReader {
     /// Open an .osa + .osa.idx file pair. Blocks are cached in the shared,
-    /// byte-budgeted `GLOBAL_BLOCK_CACHE`.
+    /// byte-budgeted cache.
     pub fn open(data_path: &Path) -> Result<Self> {
         Self::open_inner(data_path, None)
     }
@@ -236,8 +119,8 @@ impl SaReader {
             mmap,
             index,
             metadata,
-            reader_id: NEXT_READER_ID.fetch_add(1, Ordering::Relaxed),
-            local_cache: local_budget.map(|b| Mutex::new(BlockCache::new(b))),
+            reader_id: next_reader_id(),
+            local_cache: local_budget.map(BlockCache::new),
             decompress_count: AtomicU64::new(0),
         })
     }
@@ -281,11 +164,8 @@ impl SaReader {
 
     /// The block cache this reader writes to: its private one if configured,
     /// otherwise the process-wide shared cache.
-    fn cache(&self) -> &Mutex<BlockCache> {
-        match &self.local_cache {
-            Some(c) => c,
-            None => &GLOBAL_BLOCK_CACHE,
-        }
+    fn cache(&self) -> &BlockCache<Vec<BlockEntry>> {
+        self.local_cache.as_ref().unwrap_or(&BLOCKS)
     }
 
     /// Decompress a block straight from the mmap. Pure: touches no cache state.
@@ -331,23 +211,13 @@ impl SaReader {
     /// Return the decompressed block at the given file offset, hitting or
     /// populating the shared LRU cache as needed.
     fn get_block(&self, block_ref: &BlockRef) -> Result<Arc<Vec<BlockEntry>>> {
-        let key: CacheKey = (self.reader_id, block_ref.file_offset);
-        let cache_mutex = self.cache();
-
-        // Fast path: cache hit.
-        {
-            let mut cache = cache_mutex
-                .lock()
-                .map_err(|_| anyhow::anyhow!("SA block cache mutex poisoned"))?;
-            if let Some(arc) = cache.get(key) {
-                return Ok(arc);
-            }
+        let key = (self.reader_id, block_ref.file_offset);
+        if let Some(block) = self.cache().get(key)? {
+            return Ok(block);
         }
 
-        // Slow path: decompress without holding the lock so other workers can
-        // serve their own queries from the cache concurrently. If two threads
-        // race on the same missing block they each decompress once; the second
-        // `put` simply replaces an identical entry — acceptable for an LRU.
+        // Decompressed without holding the lock, so that other workers can serve their own queries
+        // from the cache meanwhile. Two that race on the same missing block each decompress it once.
         let entries = self
             .decompress_block(block_ref.file_offset, block_ref.compressed_len)
             .with_context(|| {
@@ -359,17 +229,9 @@ impl SaReader {
             })?;
         self.decompress_count.fetch_add(1, Ordering::Relaxed);
         let bytes = block_bytes(&entries);
-        let arc = Arc::new(entries);
-
-        let displaced = {
-            let mut cache = cache_mutex
-                .lock()
-                .map_err(|_| anyhow::anyhow!("SA block cache mutex poisoned"))?;
-            cache.put(key, Arc::clone(&arc), bytes)
-        };
-        // Freed here, with the lock released: see `BlockCache::put`.
-        drop(displaced);
-        Ok(arc)
+        let block = Arc::new(entries);
+        self.cache().insert(key, Arc::clone(&block), bytes)?;
+        Ok(block)
     }
 
     /// Query annotations for a specific position and allele.
@@ -805,112 +667,6 @@ mod tests {
             big_decomps,
             total_blocks
         );
-    }
-
-    #[test]
-    fn block_cache_evicts_lru_when_byte_budget_exceeded() {
-        // Three "blocks" of 100 bytes each, budget of 250 bytes — the third
-        // insert must evict the first to stay within budget.
-        let mut cache = BlockCache::new(250);
-        let mk = |i: u32| {
-            Arc::new(vec![BlockEntry {
-                position: i,
-                ref_allele: "A".into(),
-                alt_allele: "G".into(),
-                json: "x".repeat(100),
-            }])
-        };
-        assert!(cache.put((0, 0), mk(0), 100).is_empty());
-        assert!(cache.put((0, 1), mk(1), 100).is_empty());
-        let displaced = cache.put((0, 2), mk(2), 100); // evicts offset 0 (LRU)
-        assert_eq!(displaced.len(), 1, "the eviction is handed back");
-        assert_eq!(displaced[0][0].position, 0, "and it is the LRU block");
-        assert!(
-            cache.get((0, 0)).is_none(),
-            "offset 0 should have been evicted"
-        );
-        assert!(cache.get((0, 1)).is_some());
-        assert!(cache.get((0, 2)).is_some());
-        assert!(cache.total_bytes <= cache.budget_bytes);
-    }
-
-    #[test]
-    fn block_cache_hands_back_what_it_displaces_without_freeing_it() {
-        // Freeing a block under the cache's mutex stalls every other worker (see
-        // `BlockCache::put`), so a displaced block must reach the caller alive:
-        // the caller holds the only reference, which it could not if the cache
-        // had dropped its own.
-        let mut cache = BlockCache::new(150);
-        let mk = |i: u32| {
-            Arc::new(vec![BlockEntry {
-                position: i,
-                ref_allele: "A".into(),
-                alt_allele: "G".into(),
-                json: "x".repeat(100),
-            }])
-        };
-        let first = mk(0);
-        let weak = Arc::downgrade(&first);
-        assert!(cache.put((0, 0), first, 100).is_empty());
-        let mut displaced = cache.put((0, 1), mk(1), 100);
-        assert_eq!(displaced.len(), 1);
-        let block = displaced.pop().unwrap();
-        assert_eq!(
-            Arc::strong_count(&block),
-            1,
-            "the caller holds the only reference, so the cache has not freed it"
-        );
-        assert!(weak.upgrade().is_some(), "the block is still alive");
-        drop(block);
-        assert!(
-            weak.upgrade().is_none(),
-            "and is freed when the caller lets go"
-        );
-
-        // Replacing a block under its own key hands the old one back too.
-        let replaced = cache.put((0, 1), mk(2), 100);
-        assert_eq!(replaced.len(), 1);
-        assert_eq!(replaced[0][0].position, 1);
-    }
-
-    #[test]
-    fn block_cache_retains_just_inserted_entry_even_if_oversized() {
-        // A single block larger than the entire budget must still be cached;
-        // otherwise concurrent workers querying the same oversized block
-        // would each re-decompress it.
-        let mut cache = BlockCache::new(50);
-        let entry = Arc::new(vec![BlockEntry {
-            position: 1,
-            ref_allele: "A".into(),
-            alt_allele: "G".into(),
-            json: "x".repeat(1000),
-        }]);
-        assert!(cache.put((0, 0), entry, 1000).is_empty());
-        assert!(
-            cache.get((0, 0)).is_some(),
-            "just-inserted block must be retained"
-        );
-    }
-
-    #[test]
-    fn block_cache_namespaces_by_reader_id() {
-        // Two readers with the same file offset must not alias in the shared
-        // cache: reader 0's block and reader 1's block at offset 0 coexist.
-        let mut cache = BlockCache::new(10_000);
-        let mk = |tag: &str| {
-            Arc::new(vec![BlockEntry {
-                position: 1,
-                ref_allele: "A".into(),
-                alt_allele: "G".into(),
-                json: tag.to_string(),
-            }])
-        };
-        assert!(cache.put((0, 0), mk("reader0"), 100).is_empty());
-        assert!(cache.put((1, 0), mk("reader1"), 100).is_empty());
-        assert_eq!(cache.get((0, 0)).unwrap()[0].json, "reader0");
-        assert_eq!(cache.get((1, 0)).unwrap()[0].json, "reader1");
-        assert_eq!(cache.len_for_reader(0), 1);
-        assert_eq!(cache.len_for_reader(1), 1);
     }
 
     #[test]

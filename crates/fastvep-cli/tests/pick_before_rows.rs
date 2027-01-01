@@ -1,6 +1,6 @@
 //! A reducing `--pick*` chooses among a variant's transcripts before it builds their rows, and
 //! builds only the rows it chooses. The flagging `--flag-pick*` builds every row and marks the
-//! ones that `apply_pick` chooses. They are two paths to one answer, which this holds in worlds made
+//! ones that the pick chooses. They are two paths to one answer, which this holds in worlds made
 //! at random: for every scope, the rows a reducing run writes are the rows its flagging
 //! counterpart marks, column for column and in order.
 //!
@@ -11,8 +11,7 @@
 //! symbolic deletion, at distances from a few kilobases to enough that every transcript of the
 //! world is beside the variant.
 //!
-//! The library's loop, the one the web server runs, builds every row and deletes the ones the pick
-//! did not choose, so another test holds the CLI to the rows it keeps.
+//! Another test holds the CLI and the library, which the web server runs, to the same rows.
 //!
 //! What a run attaches to its rows from a supplementary annotation database (ClinVar here, built
 //! from the variants of the world) is attached after the pick, to the rows it kept, so the same
@@ -739,7 +738,7 @@ const FIELDS: [&str; 7] = [
 /// ALT have the one key twice.
 type Key = (String, u64, String, String, String);
 
-/// The transcript consequences of the JSON either loop writes, by row.
+/// The transcript consequences of the JSON that the CLI or the library writes, by row.
 fn rows_of(variants: &[Value]) -> BTreeMap<Key, Vec<Vec<Value>>> {
     let mut rows: BTreeMap<Key, Vec<Vec<Value>>> = BTreeMap::new();
     for v in variants {
@@ -763,17 +762,10 @@ fn rows_of(variants: &[Value]) -> BTreeMap<Key, Vec<Vec<Value>>> {
     rows
 }
 
-/// The library's loop, which the web server runs, builds every row of every transcript and deletes
-/// the ones a reducing pick did not choose. The CLI chooses before it builds any, on what the
-/// predictor said. They share the scoring and nothing else of the pick, which is the shape drift
-/// takes, so the rows the CLI keeps are held to the rows the library keeps in the same worlds as
+/// The library, which the web server runs, keeps the rows that the CLI keeps, in the same worlds as
 /// above, where the attributes a pick reads differ from transcript to transcript.
-///
-/// Without the symbolic deletions: the library's loop has no structural-variant predictor, so it
-/// answers a `<DEL>` as it would a small variant, which is not what the CLI says of it and is
-/// nothing to do with the pick.
 #[test]
-fn the_library_loop_keeps_the_rows_the_cli_keeps() {
+fn the_library_keeps_the_rows_the_cli_keeps() {
     let (mut kept, mut with_clinvar) = (0usize, 0usize);
     for seed in 0..16 {
         let mut w = world(seed);
@@ -783,7 +775,7 @@ fn the_library_loop_keeps_the_rows_the_cli_keeps() {
             .filter(|line| !line.contains("<DEL>"))
             .map(|line| format!("{line}\n"))
             .collect();
-        // with ClinVar, which both loops attach to the rows they kept
+        // with ClinVar, which is attached to the rows that are kept
         let files = files_with_clinvar(&w);
         for option in ["--pick", "--pick-allele", "--pick-allele-gene"] {
             for distance in [2_000, 250_000] {

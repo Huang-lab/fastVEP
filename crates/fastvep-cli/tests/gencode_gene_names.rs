@@ -129,7 +129,7 @@ fn a_gencode_gene_has_its_symbol_symbol_source_and_hgnc_id() {
     );
 }
 
-/// The library's loop, which the web server runs, reads the same gene models.
+/// The library, which the web server runs, reads the same gene models.
 #[test]
 fn the_library_names_a_gencode_gene_too() {
     let dir = tempfile::tempdir().unwrap();

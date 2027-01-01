@@ -542,7 +542,6 @@ fn mock_vf_missense() -> VariationFeature {
         most_severe_consequence: Some(Consequence::MissenseVariant),
         variant_type: VariantType::Snv,
         sv: None,
-        supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
         unread_sources: Vec::new(),
     }
@@ -658,7 +657,6 @@ fn test_csq_frameshift_codon_format() {
         most_severe_consequence: Some(Consequence::FrameshiftVariant),
         variant_type: VariantType::Unknown,
         sv: None,
-        supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
         unread_sources: Vec::new(),
     };
@@ -894,7 +892,6 @@ fn test_csq_frameshift_full_42_field_match() {
         most_severe_consequence: Some(Consequence::FrameshiftVariant),
         variant_type: VariantType::Unknown,
         sv: None,
-        supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
         unread_sources: Vec::new(),
     };
@@ -1040,7 +1037,6 @@ fn test_csq_downstream_variant_match() {
         most_severe_consequence: Some(Consequence::DownstreamGeneVariant),
         variant_type: VariantType::Unknown,
         sv: None,
-        supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
         unread_sources: Vec::new(),
     };
@@ -1140,7 +1136,6 @@ fn test_csq_intron_variant_match() {
         most_severe_consequence: Some(Consequence::IntronVariant),
         variant_type: VariantType::Unknown,
         sv: None,
-        supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
         unread_sources: Vec::new(),
     };

@@ -278,7 +278,6 @@ pub fn parse_vcf_line_with(line: &str, options: &ParseOptions) -> Result<Variati
             most_severe_consequence: None,
             variant_type: VariantType::Structural,
             sv: Some(Box::new(record.sv)),
-            supplementary_annotations: Vec::new(),
             gene_annotations: Vec::new(),
             unread_sources: Vec::new(),
         });
@@ -525,7 +524,6 @@ pub fn parse_vcf_line_with(line: &str, options: &ParseOptions) -> Result<Variati
         most_severe_consequence: None,
         variant_type,
         sv: None,
-        supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
         unread_sources: Vec::new(),
     })

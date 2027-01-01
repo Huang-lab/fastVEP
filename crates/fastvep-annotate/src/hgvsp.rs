@@ -1,10 +1,6 @@
 //! The HGVSp of one allele: what Ensembl's `hgvs_protein` is given, worked out from a
 //! transcript and a change.
 //!
-//! Both per-variant loops call [`hgvsp_for_allele`], so there is one place that decides what the
-//! notation is built from. They used to carry a routing chain each, which drifted: a rule added
-//! to one was missing from the other until a probe found it.
-//!
 //! What `hgvs_protein` is built from is not the change as predicted. Ensembl moves an insertion
 //! or a deletion to its 3'-most position first (`_return_3prime`), maps *that* through the
 //! transcript, and reads the codon window of the moved change: a deletion the 3'-rule carries
@@ -37,7 +33,7 @@ use fastvep_hgvs::{hgvs_protein, EditedTranslation, ProteinChange};
 
 use crate::hgvs_normalize::{is_shiftable_indel, three_prime_shift_genomic, SHIFT_WINDOW};
 
-/// One allele against one transcript, as the per-variant loops hold it.
+/// One allele against one transcript.
 pub struct HgvspRequest<'a> {
     pub predictor: &'a ConsequencePredictor,
     pub transcript: &'a Transcript,

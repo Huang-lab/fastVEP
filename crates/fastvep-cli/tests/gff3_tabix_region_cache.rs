@@ -243,6 +243,41 @@ fn a_whole_file_gff3_load_still_writes_its_sidecar_cache() {
     );
 }
 
+/// The regions to read are found by reading the VCF, and a VCF on stdin can be read once. It was read
+/// for the regions, and the run then found nothing left of it: no row, exit status 0, no message.
+#[test]
+fn a_vcf_on_stdin_is_annotated_as_the_same_vcf_in_a_file_is() {
+    let dir = TempDir::new().unwrap();
+    let gff3 = write_tabix_gff3(dir.path());
+    let fasta = write_fasta(dir.path());
+    let vcf = write_vcf(dir.path(), "a.vcf", GENE_A_CDS + 7);
+    let out = dir.path().join("a.out.vcf");
+    annotate(&vcf, &gff3, &fasta, &out);
+    let from_a_file = csq_of(&out);
+    assert!(from_a_file.contains("missense_variant"), "{from_a_file}");
+
+    // `/dev/stdin` is the same stream by a name that looks like a file's
+    for input in ["-", "/dev/stdin"] {
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_fastvep"))
+            .args(["annotate", "-i", input, "--gff3"])
+            .arg(&gff3)
+            .arg("--fasta")
+            .arg(&fasta)
+            .args(["--hgvs", "--no-progress", "-o", "-"])
+            .stdin(File::open(&vcf).unwrap())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{input}: {stderr}");
+        let rows: Vec<&str> = std::str::from_utf8(&run.stdout)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .collect();
+        assert_eq!(rows.join("\n"), from_a_file, "{input}: {stderr}");
+    }
+}
+
 /// A VCF of one record, written as it is.
 fn write_vcf_record(dir: &Path, name: &str, record: &str) -> PathBuf {
     let path = dir.join(name);

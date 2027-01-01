@@ -688,7 +688,7 @@ It is `hgvs_protein`, a sequence of string operations on the peptides of the cod
 
 **What it is.**
 `fastvep_hgvs::protein` is a transcription of `hgvs_protein` and the routines it calls (release 116), one Rust function to each Perl sub and in the same order, so that a difference between the two can be found by reading them side by side.
-`fastvep_annotate::hgvsp_for_allele`, which both per-variant loops call, works out what it is given: the 3'-shift over the genome (the one `HGVSc` uses, 1,000 bases either side), the change's protein position *where it was moved to*, the window of codons there, and the translation of the edited CDS with its 3' UTR when a frameshift or a lost terminator has to be counted.
+`fastvep_annotate::hgvsp_for_allele` works out what it is given: the 3'-shift over the genome (the one `HGVSc` uses, 1,000 bases either side), the change's protein position *where it was moved to*, the window of codons there, and the translation of the edited CDS with its 3' UTR when a frameshift or a lost terminator has to be counted.
 Two details of Ensembl's order matter.
 `$pre->{coding}` is asked of the change where it was, and `translation_start` of the change where it was moved to, so a change that the rule carries out of the CDS has no notation and one it carries onto the initiator has one.
 And `frameshift` is the one predicate evaluated afresh at that point, on the CDS span of the moved change, where `start_lost` and `stop_lost` are cached from the first evaluation: a single base inserted in front of the initiator is not a `frameshift_variant`, and once the rule has carried it onto the first codon it is `p.Met1AsnfsTer?`.

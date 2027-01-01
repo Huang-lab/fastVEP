@@ -8,7 +8,7 @@ mod position;
 pub mod sv;
 pub mod variant_class;
 
-pub use annotation_types::{GeneAnnotation, SupplementaryAnnotation};
+pub use annotation_types::GeneAnnotation;
 pub use chrom::{
     chrom_alias_map, chrom_aliases, looks_like_refseq_accession, refseq_primary_accessions,
     resolve_contig, same_contig, ucsc_contig_accession, ChromSynonyms, LazyContigMap,

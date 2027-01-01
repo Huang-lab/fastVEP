@@ -2,11 +2,10 @@
 //!
 //! Every database of alleles (`.osa`, `.osa2`, the ClinVar indices) is keyed on the REF and ALT the
 //! VCF wrote, anchor base included, at the position the VCF gave. The parser trims an indel the way
-//! VEP does for the consequence step: an insertion `A>AT` at 100 becomes `->T` at 101. The
-//! annotation loop of the library asked with the trimmed form and the one of the command line with
-//! the VCF form, so the command line found an indel in gnomAD and ClinVar and both web servers
-//! missed it, which reads as "absent from gnomAD" and lets PM2 fire on a common variant. The loops
-//! now share `supplementary_for_alleles`, and these tests hold what it asks.
+//! VEP does for the consequence step: an insertion `A>AT` at 100 becomes `->T` at 101. Asked with
+//! the trimmed form, a database has no record of an indel that it holds, which reads as "absent
+//! from gnomAD" and lets PM2 fire on a common variant: both web servers did so once. These tests
+//! hold what `supplementary_for_alleles` asks.
 
 use anyhow::Result;
 use fastvep_annotate::{annotate_intergenic, sa_duplicate_answers, supplementary_for_alleles};
@@ -97,7 +96,7 @@ fn ask(
     vf: &VariationFeature,
     providers: Vec<Box<dyn AnnotationProvider>>,
 ) -> std::collections::HashMap<String, Vec<(String, String)>> {
-    supplementary_for_alleles(vf, &providers, None, false).by_allele
+    supplementary_for_alleles(vf, &providers, None).by_allele
 }
 
 #[test]

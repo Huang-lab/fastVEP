@@ -1,6 +1,6 @@
 //! `fastvep cache`: build a binary transcript cache from GFF3 + FASTA.
 
-use super::open_vcf_input_reader;
+use super::{can_be_read_again, open_vcf_input_reader};
 use anyhow::{Context, Result};
 use fastvep_cache::fasta::FastaReader;
 use fastvep_cache::gff::parse_gff3_with_source;
@@ -203,8 +203,6 @@ pub fn run_cache_build(
     Ok(())
 }
 
-/// Quick VCF pre-scan to collect variant regions for indexed GFF3 loading.
-/// Returns merged (chrom, start, end) regions expanded by the given distance.
 /// One resolved GFF3 input: file path plus the SOURCE label that should be
 /// attached to every transcript loaded from it.
 #[derive(Debug, Clone)]
@@ -270,10 +268,24 @@ pub(crate) fn load_one_gff3(
     let gff_path = Path::new(&spec.path);
     let tbi_path = format!("{}.tbi", spec.path);
 
+    let indexed = gzip_suffix(&spec.path) && Path::new(&tbi_path).exists();
+    // The regions are found by reading the VCF, and a pipe that has been read for them has nothing
+    // left to annotate: the run wrote no row and reported success. So the gene models are what is
+    // read whole. (Keeping a copy of the pipe instead would hold a stream of any size on disk, and
+    // every row back until the last record had come.)
+    let regions_can_be_found = can_be_read_again(vcf_input);
+    if indexed && !regions_can_be_found {
+        eprintln!(
+            "Reading all of {}: its index cannot be used, because the VCF comes through a pipe, \
+             which can be read only once",
+            spec.path
+        );
+    }
+
     // A tabix index addresses BGZF blocks, so this path stays on the
     // compressed file. Anything else, including a gzip member with no
     // index, is a sequential read.
-    if gzip_suffix(&spec.path) && Path::new(&tbi_path).exists() {
+    if indexed && regions_can_be_found {
         let regions = prescan_vcf_regions(vcf_input, distance)?;
         eprintln!(
             "Pre-scanned {} variant regions for {}",

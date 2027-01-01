@@ -3,14 +3,9 @@
 //! These traits define the interface for plugging external annotation sources
 //! (ClinVar, gnomAD, dbSNP, conservation scores, etc.) into the fastVEP pipeline.
 //!
-//! The simple data types ([`SupplementaryAnnotation`], [`GeneAnnotation`]) live in
-//! `fastvep-core` to avoid circular dependencies. They are re-exported here for
-//! convenience.
+//! What a gene-level source says of a gene is a [`fastvep_core::GeneAnnotation`].
 
 use anyhow::Result;
-
-// Re-export data types from core for convenience.
-pub use fastvep_core::{GeneAnnotation, SupplementaryAnnotation};
 
 /// The value returned by an annotation provider for a single query.
 #[derive(Debug, Clone)]

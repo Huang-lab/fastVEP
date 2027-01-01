@@ -1,18 +1,7 @@
-//! Simple data types for supplementary and gene-level annotations.
+//! The data type of a gene-level annotation.
 //!
-//! These live in fastvep-core so that both fastvep-io and fastvep-cache can use
-//! them without creating circular dependencies.
-
-/// A collected supplementary annotation ready for output.
-#[derive(Debug, Clone)]
-pub struct SupplementaryAnnotation {
-    /// The JSON key (e.g., "clinvar", "gnomad").
-    pub json_key: String,
-    /// Whether this is an array annotation.
-    pub is_array: bool,
-    /// The pre-serialized JSON string.
-    pub json_string: String,
-}
+//! It lives in fastvep-core so that fastvep-io can carry it and
+//! fastvep-classification can read it without either knowing of the other.
 
 /// A collected gene-level annotation ready for output.
 #[derive(Debug, Clone)]
