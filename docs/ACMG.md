@@ -291,7 +291,7 @@ bs1_af_threshold = 0.001
 
 [gene_overrides.TP53]
 mechanism = "LOF_and_GOF"
-disabled_criteria = ["BP1"]
+disabled_criteria = ["BP1"]    # By the base code, at every strength ("PM2" is PM2_Supporting too), or by a graded one
 
 # Cap or raise a criterion for one gene, which is what a VCEP specification
 # routinely does. Keyed by the base code (`PP3` catches PP3_Strong and

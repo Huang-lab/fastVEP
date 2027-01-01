@@ -758,7 +758,7 @@ impl Ba1Exception {
 }
 
 /// Gene-specific overrides for ACMG-AMP criteria.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GeneOverride {
     /// Disease mechanism: `"LOF"`, `"GOF"`, `"DOMINANT_NEGATIVE"` or
@@ -779,7 +779,8 @@ pub struct GeneOverride {
     pub bs1_af_threshold: Option<f64>,
     /// Override PM2 allele frequency threshold
     pub pm2_af_threshold: Option<f64>,
-    /// Criteria codes to disable for this gene
+    /// Criteria to disable for this gene. `PM2` is PM2 at whatever strength it was given, and
+    /// `PP3_Strong` or `PS2_Strong` the criterion at that one only, as in `strength_overrides`.
     #[serde(default)]
     pub disabled_criteria: Vec<String>,
     /// Criteria strength overrides (code -> new strength)
@@ -918,10 +919,17 @@ impl AcmgConfig {
     }
 
     /// Check if a criterion is disabled for a given gene.
+    ///
+    /// By its full code or by its base code, as [`Self::criterion_strength_override`] matches. A
+    /// criterion carries its strength in its code whenever that is not the one Richards 2015 gave it,
+    /// which for PM2 is so by default: `disabled_criteria = ["PM2"]` was compared with `PM2_Supporting`
+    /// and disabled nothing.
     pub fn is_criterion_disabled(&self, gene: &str, criterion_code: &str) -> bool {
-        self.gene_overrides
-            .get(gene)
-            .is_some_and(|o| o.disabled_criteria.iter().any(|c| c == criterion_code))
+        let base = crate::criteria::base_code(criterion_code);
+        self.gene_overrides.get(gene).is_some_and(|o| {
+            let mut disabled = o.disabled_criteria.iter();
+            disabled.any(|c| c == criterion_code || c == base)
+        })
     }
 
     /// The strength this gene's override assigns to a criterion, if any.
@@ -1324,10 +1332,37 @@ mod tests {
         );
     }
 
-    /// Every knob has two defaults: the `Default` impl, and the serde function a
-    /// key missing from a TOML file falls back on. Nothing else makes them agree,
-    /// and a lab that omits `bs2_ad_prevalence_threshold` would otherwise get a
-    /// different threshold from the one the docs and the benchmark quote.
+    /// A criterion is disabled by its name, whatever the strength in its code. By default PM2 is
+    /// `PM2_Supporting` in the output, and the documented `disabled_criteria = ["PM2"]` left it there.
+    #[test]
+    fn a_criterion_is_disabled_at_every_strength_by_its_name_and_at_one_by_its_code() {
+        let mut config = AcmgConfig::default();
+        let disabled = ["PM2", "PP3_Strong", "PVS1"].map(str::to_string);
+        config.gene_overrides.insert(
+            "MYH7".into(),
+            GeneOverride {
+                disabled_criteria: disabled.into(),
+                ..Default::default()
+            },
+        );
+        for (code, is_disabled) in [
+            ("PM2_Supporting", true),
+            ("PM2", true),
+            ("PVS1_Strong", true),
+            ("PP3_Strong", true),
+            ("PP3_Moderate", false),
+            ("PP3", false),
+            ("PM5", false),
+        ] {
+            assert_eq!(
+                config.is_criterion_disabled("MYH7", code),
+                is_disabled,
+                "{code}"
+            );
+            assert!(!config.is_criterion_disabled("ANOTHER", code), "{code}");
+        }
+    }
+
     /// C282Y of HFE by its position alone, as a gene symbol and an HGVS expression that do not match
     /// the list leave it.
     #[test]
@@ -1346,6 +1381,10 @@ mod tests {
         }
     }
 
+    /// Every knob has two defaults: the `Default` impl, and the serde function a
+    /// key missing from a TOML file falls back on. Nothing else makes them agree,
+    /// and a lab that omits `bs2_ad_prevalence_threshold` would otherwise get a
+    /// different threshold from the one the docs and the benchmark quote.
     #[test]
     fn test_an_empty_toml_is_the_default_config() {
         let from_empty: AcmgConfig = toml::from_str("").unwrap();

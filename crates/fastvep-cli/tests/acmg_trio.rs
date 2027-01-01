@@ -1116,6 +1116,27 @@ fn a_de_novo_variant_is_pm6_where_the_parentage_is_assumed() {
     );
 }
 
+/// `disabled_criteria` was compared with the code that the output has, and a criterion can have its
+/// strength in it: PM2, which by default is `PM2_Supporting`, could not be disabled by its name.
+#[test]
+fn a_criterion_is_disabled_by_its_name() {
+    let trio = trio_vcf(&[(165, "0/1:30:99", "0/0:30:99", "0/0:30:99")]);
+    let tmp = world(&[(171, COMMON)], &[], &trio);
+    for (disabled, left) in [
+        (r#"["PM2"]"#, &["PS2"][..]),
+        (r#"["PM2_Supporting"]"#, &["PS2"]),
+        (r#"["PS2"]"#, &["PM2_Supporting"]),
+        (r#"["PS2_Strong", "PM2"]"#, &[]),
+        (r#"["PS2_Moderate"]"#, &["PS2", "PM2_Supporting"]),
+    ] {
+        let settings = format!("[gene_overrides.PM3TEST]\ndisabled_criteria = {disabled}\n");
+        each_way_configured(tmp.path(), &settings, |which, all| {
+            let met = met_codes(at(all, 165));
+            assert_eq!(met, left, "{which}, {disabled}");
+        });
+    }
+}
+
 /// A misspelt sample was a genotype "not available" at every variant, and the run a success with
 /// nothing de novo in it.
 #[test]
