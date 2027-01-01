@@ -216,12 +216,18 @@ impl FunctionalEvidenceIndex {
         reference: &str,
         alt: &str,
     ) -> Option<&FunctionalEvidence> {
-        self.entries.get(&(
-            normalize_chrom(chrom),
-            pos,
-            reference.to_ascii_uppercase(),
-            alt.to_ascii_uppercase(),
-        ))
+        let at = |chrom: &str| {
+            self.entries.get(&(
+                normalize_chrom(chrom),
+                pos,
+                reference.to_ascii_uppercase(),
+                alt.to_ascii_uppercase(),
+            ))
+        };
+        // A VCF can have the RefSeq accession of a chromosome that the file names. Not the other
+        // way round: an accession in the file is of one assembly, and `7` does not say of which
+        // the VCF is.
+        at(chrom).or_else(|| at(fastvep_core::chromosome_of_accession(chrom)?.0))
     }
 
     pub fn len(&self) -> usize {
@@ -268,6 +274,21 @@ mod tests {
         assert!(idx.get("chr7", 100, "A", "G").is_some());
         assert!(idx.get("7", 100, "A", "G").is_some());
         assert!(idx.get("chr7", 100, "a", "g").is_some());
+    }
+
+    #[test]
+    fn test_an_accession_of_the_vcf_is_looked_up_by_its_chromosome_too() {
+        let idx = parse("7\t100\tA\tG\tPS3\n").unwrap();
+        for name in ["NC_000007.14", "NC_000007.13"] {
+            assert!(idx.get(name, 100, "A", "G").is_some(), "{name}");
+        }
+        assert!(idx.get("NC_000008.11", 100, "A", "G").is_none());
+        // in the file it is of GRCh37, and is not found at that position of anything else
+        let idx = parse("NC_000007.13\t100\tA\tG\tPS3\n").unwrap();
+        assert!(idx.get("NC_000007.13", 100, "A", "G").is_some());
+        for name in ["NC_000007.14", "7", "chr7"] {
+            assert!(idx.get(name, 100, "A", "G").is_none(), "{name}");
+        }
     }
 
     #[test]

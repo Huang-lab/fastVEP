@@ -52,7 +52,8 @@ pub fn is_expected_chromosome(normalized: &str) -> bool {
 /// The chromosomes the loaded gnomAD databases hold.
 #[derive(Debug, Clone, Default)]
 pub struct SourceCoverage {
-    /// The normalized names of the chromosomes of every gnomAD database that is loaded, together.
+    /// The normalized names of the chromosomes of every gnomAD database that is loaded, together,
+    /// in every spelling that the databases find them by.
     /// `None` when no gnomAD database is loaded (which is not a coverage question) or when one of
     /// them cannot say what it holds, which is read as holding anything.
     gnomad: Option<HashSet<String>>,
@@ -72,7 +73,11 @@ impl SourceCoverage {
             }
             any = true;
             match provider.chromosomes() {
-                Some(names) => covered.extend(names.iter().map(|n| normalize_chromosome(n))),
+                Some(names) => {
+                    let assembly = &provider.metadata().assembly;
+                    let spellings = fastvep_core::chrom_alias_map_of(names, assembly);
+                    covered.extend(spellings.keys().map(|name| normalize_chromosome(name)));
+                }
                 None => unknown = true,
             }
         }
@@ -114,11 +119,14 @@ impl SourceCoverage {
 
 /// The chromosomes of a gene model that a population database has to cover for the genome to be
 /// classified: the autosomes and X it has transcripts on, normalized, in natural order (1, 2, ...
-/// 22, X).
+/// 22, X). A human chromosome that the gene model has by its RefSeq accession is one of them.
 pub fn expected_chromosomes<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut expected: Vec<String> = names
         .into_iter()
-        .map(normalize_chromosome)
+        .map(|name| {
+            let known = fastvep_core::chromosome_of_accession(name);
+            normalize_chromosome(known.map_or(name, |(chromosome, _)| chromosome))
+        })
         .filter(|n| is_expected_chromosome(n))
         .collect();
     expected.sort_by_key(|n| match n.parse::<u32>() {
@@ -215,8 +223,10 @@ mod tests {
             "GL000194.1",
             "2L",
             "chr1",
+            "NC_000006.12",
+            "NC_000067.7", // of the mouse
         ]);
-        assert_eq!(expected, ["1", "2", "10", "X"]);
+        assert_eq!(expected, ["1", "2", "6", "10", "X"]);
     }
 
     #[test]

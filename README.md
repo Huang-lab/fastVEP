@@ -443,8 +443,15 @@ reconciled or sequence-building fails with
   hg19 spellings (`chr1_GL456210_random`, `chrUn_gl000211`), the
   haplotype contigs of hg19 (`chr6_cox_hap2`), and the scaffolds that UCSC
   names by a RefSeq accession, need a synonyms file.)
-- **RefSeq accessions need a mapping table.** Pass a VEP-style synonyms
-  file with `--synonyms` (only takes effect together with `--fasta`):
+- **A supplementary annotation database finds a human chromosome by its
+  RefSeq accession**, so a VCF and a GFF3 in NCBI's names need nothing more
+  for `--sa-dir`. An accession is of one assembly: `NC_000017.11` is
+  answered from a database of GRCh38, and `NC_000017.10` from one of GRCh37.
+  Records on contigs that no database has are counted in a warning at the
+  end of the run.
+- **Between gene models and a reference, RefSeq accessions need a mapping
+  table.** Pass a VEP-style synonyms file with `--synonyms` (only takes
+  effect together with `--fasta`):
 
   ```bash
   fastvep cache \

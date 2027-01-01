@@ -7,7 +7,7 @@ use crate::common::{IntervalRecord, OSI_MAGIC};
 use crate::payload;
 use anyhow::Result;
 use fastvep_cache::annotation::{AnnotationProvider, AnnotationValue, SaMetadata};
-use fastvep_core::{chrom_alias_map, resolve_contig};
+use fastvep_core::{chrom_alias_map_of, resolve_contig};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -83,7 +83,7 @@ impl IntervalIndex {
     pub fn add(&mut self, record: IntervalRecord) {
         self.end_maxima.remove(&record.chrom);
         if !self.intervals.contains_key(&record.chrom) {
-            for (alias, canonical) in chrom_alias_map([&record.chrom]) {
+            for (alias, canonical) in chrom_alias_map_of([&record.chrom], &self.header.assembly) {
                 self.chrom_lookup.entry(alias).or_insert(canonical);
             }
         }
@@ -111,12 +111,13 @@ impl IntervalIndex {
     /// Recompute every derived lookup structure from `intervals`.
     fn rebuild_derived(&mut self) {
         self.rebuild_end_maxima();
-        self.chrom_lookup = chrom_alias_map(self.intervals.keys());
+        self.chrom_lookup = chrom_alias_map_of(self.intervals.keys(), &self.header.assembly);
     }
 
     /// Resolve a query chromosome name to its key in `intervals`, tolerating
-    /// `chr*` vs bare naming and mitochondrial aliases. `None` means the index
-    /// has no contig by any accepted spelling of that name.
+    /// `chr*` vs bare naming, mitochondrial aliases and the RefSeq accessions of
+    /// the index's assembly. `None` means the index has no contig by any accepted
+    /// spelling of that name.
     pub fn resolve_chrom(&self, chrom: &str) -> Option<&str> {
         resolve_contig(&self.chrom_lookup, chrom)
     }
@@ -308,6 +309,12 @@ impl AnnotationProvider for OsiReader {
 
     fn is_empty(&self) -> bool {
         self.index.intervals.values().all(Vec::is_empty)
+    }
+
+    fn chromosomes(&self) -> Option<Vec<String>> {
+        let mut names: Vec<String> = self.index.intervals.keys().cloned().collect();
+        names.sort();
+        Some(names)
     }
 
     fn annotate_position(

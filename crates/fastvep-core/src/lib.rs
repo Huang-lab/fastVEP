@@ -10,8 +10,9 @@ pub mod variant_class;
 
 pub use annotation_types::GeneAnnotation;
 pub use chrom::{
-    chrom_alias_map, chrom_aliases, looks_like_refseq_accession, refseq_primary_accessions,
-    resolve_contig, same_contig, ucsc_contig_accession, ChromSynonyms, LazyContigMap,
+    chrom_alias_map, chrom_alias_map_of, chrom_aliases, chromosome_of_accession,
+    looks_like_refseq_accession, refseq_primary_accessions, resolve_contig, same_contig,
+    ucsc_contig_accession, ChromSynonyms, LazyContigMap,
 };
 pub use consequence::{Consequence, Impact};
 pub use hgvs::{is_canonical_dinucleotide_offset, parse_intronic_offset};
