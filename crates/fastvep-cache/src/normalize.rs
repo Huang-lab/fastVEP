@@ -70,13 +70,15 @@ pub fn normalize_variant(
     }
 
     let mut p = pos;
+    // How many bases at one end are the same in both, with ≥1 base left in each
+    // allele, so that neither trim can make an empty one.
+    let to_trim = |shared: usize, r: &[u8], a: &[u8]| shared.min(r.len().min(a.len()) - 1);
 
-    // ── Step 1: trim shared SUFFIX bases (reference not needed). Keep ≥1 base
-    // in each allele so we never produce an empty allele here. ──
-    while r.len() > 1 && a.len() > 1 && r.last() == a.last() {
-        r.pop();
-        a.pop();
-    }
+    // ── Step 1: trim shared SUFFIX bases (reference not needed). ──
+    let ends = r.iter().rev().zip(a.iter().rev());
+    let shared = to_trim(ends.take_while(|(r, a)| r == a).count(), &r, &a);
+    r.truncate(r.len() - shared);
+    a.truncate(a.len() - shared);
 
     // ── Step 2: left-shift while the variant is a pure indel anchored on a
     // shared base. Roll one base at a time using the reference. ──
@@ -113,12 +115,13 @@ pub fn normalize_variant(
     }
 
     // ── Step 3: trim shared PREFIX bases, keeping one anchor base. Each trimmed
-    // prefix base advances the position. ──
-    while r.len() > 1 && a.len() > 1 && r.first() == a.first() {
-        r.remove(0);
-        a.remove(0);
-        p += 1;
-    }
+    // prefix base advances the position. All of them at once: an allele with its
+    // sequence written out can share a hundred thousand, and taking them off one
+    // by one moved the rest of the allele each time. ──
+    let shared = to_trim(r.iter().zip(&a).take_while(|(r, a)| r == a).count(), &r, &a);
+    r.drain(..shared);
+    a.drain(..shared);
+    p += shared as u64;
 
     NormalizedVariant {
         pos: p,
@@ -226,6 +229,54 @@ mod tests {
         assert_eq!(
             (n.pos, n.ref_allele.as_str(), n.alt_allele.as_str()),
             (5, "CTAAC", "C")
+        );
+    }
+
+    /// Every pair of alleles of one to five bases: what is left is the same change, and no base of it
+    /// can go.
+    #[test]
+    fn the_trims_leave_the_change_and_nothing_else() {
+        let alleles: Vec<String> = (1..=5usize)
+            .flat_map(|len| (0..1u32 << len).map(move |bits| (len, bits)))
+            .map(|(len, bits)| {
+                let base = |i| if bits >> i & 1 == 1 { 'C' } else { 'A' };
+                (0..len).map(base).collect()
+            })
+            .collect();
+        for (r, a) in alleles
+            .iter()
+            .flat_map(|r| alleles.iter().map(move |a| (r, a)))
+        {
+            let n = normalize_variant(None, "1", 10, r, a);
+            let (reference, alternate) = (n.ref_allele.as_str(), n.alt_allele.as_str());
+            let before = &r[..(n.pos - 10) as usize];
+            let after = &r[before.len() + reference.len()..];
+            assert_eq!(*a, format!("{before}{alternate}{after}"), "{r}>{a}: {n:?}");
+            assert_eq!(*r, format!("{before}{reference}{after}"), "{r}>{a}: {n:?}");
+            let ends_differ = |end: fn(&str) -> Option<char>| end(reference) != end(alternate);
+            assert!(
+                reference.len().min(alternate.len()) == 1
+                    || (ends_differ(|s| s.chars().next()) && ends_differ(|s| s.chars().last())),
+                "{r}>{a}: {n:?}"
+            );
+        }
+    }
+
+    /// An allele with its sequence written out, beside one that is longer. Taken off one by one, its
+    /// bases were moved a million times a million.
+    #[test]
+    fn an_allele_of_a_million_bases_is_trimmed_at_once() {
+        let shared = "ACGT".repeat(250_000);
+        let n = normalize_variant(
+            None,
+            "1",
+            10,
+            &format!("{shared}GA"),
+            &format!("{shared}GC"),
+        );
+        assert_eq!(
+            (n.pos, n.ref_allele.as_str(), n.alt_allele.as_str()),
+            (1_000_011, "A", "C")
         );
     }
 
