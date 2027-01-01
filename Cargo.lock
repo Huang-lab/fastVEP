@@ -392,7 +392,6 @@ version = "0.6.2"
 dependencies = [
  "anyhow",
  "fastvep-core",
- "log",
  "serde",
  "serde_json",
  "toml",
