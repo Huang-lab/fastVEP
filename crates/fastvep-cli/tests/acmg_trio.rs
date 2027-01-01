@@ -855,6 +855,24 @@ fn a_partner_that_could_not_be_looked_up_is_not_one_that_is_not_there() {
     });
 }
 
+/// The frequency of a partner is not known where gnomAD could not be read for it, and a partner that may
+/// be frequent earns nothing.
+#[test]
+fn a_partner_of_unknown_frequency_does_not_count() {
+    let trio = trio_vcf(&[(165, "0|1", "0/1", "0/0"), (331, "1|0", "0/0", "0/1")]);
+    // gnomAD has the partner in 30% of its chromosomes, and cannot be read there
+    let damaged = world(&[(331, COMMON)], &[(331, "Pathogenic")], &trio);
+    each_way(damaged.path(), |which, all| {
+        assert_eq!(pm3_points(all, 165), 0.0, "{which}: {}", at(all, 165));
+    });
+    damage(&damaged.path().join("sa/gnomad.osa"));
+    each_way(damaged.path(), |which, all| {
+        let pm3 = criterion(at(all, 165), "PM3");
+        assert_eq!(pm3["met"], false, "{which}: {pm3}");
+        assert_eq!(pm3["evaluated"], false, "{which}: {pm3}");
+    });
+}
+
 /// The VCF is read once for the partners and once for the variants, and one that comes through a pipe
 /// can be read once. The two runs write the same, and only the piped one says that it keeps a copy.
 #[test]

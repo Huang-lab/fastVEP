@@ -141,7 +141,9 @@ impl Trio {
         };
         let mut annotated = vf.clone();
         annotator.annotate(&mut annotated, &KnownVariants::default());
-        let sources = classifier.coverage.sources_for(classifier.sources, vf);
+        // Of the annotated one, which knows the lookups that failed.
+        let coverage = classifier.coverage;
+        let sources = coverage.sources_for(classifier.sources, &annotated);
         let mut companions = Vec::new();
         for (alt, allele, clinvar) in candidates {
             // the gene, the transcript, and what the allele is there
