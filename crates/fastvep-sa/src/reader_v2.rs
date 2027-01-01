@@ -34,7 +34,7 @@ use crate::var32;
 use crate::writer_v2::{read_u32_array, Osa2Metadata};
 use anyhow::{Context, Result};
 use fastvep_cache::annotation::{AnnotationProvider, AnnotationValue, SaMetadata};
-use fastvep_core::{chrom_alias_map, resolve_contig};
+use fastvep_core::{chrom_alias_map_of, resolve_contig};
 use flate2::{Crc, Decompress, FlushDecompress, Status};
 use memmap2::Mmap;
 use std::collections::{HashMap, HashSet};
@@ -306,7 +306,7 @@ impl Osa2Reader {
 
         // Invert the alias rules over the archive's contig set once, so the
         // per-query path is a single allocation-free hash lookup.
-        let chrom_lookup = chrom_alias_map(chrom_index.keys());
+        let chrom_lookup = chrom_alias_map_of(chrom_index.keys(), &metadata.assembly);
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -362,7 +362,7 @@ impl Osa2Reader {
         self.local_cache.as_ref().unwrap_or(&CHUNKS)
     }
 
-    /// Resolve a query chromosome name (`chr1`, `1`, `chrM`, `MT`, …) to the
+    /// Resolve a query chromosome name (`chr1`, `1`, `NC_000001.11`, `chrM`, …) to the
     /// canonical on-disk name present in the archive, or `None` when the archive
     /// has no contig by any accepted spelling of that name.
     ///

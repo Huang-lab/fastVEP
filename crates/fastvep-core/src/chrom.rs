@@ -248,6 +248,26 @@ where
     map
 }
 
+/// [`chrom_alias_map`] for a source that knows its assembly: if that is a human one, each chromosome
+/// answers to its RefSeq accession as well.
+///
+/// An accession is of one assembly (`NC_000001.11` is chromosome 1 of GRCh38, and `NC_000001.10` of
+/// GRCh37), so a query in the names of the other assembly finds nothing, and not what the source has
+/// at a position that means another place there.
+pub fn chrom_alias_map_of<I, S>(canonical: I, assembly: &str) -> HashMap<String, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut map = chrom_alias_map(canonical);
+    for (accession, chromosome) in refseq_primary_accessions(assembly).unwrap_or_default() {
+        if let Some(name) = map.get(*chromosome).cloned() {
+            map.entry(accession.to_string()).or_insert(name);
+        }
+    }
+    map
+}
+
 /// Heuristic: does this name look like an NCBI RefSeq molecule accession
 /// (`NC_000017.11`, `NW_…`, `NT_…`, `NG_…`)?
 ///
@@ -302,6 +322,20 @@ pub fn refseq_primary_accessions(
         "grch37" | "hg19" | "37" | "b37" => Some(GRCH37_REFSEQ),
         _ => None,
     }
+}
+
+/// The human chromosome whose RefSeq accession this is, and the assembly that it is of: `chr1` and
+/// `GRCh38` for `NC_000001.11`. (The mitochondrion has one accession, and is of GRCh38 here.)
+pub fn chromosome_of_accession(name: &str) -> Option<(&'static str, &'static str)> {
+    if !name.starts_with("NC_") {
+        return None; // most names, for each variant
+    }
+    [("GRCh38", GRCH38_REFSEQ), ("GRCh37", GRCH37_REFSEQ)]
+        .into_iter()
+        .find_map(|(assembly, table)| {
+            let (_, chromosome) = table.iter().find(|(accession, _)| *accession == name)?;
+            Some((*chromosome, assembly))
+        })
 }
 
 /// GRCh38 primary-assembly RefSeq accessions (`GCF_000001405.26`–`.40`).
@@ -838,6 +872,48 @@ mod synonym_tests {
         let map = syn.alias_map(["1", "chr2"]);
         assert_eq!(map.get("1").map(String::as_str), Some("1"));
         assert_eq!(map.get("chr2").map(String::as_str), Some("chr2"));
+    }
+
+    #[test]
+    fn a_source_answers_to_the_accessions_of_its_own_assembly() {
+        use super::{chrom_alias_map_of, resolve_contig};
+        for (assembly, own, other) in [
+            ("GRCh38", "NC_000001.11", "NC_000001.10"),
+            ("hg19", "NC_000001.10", "NC_000001.11"),
+        ] {
+            for names in [["chr1", "chrM"], ["1", "MT"]] {
+                let map = chrom_alias_map_of(names, assembly);
+                assert_eq!(resolve_contig(&map, own), Some(names[0]));
+                assert_eq!(resolve_contig(&map, "NC_012920.1"), Some(names[1]));
+                assert_eq!(resolve_contig(&map, "chr1"), Some(names[0]));
+                // of the other assembly, and of a chromosome that the source does not have
+                assert_eq!(resolve_contig(&map, other), None);
+                assert_eq!(resolve_contig(&map, "NC_000023.11"), None);
+                assert_eq!(resolve_contig(&map, "NC_000023.10"), None);
+            }
+        }
+        // a source that is in accessions itself, and one that is not human
+        let map = chrom_alias_map_of(["NC_000001.11"], "GRCh38");
+        assert_eq!(resolve_contig(&map, "NC_000001.11"), Some("NC_000001.11"));
+        let map = chrom_alias_map_of(["1"], "GRCm39");
+        assert_eq!(resolve_contig(&map, "NC_000001.11"), None);
+    }
+
+    #[test]
+    fn an_accession_has_the_chromosome_and_the_assembly() {
+        use super::chromosome_of_accession;
+        for (name, known) in [
+            ("NC_000001.11", Some(("chr1", "GRCh38"))),
+            ("NC_000001.10", Some(("chr1", "GRCh37"))),
+            ("NC_000024.9", Some(("chrY", "GRCh37"))),
+            ("NC_012920.1", Some(("chrM", "GRCh38"))),
+            ("chr1", None),
+            ("NC_000001", None),
+            ("NC_000067.7", None), // mouse
+            ("", None),
+        ] {
+            assert_eq!(chromosome_of_accession(name), known, "{name}");
+        }
     }
 
     #[test]

@@ -722,13 +722,22 @@ impl Ba1Exception {
             self.ref_allele.as_deref(),
             self.alt.as_deref(),
         ) {
-            if self.assembly.eq_ignore_ascii_case("GRCh38")
-                && e_chrom
-                    .trim_start_matches("chr")
-                    .eq_ignore_ascii_case(chrom.trim_start_matches("chr"))
-                && e_pos == pos
+            // The list has the chromosome, and a VCF can have its RefSeq accession, which says what
+            // assembly the position is of. Asked last: the position rules out nearly every variant,
+            // and this runs for each entry of the list and each transcript.
+            let same_chromosome = || {
+                let (chrom, assembly) =
+                    fastvep_core::chromosome_of_accession(chrom).unwrap_or((chrom, "GRCh38"));
+                assembly == "GRCh38"
+                    && e_chrom
+                        .trim_start_matches("chr")
+                        .eq_ignore_ascii_case(chrom.trim_start_matches("chr"))
+            };
+            if e_pos == pos
+                && self.assembly.eq_ignore_ascii_case("GRCh38")
                 && e_ref.eq_ignore_ascii_case(ref_allele)
                 && e_alt.eq_ignore_ascii_case(alt)
+                && same_chromosome()
             {
                 return true;
             }
@@ -1319,6 +1328,24 @@ mod tests {
     /// key missing from a TOML file falls back on. Nothing else makes them agree,
     /// and a lab that omits `bs2_ad_prevalence_threshold` would otherwise get a
     /// different threshold from the one the docs and the benchmark quote.
+    /// C282Y of HFE by its position alone, as a gene symbol and an HGVS expression that do not match
+    /// the list leave it.
+    #[test]
+    fn test_an_exempt_position_is_of_one_chromosome_of_grch38() {
+        let config = AcmgConfig::default();
+        let exempt = |chrom: &str| {
+            let variant = (chrom, 26_092_913, "G", "A");
+            let found = config.frequency_exception("BA1", None, None, Some(variant));
+            found.is_some()
+        };
+        for name in ["6", "chr6", "NC_000006.12"] {
+            assert!(exempt(name), "{name}");
+        }
+        for other in ["7", "chr16", "NC_000007.14", "NC_000006.11"] {
+            assert!(!exempt(other), "{other}");
+        }
+    }
+
     #[test]
     fn test_an_empty_toml_is_the_default_config() {
         let from_empty: AcmgConfig = toml::from_str("").unwrap();

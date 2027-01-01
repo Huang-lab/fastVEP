@@ -6,7 +6,7 @@
 use crate::common::OSA_MAGIC;
 use crate::payload;
 use anyhow::Result;
-use fastvep_core::{chrom_alias_map, resolve_contig};
+use fastvep_core::{chrom_alias_map_of, resolve_contig};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -75,7 +75,7 @@ impl SaIndex {
     /// queries without needing a separate finalize step.
     pub fn add_block(&mut self, chrom: &str, block_ref: BlockRef) {
         if !self.chromosomes.contains_key(chrom) {
-            for (alias, canonical) in chrom_alias_map([chrom]) {
+            for (alias, canonical) in chrom_alias_map_of([chrom], &self.header.assembly) {
                 self.chrom_lookup.entry(alias).or_insert(canonical);
             }
         }
@@ -88,12 +88,12 @@ impl SaIndex {
     /// Recompute the alias → on-disk-key map from `chromosomes`. Run after
     /// loading an index or mutating `chromosomes` directly.
     fn rebuild_chrom_lookup(&mut self) {
-        self.chrom_lookup = chrom_alias_map(self.chromosomes.keys());
+        self.chrom_lookup = chrom_alias_map_of(self.chromosomes.keys(), &self.header.assembly);
     }
 
     /// Resolve a chromosome name to the on-disk key, tolerating `chr*` vs
-    /// bare naming and mitochondrial aliases. Returns `None` if no alias is
-    /// present in the index.
+    /// bare naming, mitochondrial aliases and the RefSeq accessions of the
+    /// database's assembly. Returns `None` if no alias is present in the index.
     ///
     /// Public so the reader's `preload` resolves chromosomes through exactly the
     /// same path as `find_blocks`; they used to have two copies of the alias

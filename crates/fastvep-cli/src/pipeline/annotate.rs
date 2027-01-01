@@ -493,10 +493,7 @@ struct SequenceWork {
 /// say something about a variant on a contig with no gene model, and VEP has neither. A run in which
 /// not one record is on a known contig, and which has no other source to give it a use, is an error:
 /// a run that annotates nothing is a naming mistake.
-/// How many contigs of a VCF that the run does not know it says so for, one by one; the rest are in
-/// the summary. (A GRCh38 analysis set has thousands of alternate contigs.)
-const CONTIGS_SAID: usize = 10;
-
+#[derive(Default)]
 struct ContigCheck {
     known: std::collections::HashSet<String>,
     /// Every spelling of every contig in `known` ([`fastvep_core::resolve_contig`]), so that a
@@ -510,8 +507,13 @@ struct ContigCheck {
     on_known: u64,
 }
 
+/// How many contigs of a VCF that the run does not know it says so for, one by one; the rest are in
+/// the summary. (A GRCh38 analysis set has thousands of alternate contigs.)
+const CONTIGS_SAID: usize = 10;
+
 impl ContigCheck {
-    fn new(
+    /// The contigs of the gene models and the reference.
+    fn of_genes(
         transcripts: &[Transcript],
         gff3_specs: &[Gff3Spec],
         seq_provider: Option<&dyn SequenceProvider>,
@@ -548,19 +550,29 @@ impl ContigCheck {
         Self {
             known,
             spellings,
-            last: None,
-            unknown: Default::default(),
-            on_known: 0,
+            ..Default::default()
         }
+    }
+
+    /// The contigs of the databases of `--sa-dir` together; `None` if one cannot say which it has.
+    fn of_databases(databases: &[Box<dyn AnnotationProvider>]) -> Option<Self> {
+        let mut check = Self::default();
+        for database in databases {
+            let names = database.chromosomes()?;
+            let assembly = &database.metadata().assembly;
+            let spellings = fastvep_core::chrom_alias_map_of(&names, assembly);
+            check.spellings.extend(spellings);
+            check.known.extend(names);
+        }
+        (!databases.is_empty()).then_some(check)
     }
 
     fn is_known(&self, chrom: &str) -> bool {
         fastvep_core::resolve_contig(&self.spellings, chrom).is_some()
     }
 
-    /// Note a record on `chrom`, and say so, once for the contig and for the first few, if the run
-    /// does not know the contig.
-    fn note(&mut self, chrom: &str) {
+    /// Note a record on `chrom`, and whether it is the first on a contig that the run does not know.
+    fn note(&mut self, chrom: &str) -> bool {
         let known = match &self.last {
             Some((last, known)) if last == chrom => *known,
             _ => {
@@ -571,11 +583,16 @@ impl ContigCheck {
         };
         if known {
             self.on_known += 1;
-            return;
+            return false;
         }
         let count = self.unknown.entry(chrom.to_string()).or_default();
         *count += 1;
-        if *count == 1 && self.unknown.len() <= CONTIGS_SAID {
+        *count == 1
+    }
+
+    /// [`Self::note`] for the gene models, which says so of the first few contigs they do not have.
+    fn note_for_genes(&mut self, chrom: &str) {
+        if self.note(chrom) && self.unknown.len() <= CONTIGS_SAID {
             let same_name = self
                 .known
                 .iter()
@@ -589,35 +606,43 @@ impl ContigCheck {
         }
     }
 
+    /// The first of a list of contigs.
+    fn listed(names: impl ExactSizeIterator<Item = String>) -> String {
+        let more = names.len().saturating_sub(8);
+        let mut shown: Vec<String> = names.take(8).collect();
+        if more > 0 {
+            shown.push(format!("and {more} more"));
+        }
+        shown.join(", ")
+    }
+
+    /// How many records are on contigs that the run does not know, and which these are.
+    fn skipped(&self) -> Option<(u64, String)> {
+        let counted = self.unknown.iter().map(|(name, n)| format!("{name} ({n})"));
+        (!self.unknown.is_empty()).then(|| (self.unknown.values().sum(), Self::listed(counted)))
+    }
+
+    /// What the databases had nothing for because of where it is. It is not an error: a VCF of the
+    /// mitochondrion has nothing in a gnomAD of the nuclear genome.
+    fn finish_for_databases(&self) {
+        if let Some((skipped, unknown)) = self.skipped() {
+            eprintln!(
+                "warning: {skipped} record(s) are on contigs that no database of --sa-dir has, and have no annotation from them: {unknown}"
+            );
+        }
+    }
+
     /// The summary of a run, and the error of one that annotated nothing: `other_source` is whether
     /// the run has a `--sa-dir` or a variation cache, which can annotate a variant that no gene
     /// model reaches.
-    fn finish(&self, other_source: bool) -> Result<()> {
-        if self.unknown.is_empty() {
+    fn finish_for_genes(&self, other_source: bool) -> Result<()> {
+        let Some((skipped, unknown)) = self.skipped() else {
             return Ok(());
-        }
-        let list = |names: Vec<(&String, String)>| {
-            let mut shown: Vec<String> = names
-                .iter()
-                .take(8)
-                .map(|(n, extra)| format!("{n}{extra}"))
-                .collect();
-            if names.len() > 8 {
-                shown.push(format!("and {} more", names.len() - 8));
-            }
-            shown.join(", ")
         };
-        let skipped: u64 = self.unknown.values().sum();
-        let unknown = list(
-            self.unknown
-                .iter()
-                .map(|(n, c)| (n, format!(" ({c})")))
-                .collect(),
-        );
         if self.on_known == 0 && !other_source {
             let mut known: Vec<&String> = self.known.iter().collect();
             known.sort();
-            let known = list(known.into_iter().map(|n| (n, String::new())).collect());
+            let known = Self::listed(known.into_iter().cloned());
             return Err(anyhow::anyhow!(
                 "none of the {skipped} records of the VCF is on a contig of the gene models or the reference: \
                  the VCF has {unknown}, and they have {known}. `chr1` and `1`, `chrM` and `MT`, and the UCSC \
@@ -859,7 +884,7 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
     let mut contig_check = if sa_only {
         None
     } else {
-        Some(ContigCheck::new(
+        Some(ContigCheck::of_genes(
             &transcripts,
             &gff3_specs,
             seq_provider.as_deref(),
@@ -923,6 +948,8 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
             config.sa_dir.as_deref().unwrap_or("")
         );
     }
+
+    let mut database_contigs = ContigCheck::of_databases(&sa_providers);
 
     // Load gene-level annotation providers (.oga files).
     // Skipped in --sa-only mode: gene-level SA needs a gene symbol from
@@ -1360,6 +1387,9 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
             match vcf_parser.next_variant()? {
                 Some(vf) => {
                     if let Some(check) = contig_check.as_mut() {
+                        check.note_for_genes(&vf.position.chromosome);
+                    }
+                    if let Some(check) = database_contigs.as_mut() {
                         check.note(&vf.position.chromosome);
                     }
                     batch.push((vf, KnownVariants::default()));
@@ -1474,7 +1504,10 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
         );
     }
     if let Some(check) = &contig_check {
-        check.finish(!sa_providers.is_empty() || var_provider.is_some())?;
+        check.finish_for_genes(!sa_providers.is_empty() || var_provider.is_some())?;
+    }
+    if let Some(check) = &database_contigs {
+        check.finish_for_databases();
     }
 
     release_in_background(transcript_provider);
