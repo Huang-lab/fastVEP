@@ -999,6 +999,39 @@ fn one_copy_of_an_allele_is_not_a_homozygote() {
 
 // ── De novo ────────────────────────────────────────────────────────────────────────────────────
 
+/// A child who is homozygous for what neither parent has is a wrong genotype. It was de novo, and in
+/// trans with itself: with the rarity that was Likely pathogenic, three times over in the trio of
+/// GIAB. One copy beside the reference is de novo, and nothing in trans.
+#[test]
+fn a_child_homozygous_for_what_neither_parent_has_has_neither_ps2_nor_pm3() {
+    for (child, ps2, pm3_is) in [
+        ("1/1:30:99", None, None),
+        ("0/1:30:99", Some(true), Some(false)),
+    ] {
+        let tmp = world(
+            &[(165, RARE)],
+            &[(171, "Benign")],
+            &trio_vcf(&[(165, child, "0/0:30:99", "0/0:30:99")]),
+        );
+        each_way(tmp.path(), |which, all| {
+            let result = at(all, 165);
+            let verdict = |it: &Value| {
+                let evaluated = it["evaluated"].as_bool().unwrap();
+                evaluated.then(|| it["met"].as_bool().unwrap())
+            };
+            assert_eq!(
+                (verdict(criterion(result, "PS2")), verdict(pm3(result))),
+                (ps2, pm3_is),
+                "{which} {child}: {result}"
+            );
+            assert_eq!(
+                result["classification"], "UncertainSignificance",
+                "{which} {child}: {result}"
+            );
+        });
+    }
+}
+
 /// A child and one parent. The father was not tested, so what the mother lacks can have come from
 /// him: SVI awards no points "if the parents have not been tested for parentage or for the variant",
 /// and PM6 at Moderate was given to everything that the child had from him.

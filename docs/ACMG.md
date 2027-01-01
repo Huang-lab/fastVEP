@@ -1311,6 +1311,9 @@ The parentage is all that separates the two (ClinGen SVI, "Recommendation for De
 Both parents have to be tested: "If the parents have not been tested for parentage or for the variant, no points should be awarded."
 So neither criterion is evaluated for a child with one parent, or where the genotype of a parent is missing or below the thresholds, because the parent who is not known can have passed the variant on.
 A parent who has the variant settles the question whatever is known of the other: it is not de novo.
+And the child has to be heterozygous.
+A child who is homozygous for what neither parent has would have two new mutations of one base, so one of the three genotypes is wrong, and neither these two criteria nor PM3 are evaluated.
+The X, the Y and the mitochondrial genome are left out of that, because the one chromosome of a male is written `1/1` as well as `1`.
 
 The recommendation asks for two things that the classification does not apply.
 Its points depend on whether the patient's phenotype is the gene's and how specific it is, which a VCF does not say, so the strengths are those of Richards 2015 and the phenotype is for the reader to judge.

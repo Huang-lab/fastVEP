@@ -17,6 +17,7 @@
 use crate::config::{AcmgConfig, TrioConfig};
 use crate::sa_extract::{ClassificationInput, GenotypeInfo};
 use crate::types::{EvidenceCriterion, EvidenceDirection, EvidenceStrength};
+use fastvep_core::same_contig;
 
 /// PS2: De novo (both maternity and paternity confirmed) in a patient with the disease.
 pub(super) fn evaluate_ps2(input: &ClassificationInput, config: &AcmgConfig) -> EvidenceCriterion {
@@ -108,7 +109,12 @@ fn de_novo(input: &ClassificationInput, trio: &TrioConfig) -> DeNovo {
             unknown.push(who);
         }
     }
-    if unknown.is_empty() {
+    if homozygous_for_what_neither_parent_has(input, trio) {
+        answer(
+            None,
+            "Proband is homozygous for a variant that neither parent has: two new mutations of one base are a wrong genotype and not a de novo variant".into(),
+        )
+    } else if unknown.is_empty() {
         answer(
             Some(true),
             "De novo: proband carries the variant and neither parent does, each by a genotype that passes the quality thresholds".into(),
@@ -124,6 +130,41 @@ fn de_novo(input: &ClassificationInput, trio: &TrioConfig) -> DeNovo {
             ),
         )
     }
+}
+
+/// Whether the proband has on both chromosomes what neither parent has on any.
+///
+/// It takes two new mutations of a base into the same one, so what it says is that a genotype is
+/// wrong, and it is evidence of nothing: neither of a de novo variant, which a child is heterozygous
+/// for, nor of a recessive one (PM3). 33 of the 1,655 variants that GIAB's trio has in HG002 alone
+/// are of this kind, and three of them, within four bases of each other, were Likely pathogenic.
+///
+/// It is not so where a person can have one chromosome, whose genotype is written `1/1` as well as
+/// `1`: the X and the Y of a male, and the mitochondrial genome.
+pub(super) fn homozygous_for_what_neither_parent_has(
+    input: &ClassificationInput,
+    trio: &TrioConfig,
+) -> bool {
+    let lacks = |parent: &Option<GenotypeInfo>| {
+        parent.as_ref().is_some_and(|genotype| {
+            genotype.lacks_variant() && genotype.passes_quality(trio.min_depth, trio.min_gq)
+        })
+    };
+    let proband = input.proband_genotype.as_ref();
+    let chromosome = input.variant_coordinates.as_ref().map(|(name, ..)| name);
+    proband.is_some_and(GenotypeInfo::is_hom_alt)
+        && lacks(&input.mother_genotype)
+        && lacks(&input.father_genotype)
+        && !chromosome.is_some_and(|name| can_be_the_only_one(name))
+}
+
+/// Whether a person can have one copy of a chromosome, by its name or its RefSeq accession.
+fn can_be_the_only_one(chromosome: &str) -> bool {
+    let accession = chromosome.split('.').next().unwrap_or_default();
+    ["X", "Y", "MT"]
+        .iter()
+        .any(|name| same_contig(chromosome, name))
+        || matches!(accession, "NC_000023" | "NC_000024" | "NC_012920")
 }
 
 fn assess(
@@ -335,6 +376,41 @@ mod tests {
                 (None, Some(false)),
                 "{proband:?} {mother:?} {father:?}"
             );
+        }
+    }
+
+    /// Two new mutations of one base, or a genotype that is wrong.
+    #[test]
+    fn a_child_homozygous_for_what_neither_parent_has_is_not_de_novo() {
+        let verdict = |chromosome: &str, proband: GenotypeInfo| {
+            let mut input = minimal_input();
+            input.variant_coordinates = Some((chromosome.into(), 100, "C".into(), "T".into()));
+            input.proband_genotype = Some(proband);
+            (input.mother_genotype, input.father_genotype) = (without(), without());
+            let config = AcmgConfig {
+                trio: Some(trio()),
+                ..Default::default()
+            };
+            let ps2 = evaluate_ps2(&input, &config);
+            ps2.evaluated.then_some(ps2.met)
+        };
+        for autosome in ["1", "chr17", "NC_000017.11", "chr16_KI270728v1_random"] {
+            assert_eq!(verdict(autosome, genotype(2, 0)), None, "{autosome}");
+            assert_eq!(verdict(autosome, genotype(1, 1)), Some(true), "{autosome}");
+        }
+        // a male's X is written both ways
+        for one in [
+            "X",
+            "chrX",
+            "NC_000023.11",
+            "chrY",
+            "NC_000024.10",
+            "MT",
+            "chrM",
+        ] {
+            for copies in [1, 2] {
+                assert_eq!(verdict(one, genotype(copies, 0)), Some(true), "{one}");
+            }
         }
     }
 

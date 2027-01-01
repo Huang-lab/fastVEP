@@ -602,6 +602,19 @@ fn evaluate_pm3(
         );
     }
 
+    if config
+        .trio
+        .as_ref()
+        .is_some_and(|trio| super::de_novo::homozygous_for_what_neither_parent_has(input, trio))
+    {
+        return pm3_not_met(
+            false,
+            "Proband is homozygous for a variant that neither parent has: one of the genotypes is wrong"
+                .to_string(),
+            details,
+        );
+    }
+
     let mut points: f64 = 0.0;
     let mut breakdown: Vec<String> = Vec::new();
 
