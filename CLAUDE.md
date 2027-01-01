@@ -38,6 +38,7 @@ cargo test --workspace                                 # all must pass
 CI runs exactly these three, in this order, the last two with `--locked`.
 A change to `Cargo.toml` therefore comes with its `Cargo.lock`.
 The lint set lives in `[workspace.lints]` in the root `Cargo.toml`, so a local `cargo clippy` sees what CI sees; the only difference is `-D`.
+That holds for one compiler, and CI installs the newest stable on every run: `rustup update stable` comes before the loop.
 
 Keep that set narrow.
 Every lint in it is one the workspace currently satisfies, which is what makes a warning worth reading.
