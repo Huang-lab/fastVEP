@@ -138,11 +138,7 @@ pub fn parse_score_tsv<R: BufRead>(
 ) -> Result<Vec<AnnotationRecord>> {
     let mut records: Vec<_> =
         iter_score_tsv(reader, chrom_to_idx, zero_based).collect::<Result<_>>()?;
-    records.sort_by(|a, b| {
-        a.chrom_idx
-            .cmp(&b.chrom_idx)
-            .then(a.position.cmp(&b.position))
-    });
+    crate::common::sort_by_place(&mut records);
     Ok(records)
 }
 
@@ -248,11 +244,7 @@ pub fn parse_wigfix<R: BufRead>(
     chrom_to_idx: &HashMap<String, u16>,
 ) -> Result<Vec<AnnotationRecord>> {
     let mut records: Vec<_> = iter_wigfix(reader, chrom_to_idx).collect::<Result<_>>()?;
-    records.sort_by(|a, b| {
-        a.chrom_idx
-            .cmp(&b.chrom_idx)
-            .then(a.position.cmp(&b.position))
-    });
+    crate::common::sort_by_place(&mut records);
     Ok(records)
 }
 

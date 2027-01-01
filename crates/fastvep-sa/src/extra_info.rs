@@ -17,6 +17,7 @@
 //! lists the encoding to use for common keys.
 
 use crate::fields::{Field, FieldType};
+use crate::vcf::Info;
 use anyhow::{bail, Context, Result};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -265,12 +266,12 @@ impl Column {
 
     /// The raw value of this key for one alternate allele, or `None` when the
     /// record does not carry it or carries VCF's missing value.
-    fn raw<'m>(&self, info_map: &'m HashMap<String, String>, allele_idx: usize) -> Option<&'m str> {
-        let value = info_map.get(&self.key)?;
+    fn raw<'l>(&self, info: &Info<'l>, allele_idx: usize) -> Option<&'l str> {
+        let value = info.get(&self.key)?;
         let one = match self.arity {
             Arity::Allele => value.split(',').nth(allele_idx),
             Arity::AlleleAfterRef => value.split(',').nth(allele_idx + 1),
-            Arity::Site | Arity::Flag => Some(value.as_str()),
+            Arity::Site | Arity::Flag => Some(value),
         };
         one.filter(|v| !v.is_empty() && *v != ".")
     }
@@ -437,11 +438,7 @@ impl ExtraInfo {
     /// `.osa2` would answer with 0 or the top of the range, which reads as data (see
     /// [`Column::float_fits`]). An Integer the column cannot hold is stored as missing,
     /// as `--extra-info` documents, because that one is visibly absent in every query.
-    pub fn encode(
-        &self,
-        info_map: &HashMap<String, String>,
-        allele_idx: usize,
-    ) -> Result<Vec<u32>> {
+    pub(crate) fn encode(&self, info: &Info<'_>, allele_idx: usize) -> Result<Vec<u32>> {
         let mut vocabularies = self.vocabularies.borrow_mut();
         self.columns
             .iter()
@@ -449,9 +446,9 @@ impl ExtraInfo {
             .map(|(column, vocabulary)| {
                 let field = &column.field;
                 if column.kind == Kind::Flag {
-                    return Ok(u32::from(info_map.contains_key(&column.key)));
+                    return Ok(u32::from(info.has(&column.key)));
                 }
-                let Some(raw) = column.raw(info_map, allele_idx) else {
+                let Some(raw) = column.raw(info, allele_idx) else {
                     return Ok(field.missing_value);
                 };
                 Ok(match column.kind {
@@ -476,21 +473,16 @@ impl ExtraInfo {
 
     /// The JSON members of the extra columns for one alternate allele, for a v1 `.osa`.
     /// An absent value and an unset flag write nothing, as the built-in columns do.
-    pub fn json_members(
-        &self,
-        info_map: &HashMap<String, String>,
-        allele_idx: usize,
-        out: &mut Vec<String>,
-    ) {
+    pub(crate) fn json_members(&self, info: &Info<'_>, allele_idx: usize, out: &mut Vec<String>) {
         for column in &self.columns {
             let alias = &column.field.alias;
             if column.kind == Kind::Flag {
-                if info_map.contains_key(&column.key) {
+                if info.has(&column.key) {
                     out.push(format!("\"{alias}\":true"));
                 }
                 continue;
             }
-            let Some(raw) = column.raw(info_map, allele_idx) else {
+            let Some(raw) = column.raw(info, allele_idx) else {
                 continue;
             };
             match column.kind {
@@ -556,20 +548,9 @@ mod tests {
         ExtraInfo::resolve(&entries(list), &header(), &["allAf".to_string()])
     }
 
-    fn info(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    }
-
-    fn json(
-        extra: &ExtraInfo,
-        info_map: &HashMap<String, String>,
-        allele_idx: usize,
-    ) -> serde_json::Value {
+    fn json(extra: &ExtraInfo, info: &Info<'_>, allele_idx: usize) -> serde_json::Value {
         let mut members = Vec::new();
-        extra.json_members(info_map, allele_idx, &mut members);
+        extra.json_members(info, allele_idx, &mut members);
         serde_json::from_str(&format!("{{{}}}", members.join(","))).unwrap()
     }
 
@@ -682,11 +663,7 @@ mod tests {
     #[test]
     fn test_values_are_sliced_per_allele_by_number() {
         let extra = resolve(&["AC_nfe", "AN_nfe", "AD_ish"]).unwrap();
-        let record = info(&[
-            ("AC_nfe", "30,7"),
-            ("AN_nfe", "60000"),
-            ("AD_ish", "100,30,7"),
-        ]);
+        let record = Info::of("AC_nfe=30,7;AN_nfe=60000;AD_ish=100,30,7");
         assert_eq!(extra.encode(&record, 0).unwrap(), vec![30, 60000, 30]);
         assert_eq!(extra.encode(&record, 1).unwrap(), vec![7, 60000, 7]);
     }
@@ -694,7 +671,7 @@ mod tests {
     #[test]
     fn test_absent_and_dot_values_are_missing() {
         let extra = resolve(&["AC_nfe", "fafmax_faf99_max:af", "lcr"]).unwrap();
-        let record = info(&[("AC_nfe", ".")]);
+        let record = Info::of("AC_nfe=.");
         assert_eq!(
             extra.encode(&record, 0).unwrap(),
             vec![u32::MAX, u32::MAX, 0]
@@ -712,13 +689,9 @@ mod tests {
             "lcr",
         ])
         .unwrap();
-        let record = info(&[
-            ("AC_nfe", "30"),
-            ("fafmax_faf99_max", "0.0003"),
-            ("InbreedingCoeff", "-0.25"),
-            ("fafmax_faf95_max_gen_anc", "nfe"),
-            ("lcr", ""),
-        ]);
+        let record = Info::of(
+            "AC_nfe=30;fafmax_faf99_max=0.0003;InbreedingCoeff=-0.25;fafmax_faf95_max_gen_anc=nfe;lcr",
+        );
         let v = json(&extra, &record, 0);
         assert_eq!(v["nfeAc"], 30);
         assert!((v["faf99Max"].as_f64().unwrap() - 0.0003).abs() < 1e-12);
@@ -742,10 +715,9 @@ mod tests {
         let extra = resolve(&["fafmax_faf95_max_gen_anc"]).unwrap();
         let codes: Vec<u32> = ["nfe", "afr", "nfe"]
             .iter()
-            .map(|g| {
-                extra
-                    .encode(&info(&[("fafmax_faf95_max_gen_anc", g)]), 0)
-                    .unwrap()[0]
+            .map(|group| {
+                let record = format!("fafmax_faf95_max_gen_anc={group}");
+                extra.encode(&Info::of(&record), 0).unwrap()[0]
             })
             .collect();
         assert_eq!(codes, vec![0, 1, 0]);
@@ -759,7 +731,7 @@ mod tests {
     fn test_a_negative_integer_is_missing_unless_signed() {
         let unsigned = resolve(&["AC_nfe"]).unwrap();
         let signed = resolve(&["AC_nfe:z"]).unwrap();
-        let record = info(&[("AC_nfe", "-3")]);
+        let record = Info::of("AC_nfe=-3");
         assert_eq!(unsigned.encode(&record, 0).unwrap(), vec![u32::MAX]);
         assert_eq!(json(&unsigned, &record, 0), serde_json::json!({}));
         let stored = signed.encode(&record, 0).unwrap()[0];
@@ -777,11 +749,12 @@ mod tests {
             (&signed, "3000000000"),
             (&signed, "-2147483648"),
         ] {
-            let record = info(&[("AC_nfe", value)]);
+            let record = format!("AC_nfe={value}");
+            let record = Info::of(&record);
             assert_eq!(extra.encode(&record, 0).unwrap(), vec![u32::MAX], "{value}");
             assert_eq!(json(extra, &record, 0), serde_json::json!({}), "{value}");
         }
-        let top = info(&[("AC_nfe", "4294967294")]);
+        let top = Info::of("AC_nfe=4294967294");
         assert_eq!(json(&unsigned, &top, 0)["AC_nfe"], 4294967294_u64);
         assert_eq!(unsigned.encode(&top, 0).unwrap(), vec![u32::MAX - 1]);
     }
@@ -790,7 +763,9 @@ mod tests {
     fn test_a_float_the_encoding_cannot_hold_stops_the_build() {
         let unsigned = resolve(&["InbreedingCoeff:af"]).unwrap();
         let signed = resolve(&["InbreedingCoeff:signed"]).unwrap();
-        let encode = |extra: &ExtraInfo, v: &str| extra.encode(&info(&[("InbreedingCoeff", v)]), 0);
+        let encode = |extra: &ExtraInfo, v: &str| {
+            extra.encode(&Info::of(&format!("InbreedingCoeff={v}")), 0)
+        };
 
         // A negative value would be stored as 0, and a huge one as the top of the range.
         let err = encode(&unsigned, "-0.25").unwrap_err().to_string();
@@ -821,7 +796,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        let record = info(&[("site_text", "a,b")]);
+        let record = Info::of("site_text=a,b");
         assert_eq!(json(&extra, &record, 1)["site_text"], "a,b");
     }
 
@@ -840,7 +815,7 @@ mod tests {
     #[test]
     fn test_a_text_value_is_escaped_in_json() {
         let extra = resolve(&["fafmax_faf95_max_gen_anc"]).unwrap();
-        let record = info(&[("fafmax_faf95_max_gen_anc", "a\"b\\c")]);
+        let record = Info::of("fafmax_faf95_max_gen_anc=a\"b\\c");
         assert_eq!(
             json(&extra, &record, 0)["fafmax_faf95_max_gen_anc"],
             "a\"b\\c"

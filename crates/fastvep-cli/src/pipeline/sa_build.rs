@@ -613,7 +613,7 @@ pub fn run_sa_build(
                 &chrom_map,
                 &chrom_list,
                 show_progress,
-                |r, m| fastvep_sa::sources::spliceai::iter_spliceai_vcf(r, m),
+                fastvep_sa::sources::spliceai::iter_spliceai_vcf,
             );
         }
         "gnomad" => {
@@ -624,13 +624,7 @@ pub fn run_sa_build(
                 &chrom_map,
                 &chrom_list,
                 show_progress,
-                move |r, m| {
-                    let records = fastvep_sa::sources::gnomad::iter_gnomad_vcf(r, m);
-                    match extra {
-                        Some(extra) => records.with_extra_info(extra),
-                        None => records,
-                    }
-                },
+                move |r, m| fastvep_sa::sources::gnomad::iter_gnomad_vcf(r, m, extra),
             );
         }
         "dbsnp" => {
@@ -641,7 +635,7 @@ pub fn run_sa_build(
                 &chrom_map,
                 &chrom_list,
                 show_progress,
-                |r, m| fastvep_sa::sources::dbsnp::iter_dbsnp_vcf(r, m),
+                fastvep_sa::sources::dbsnp::iter_dbsnp_vcf,
             );
         }
         "topmed" => {
@@ -652,7 +646,7 @@ pub fn run_sa_build(
                 &chrom_map,
                 &chrom_list,
                 show_progress,
-                |r, m| fastvep_sa::sources::topmed::iter_topmed_vcf(r, m),
+                fastvep_sa::sources::topmed::iter_topmed_vcf,
             );
         }
         "alphamissense" => {
@@ -937,11 +931,10 @@ pub fn run_sa_build_v2(
             let (buf_reader, meter) = open_sa_reader_with_meter(input, show_progress)?;
             let mut fields = gnomad::gnomad_osa2_fields();
             let extra_offset = fields.len();
-            let mut records = gnomad::iter_gnomad_osa2(buf_reader, &chrom_map);
             if let Some(extra) = &extra {
                 fields.extend(extra.fields());
-                records = records.with_extra_info(std::rc::Rc::clone(extra));
             }
+            let records = gnomad::iter_gnomad_osa2(buf_reader, &chrom_map, extra.clone());
             // A Type=String extra column learns its vocabulary while the records stream, so its
             // table is handed over after the last one.
             finish_osa2_build_deferred(
@@ -969,12 +962,7 @@ pub fn run_sa_build_v2(
             // writer takes ownership of it. Keep separate copies so both can
             // live through the streaming loop.
             let bridge_fields = fields.clone();
-            let mut v1 = onekg::parse_onekg_vcf(buf_reader, &chrom_map)?;
-            v1.sort_by(|a, b| {
-                a.chrom_idx
-                    .cmp(&b.chrom_idx)
-                    .then(a.position.cmp(&b.position))
-            });
+            let v1 = onekg::parse_onekg_vcf(buf_reader, &chrom_map)?;
             let records = bridge_v1_records(v1.into_iter().map(Ok), &chrom_list, &bridge_fields);
             finish_osa2_build(
                 &out_path,
@@ -1098,22 +1086,12 @@ pub fn run_sa_build_v2(
                 }
             );
             let (buf_reader, meter) = open_sa_reader_with_meter(input, show_progress)?;
-            let mut v1 = fastvep_sa::custom::parse_custom_vcf(
+            let v1 = fastvep_sa::custom::parse_custom_vcf(
                 buf_reader,
                 &chrom_map,
                 &resolved_name,
                 info_fields,
             )?;
-            // `parse_custom_vcf` already returns (chrom_idx, position) order, but
-            // the v2 streaming writer *hard-fails* on a reopened chunk rather
-            // than degrading, so re-establish the ordering at the boundary
-            // instead of depending on a cross-crate invariant. A no-op on
-            // already-sorted input; same belt-and-braces as the onekg arm above.
-            v1.sort_by(|a, b| {
-                a.chrom_idx
-                    .cmp(&b.chrom_idx)
-                    .then(a.position.cmp(&b.position))
-            });
             let records = bridge_v1_raw_blobs(v1.into_iter().map(Ok), &chrom_list);
             finish_osa2_build(
                 &out_path,

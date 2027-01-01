@@ -4,9 +4,10 @@
 //! that get indexed and queried at annotation time.
 
 use crate::common::{normalize_chrom, AnnotationRecord};
+use crate::vcf::{self, info_pairs, Records, VcfLine, VcfSource};
 use crate::writer_v2::Osa2Metadata;
 use anyhow::{Context, Result};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::BufRead;
 
 /// `.osa2` metadata for a user-supplied VCF, keyed by the display/JSON `name`
@@ -51,100 +52,44 @@ pub fn parse_custom_vcf<R: BufRead>(
     name: &str,
     info_fields: &[String],
 ) -> Result<Vec<AnnotationRecord>> {
-    let mut records = Vec::new();
+    vcf::collect(reader, chrom_to_idx, CustomVcf { name, info_fields })
+}
 
-    for line in reader.lines() {
-        let line = line.context("Reading custom VCF")?;
-        // Strip CRLF from Windows-produced VCFs. `BufRead::lines` only
-        // strips `\n`, so without this the last INFO value carries a
-        // trailing `\r` that breaks downstream serde_json parsing.
-        let line = line.trim_end_matches('\r');
-        if line.starts_with('#') {
-            continue;
-        }
+struct CustomVcf<'n> {
+    name: &'n str,
+    info_fields: &'n [String],
+}
 
-        let fields: Vec<&str> = line.splitn(9, '\t').collect();
-        if fields.len() < 8 {
-            continue;
-        }
+impl VcfSource for CustomVcf<'_> {
+    type Record = AnnotationRecord;
+    const NAME: &'static str = "custom";
 
-        let chrom = normalize_chrom(fields[0]);
-        let chrom_idx = match chrom_to_idx.get(&chrom) {
-            Some(&idx) => idx,
-            None => continue,
-        };
-
-        let pos: u32 = match fields[1].parse() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-
-        let ref_allele = fields[3].to_string();
-        let alt_field = fields[4];
-        let info = fields[7];
-
-        let info_map = parse_info(info);
-
-        // Pre-split ALTs once so we can both iterate to emit records and
-        // know `n_alts` for per-allele INFO splitting.
-        let alts: Vec<&str> = alt_field
-            .split(',')
-            .filter(|a| *a != "." && *a != "*")
+    fn read(&mut self, line: &VcfLine<'_>, out: &mut Records<AnnotationRecord>) -> Result<()> {
+        // A flag has a value that is true of it, so that a filter that looks the
+        // key up by name finds one.
+        let mut wanted: Vec<(&str, &str)> = info_pairs(line.info)
+            .filter(|(key, _)| {
+                self.info_fields.is_empty() || self.info_fields.iter().any(|field| field == key)
+            })
+            .map(|(key, value)| (key, value.unwrap_or("true")))
             .collect();
-        if alts.is_empty() {
-            continue;
-        }
-        let n_alts = alts.len();
-
-        for (alt_idx, alt) in alts.iter().enumerate() {
-            // Build the JSON object for *this specific ALT* using serde_json
-            // so escaping is correct for control chars, tabs, embedded
-            // quotes, etc. Per-allele INFO arrays (Number=A / Number=R)
-            // get the right slice; everything else is shared verbatim
-            // across alts.
-            let mut obj = serde_json::Map::new();
-            let mut push = |key: &str, val: &str| {
-                obj.insert(key.to_string(), serde_json::Value::String(val.to_string()));
-            };
-            if info_fields.is_empty() {
-                for (key, val) in &info_map {
-                    let v = pick_per_allele(val, alt_idx, n_alts);
-                    push(key, v);
-                }
-            } else {
-                for field in info_fields {
-                    if let Some(val) = info_map.get(field.as_str()) {
-                        let v = pick_per_allele(val, alt_idx, n_alts);
-                        push(field, v);
-                    }
-                }
+        // A file that is built twice is to be the same file twice.
+        wanted.sort_by_key(|(key, _)| *key);
+        for (number, allele) in line.alleles() {
+            let mut object: serde_json::Map<_, _> = wanted
+                .iter()
+                .map(|(key, value)| {
+                    let value = pick_per_allele(value, number, line.allele_count());
+                    (key.to_string(), serde_json::Value::from(value))
+                })
+                .collect();
+            if object.is_empty() {
+                object.insert("source".into(), self.name.into());
             }
-            if obj.is_empty() {
-                obj.insert(
-                    "source".to_string(),
-                    serde_json::Value::String(name.to_string()),
-                );
-            }
-            // `serde_json::to_string` on a `Map<String, Value>` produces
-            // a well-formed JSON object string.
-            let json = serde_json::to_string(&obj).unwrap_or_else(|_| "{}".to_string());
-
-            records.push(AnnotationRecord {
-                chrom_idx,
-                position: pos,
-                ref_allele: ref_allele.clone(),
-                alt_allele: (*alt).to_string(),
-                json,
-            });
+            out.push_json(line, allele, serde_json::Value::Object(object).to_string());
         }
+        Ok(())
     }
-
-    records.sort_by(|a, b| {
-        a.chrom_idx
-            .cmp(&b.chrom_idx)
-            .then(a.position.cmp(&b.position))
-    });
-    Ok(records)
 }
 
 /// Pick the per-allele value out of a possibly-arrayed INFO field.
@@ -258,34 +203,6 @@ pub fn parse_custom_bed<R: BufRead>(
     Ok(records)
 }
 
-/// Parse a VCF INFO field into a deterministic `(key → value)` map.
-///
-/// `BTreeMap` (not `HashMap`) so iteration order is stable across runs —
-/// this directly affects the byte layout of the resulting `.osa` and is
-/// what makes the build content-hash-reproducible.
-fn parse_info(info: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for pair in info.split(';') {
-        let pair = pair.trim();
-        if pair.is_empty() {
-            continue;
-        }
-        match pair.split_once('=') {
-            Some((k, v)) => {
-                map.insert(k.to_string(), v.to_string());
-            }
-            // Flag-style INFO entry (e.g. `SOMATIC`, `H3`). VCF spec calls
-            // these `Number=0,Type=Flag`. Store them as the JSON true-ish
-            // string so user filters that look up the key by name find a
-            // truthy value rather than missing it entirely.
-            None => {
-                map.insert(pair.to_string(), "true".to_string());
-            }
-        }
-    }
-    map
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +275,27 @@ mod tests {
         assert!(t.json.contains(r#""AD":"8""#), "{}", t.json);
     }
 
+    /// An allele that is left out (`*`) has a value as well. Counted without it, the
+    /// value of `*` was given to the allele before it.
+    #[test]
+    fn test_parse_custom_vcf_counts_the_alleles_it_leaves_out() {
+        let vcf = "chr1\t100\t.\tA\tC,*,G\t.\t.\tAF=0.1,0.2,0.3;AD=90,1,2,3\n";
+        let recs = parse_custom_vcf(vcf.as_bytes(), &[("chr1".into(), 0)].into(), "t", &[]);
+        let jsons: Vec<String> = recs.unwrap().into_iter().map(|r| r.json).collect();
+        assert_eq!(
+            jsons,
+            [r#"{"AD":"1","AF":"0.1"}"#, r#"{"AD":"3","AF":"0.3"}"#]
+        );
+    }
+
+    /// INFO of `.` says nothing, so the record says only where it is from.
+    #[test]
+    fn test_parse_custom_vcf_without_info_names_the_source() {
+        let vcf = "chr1\t100\t.\tA\tC\t.\t.\t.\n";
+        let recs = parse_custom_vcf(vcf.as_bytes(), &[("chr1".into(), 0)].into(), "t", &[]);
+        assert_eq!(recs.unwrap()[0].json, r#"{"source":"t"}"#);
+    }
+
     #[test]
     fn test_parse_custom_vcf_handles_crlf_line_endings() {
         // BufRead::lines strips only `\n`. Without an explicit CRLF trim,
@@ -393,9 +331,9 @@ mod tests {
 
     #[test]
     fn test_parse_custom_vcf_info_order_is_deterministic() {
-        // BTreeMap iteration yields sorted keys, so the byte layout of
-        // the resulting JSON is stable across runs and identical inputs
-        // produce identical .osa contents (content-hash reproducible).
+        // The keys are sorted, so the byte layout of the resulting JSON is
+        // stable across runs and identical inputs produce identical .osa
+        // contents (content-hash reproducible).
         let vcf = "#h\nchr1\t100\t.\tA\tG\t.\t.\tZED=1;APPLE=2;MID=3\n";
         let mut m = HashMap::new();
         m.insert("chr1".into(), 0u16);

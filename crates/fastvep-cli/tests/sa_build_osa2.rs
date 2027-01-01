@@ -1169,9 +1169,9 @@ fn custom_vcf_v1_v2_output_parity() {
 
 #[test]
 fn custom_vcf_osa2_sorts_unsorted_input() {
-    // `parse_custom_vcf` preserves file order, and the v2 streaming writer
-    // rejects a reopened chunk outright — so a user VCF that is not coordinate
-    // sorted has to be sorted by the builder, not passed straight through.
+    // The v2 streaming writer rejects a reopened chunk outright, so a user VCF
+    // that is not coordinate sorted has to be sorted by the builder, not passed
+    // straight through.
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("unsorted.vcf");
     fs::write(

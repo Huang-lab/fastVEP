@@ -3,9 +3,10 @@
 //! Parses ClinVar's VCF release to extract clinical significance,
 //! review status, disease names, and accession numbers.
 
-use crate::common::{escape_json, normalize_chrom, AnnotationRecord};
+use crate::common::{escape_json, AnnotationRecord};
+use crate::vcf::{self, Info, Records, VcfLine, VcfSource};
 use crate::writer_v2::Osa2Metadata;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::collections::HashMap;
 use std::io::BufRead;
 
@@ -38,93 +39,43 @@ pub fn parse_clinvar_vcf<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,
 ) -> Result<Vec<AnnotationRecord>> {
-    let mut records = Vec::new();
+    vcf::collect(reader, chrom_to_idx, Clinvar)
+}
 
-    for line in reader.lines() {
-        let line = line.context("Reading ClinVar VCF line")?;
-        if line.starts_with('#') {
-            continue;
-        }
+struct Clinvar;
 
-        let fields: Vec<&str> = line.splitn(9, '\t').collect();
-        if fields.len() < 8 {
-            continue;
-        }
+impl VcfSource for Clinvar {
+    type Record = AnnotationRecord;
+    const NAME: &'static str = "ClinVar";
 
-        let chrom = normalize_chrom(fields[0]);
-        let chrom_idx = match chrom_to_idx.get(&chrom) {
-            Some(&idx) => idx,
-            None => continue, // Skip unrecognized chromosomes
-        };
-
-        let pos: u32 = match fields[1].parse() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-
-        let ref_allele = fields[3].to_string();
-        let alt_field = fields[4];
-
-        // Parse INFO field
-        let info = fields[7];
-        let info_map = parse_info(info);
-
-        let clnsig = info_map.get("CLNSIG").cloned().unwrap_or_default();
-        let clnrevstat = info_map.get("CLNREVSTAT").cloned().unwrap_or_default();
-        let clndn = info_map.get("CLNDN").cloned().unwrap_or_default();
-        let clnacc = info_map.get("CLNVC").cloned(); // variant class
-        let clnid = info_map.get("CLNVCSO").cloned(); // SO accession
-                                                      // ClinVar-distributed population allele frequencies (ExAC / 1000G / ESP).
-                                                      // Used as a frequency backstop by PM2 when gnomAD has no record. Reject
-                                                      // non-finite values: `f64::from_str` accepts "inf"/"nan", whose Display
-                                                      // form is invalid JSON and would poison the entire record's JSON string
-                                                      // (silently dropping its ClinVar annotation). Real ClinVar AFs are
-                                                      // always finite decimals, so this only guards against malformed input.
-        let parse_af = |k: &str| {
-            info_map
-                .get(k)
+    fn read(&mut self, line: &VcfLine<'_>, out: &mut Records<AnnotationRecord>) -> Result<()> {
+        let info = Info::of(line.info);
+        // ClinVar-distributed population allele frequencies (ExAC / 1000G / ESP).
+        // Used as a frequency backstop by PM2 when gnomAD has no record. Reject
+        // non-finite values: `f64::from_str` accepts "inf"/"nan", whose Display
+        // form is invalid JSON and would poison the entire record's JSON string
+        // (silently dropping its ClinVar annotation). Real ClinVar AFs are
+        // always finite decimals, so this only guards against malformed input.
+        let parse_af = |key: &str| {
+            info.get(key)
                 .and_then(|s| s.parse::<f64>().ok())
                 .filter(|v| v.is_finite())
         };
-        let af_exac = parse_af("AF_EXAC");
-        let af_tgp = parse_af("AF_TGP");
-        let af_esp = parse_af("AF_ESP");
-
-        // Handle multi-allelic: each ALT gets its own record
-        for alt in alt_field.split(',') {
-            if alt == "." || alt == "*" {
-                continue;
-            }
-
-            let json = build_clinvar_json(
-                &clnsig,
-                &clnrevstat,
-                &clndn,
-                clnacc.as_deref(),
-                clnid.as_deref(),
-                af_exac,
-                af_tgp,
-                af_esp,
-            );
-
-            records.push(AnnotationRecord {
-                chrom_idx,
-                position: pos,
-                ref_allele: ref_allele.clone(),
-                alt_allele: alt.to_string(),
-                json,
-            });
+        let json = build_clinvar_json(
+            info.get("CLNSIG").unwrap_or_default(),
+            info.get("CLNREVSTAT").unwrap_or_default(),
+            info.get("CLNDN").unwrap_or_default(),
+            info.get("CLNVC"),   // variant class
+            info.get("CLNVCSO"), // its SO accession
+            parse_af("AF_EXAC"),
+            parse_af("AF_TGP"),
+            parse_af("AF_ESP"),
+        );
+        for (_, allele) in line.alleles() {
+            out.push_json(line, allele, json.clone());
         }
+        Ok(())
     }
-
-    // Sort by (chrom_idx, position) as required by SaWriter
-    records.sort_by(|a, b| {
-        a.chrom_idx
-            .cmp(&b.chrom_idx)
-            .then(a.position.cmp(&b.position))
-    });
-
-    Ok(records)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -184,16 +135,6 @@ fn build_clinvar_json(
     }
 
     format!("{{{}}}", parts.join(","))
-}
-
-fn parse_info(info: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for pair in info.split(';') {
-        if let Some((key, value)) = pair.split_once('=') {
-            map.insert(key.to_string(), value.to_string());
-        }
-    }
-    map
 }
 
 #[cfg(test)]

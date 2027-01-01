@@ -98,6 +98,12 @@ pub struct AnnotationRecord {
     pub json: String,
 }
 
+/// Put records in the order that a writer takes them in: by contig and position, and those of one
+/// place as they were.
+pub(crate) fn sort_by_place(records: &mut [AnnotationRecord]) {
+    records.sort_by_key(|record| (record.chrom_idx, record.position));
+}
+
 /// A single interval annotation record.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct IntervalRecord {

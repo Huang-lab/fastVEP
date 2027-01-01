@@ -16,13 +16,13 @@
 //! the very same [`Field`]/[`format_value`] code the v2 reader reconstructs
 //! with, so the two formats emit byte-identical annotations.
 
-use crate::common::{normalize_chrom, AnnotationRecord};
+use crate::common::AnnotationRecord;
 use crate::fields::{format_value, Field, FieldType};
+use crate::vcf::{info_pairs, Records, VcfAllele, VcfLine, VcfRecords, VcfSource};
 use crate::writer_v2::{Osa2Metadata, Osa2Record};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::io::BufRead;
 use std::rc::Rc;
 
@@ -191,11 +191,7 @@ pub fn parse_spliceai_vcf<R: BufRead>(
     chrom_to_idx: &HashMap<String, u16>,
 ) -> Result<Vec<AnnotationRecord>> {
     let mut records: Vec<_> = iter_spliceai_vcf(reader, chrom_to_idx).collect::<Result<_>>()?;
-    records.sort_by(|a, b| {
-        a.chrom_idx
-            .cmp(&b.chrom_idx)
-            .then(a.position.cmp(&b.position))
-    });
+    crate::common::sort_by_place(&mut records);
     Ok(records)
 }
 
@@ -203,38 +199,22 @@ pub fn parse_spliceai_vcf<R: BufRead>(
 ///
 /// This avoids retaining the whole genome-wide SpliceAI VCF in memory before
 /// writing fastSA. The input must already be sorted by chromosome and position.
-pub fn iter_spliceai_vcf<'a, R: BufRead>(
+pub fn iter_spliceai_vcf<'a, R: BufRead + 'a>(
     reader: R,
     chrom_to_idx: &'a HashMap<String, u16>,
-) -> SpliceAiRecordIter<'a, R> {
-    SpliceAiRecordIter {
-        rows: SpliceAiRowIter::new(reader, chrom_to_idx),
-        fields: spliceai_osa2_fields(),
-    }
-}
-
-pub struct SpliceAiRecordIter<'a, R: BufRead> {
-    rows: SpliceAiRowIter<'a, R>,
-    fields: Vec<Field>,
-}
-
-impl<R: BufRead> Iterator for SpliceAiRecordIter<'_, R> {
-    type Item = Result<AnnotationRecord>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let row = match self.rows.next()? {
-            Ok(row) => row,
-            Err(e) => return Some(Err(e)),
-        };
-        let json = row_json(&row, &self.fields);
-        Some(Ok(AnnotationRecord {
+) -> impl Iterator<Item = Result<AnnotationRecord>> + 'a {
+    let fields = spliceai_osa2_fields();
+    VcfRecords::new(reader, chrom_to_idx, SpliceAi).map(move |row| {
+        let row = row?;
+        let json = row_json(&row, &fields);
+        Ok(AnnotationRecord {
             chrom_idx: row.chrom_idx,
             position: row.position,
             ref_allele: row.ref_allele,
             alt_allele: row.alt_allele,
             json,
-        }))
-    }
+        })
+    })
 }
 
 /// Stream a coordinate-sorted SpliceAI VCF directly as v2 `Osa2Record`s:
@@ -245,58 +225,29 @@ impl<R: BufRead> Iterator for SpliceAiRecordIter<'_, R> {
 /// first - which is the only one either reader can return - is the writer's job
 /// (see `writer_v2::write_chunk_entries`), so that every source gets the same
 /// treatment rather than each parser reimplementing it.
-pub fn iter_spliceai_osa2<'a, R: BufRead>(
+pub fn iter_spliceai_osa2<'a, R: BufRead + 'a>(
     reader: R,
     chrom_to_idx: &'a HashMap<String, u16>,
     chrom_list: &'a [String],
     genes: GeneInterner,
-) -> SpliceAiOsa2Iter<'a, R> {
-    SpliceAiOsa2Iter {
-        rows: SpliceAiRowIter::new(reader, chrom_to_idx),
-        chrom_list,
-        fields: spliceai_osa2_fields(),
-        genes,
-    }
-}
-
-pub struct SpliceAiOsa2Iter<'a, R: BufRead> {
-    rows: SpliceAiRowIter<'a, R>,
-    chrom_list: &'a [String],
-    fields: Vec<Field>,
-    genes: GeneInterner,
-}
-
-impl<R: BufRead> Iterator for SpliceAiOsa2Iter<'_, R> {
-    type Item = Result<Osa2Record>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let row = match self.rows.next()? {
-            Ok(row) => row,
-            Err(e) => return Some(Err(e)),
-        };
-        let chrom = match self.chrom_list.get(row.chrom_idx as usize) {
-            Some(c) => c.clone(),
-            None => {
-                return Some(Err(anyhow::anyhow!(
-                    "chrom_idx {} out of range",
-                    row.chrom_idx
-                )))
-            }
-        };
-        let gene_idx = match self.genes.intern(&row.gene) {
-            Ok(idx) => idx,
-            Err(e) => return Some(Err(e)),
-        };
-        let values = encode_values(&row, &self.fields, gene_idx);
-        Some(Ok(Osa2Record {
+) -> impl Iterator<Item = Result<Osa2Record>> + 'a {
+    let fields = spliceai_osa2_fields();
+    VcfRecords::new(reader, chrom_to_idx, SpliceAi).map(move |row| {
+        let row = row?;
+        let chrom = chrom_list
+            .get(row.chrom_idx as usize)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("chrom_idx {} out of range", row.chrom_idx))?;
+        let values = encode_values(&row, &fields, genes.intern(&row.gene)?);
+        Ok(Osa2Record {
             chrom,
             position: row.position,
             ref_allele: row.ref_allele.into_bytes(),
             alt_allele: row.alt_allele.into_bytes(),
             values,
             json_blob: None,
-        }))
-    }
+        })
+    })
 }
 
 /// Encode one row into the parallel u32 value vector, in field-config order.
@@ -346,99 +297,47 @@ fn row_json(row: &SpliceAiRow, fields: &[Field]) -> String {
 /// The shared front end: turns VCF lines into [`SpliceAiRow`]s. Both the v1 and
 /// v2 iterators wrap this so the two formats can never drift on parsing,
 /// chromosome normalization, or which records are skipped.
-struct SpliceAiRowIter<'a, R: BufRead> {
-    lines: std::io::Lines<R>,
-    chrom_to_idx: &'a HashMap<String, u16>,
-    pending: VecDeque<SpliceAiRow>,
-}
+struct SpliceAi;
 
-impl<'a, R: BufRead> SpliceAiRowIter<'a, R> {
-    fn new(reader: R, chrom_to_idx: &'a HashMap<String, u16>) -> Self {
-        Self {
-            lines: reader.lines(),
-            chrom_to_idx,
-            pending: VecDeque::new(),
+impl VcfSource for SpliceAi {
+    type Record = SpliceAiRow;
+    const NAME: &'static str = "SpliceAI";
+
+    fn read(&mut self, line: &VcfLine<'_>, out: &mut Records<SpliceAiRow>) -> Result<()> {
+        let scores = info_pairs(line.info).filter(|(key, _)| *key == "SpliceAI");
+        for entry in scores
+            .filter_map(|(_, entries)| entries)
+            .flat_map(|e| e.split(','))
+        {
+            // An entry names its allele, and several can name one: a variant in two genes has two.
+            let values: Vec<&str> = entry.split('|').collect();
+            let allele = line.allele(values[0]);
+            if let Some(row) = spliceai_row(line.chrom_idx, &allele, &values) {
+                out.push(row);
+            }
         }
+        Ok(())
     }
 }
 
-impl<R: BufRead> Iterator for SpliceAiRowIter<'_, R> {
-    type Item = Result<SpliceAiRow>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(row) = self.pending.pop_front() {
-                return Some(Ok(row));
-            }
-
-            let line = match self.lines.next()? {
-                Ok(line) => line,
-                Err(err) => return Some(Err(err).context("Reading SpliceAI VCF line")),
-            };
-            if line.starts_with('#') {
-                continue;
-            }
-
-            let fields: Vec<&str> = line.splitn(9, '\t').collect();
-            if fields.len() < 8 {
-                continue;
-            }
-
-            let chrom = normalize_chrom(fields[0]);
-            let chrom_idx = match self.chrom_to_idx.get(&chrom) {
-                Some(&idx) => idx,
-                None => continue,
-            };
-
-            let pos: u32 = match fields[1].parse() {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-
-            let ref_allele = fields[3];
-            let info = fields[7];
-
-            for pair in info.split(';') {
-                if let Some(val) = pair.strip_prefix("SpliceAI=") {
-                    for entry in val.split(',') {
-                        if let Some(row) = parse_spliceai_entry(chrom_idx, pos, ref_allele, entry) {
-                            self.pending.push_back(row);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn parse_spliceai_entry(
-    chrom_idx: u16,
-    position: u32,
-    ref_allele: &str,
-    entry: &str,
-) -> Option<SpliceAiRow> {
-    let parts: Vec<&str> = entry.split('|').collect();
-    if parts.len() < 10 {
+fn spliceai_row(chrom_idx: u16, allele: &VcfAllele<'_>, values: &[&str]) -> Option<SpliceAiRow> {
+    let [_, gene, ds_ag, ds_al, ds_dg, ds_dl, dp_ag, dp_al, dp_dg, dp_dl, ..] = *values else {
         return None;
-    }
-
+    };
+    let score = |s: &str| s.parse().ok();
+    let offset = |s: &str| s.parse().ok();
     Some(SpliceAiRow {
         chrom_idx,
-        position,
-        ref_allele: ref_allele.to_string(),
-        alt_allele: parts[0].to_string(),
-        gene: parts[1].to_string(),
-        ds: [
-            parts[2].parse().ok()?,
-            parts[3].parse().ok()?,
-            parts[4].parse().ok()?,
-            parts[5].parse().ok()?,
-        ],
+        position: allele.position,
+        ref_allele: allele.reference.to_string(),
+        alt_allele: allele.alternate.to_string(),
+        gene: gene.to_string(),
+        ds: [score(ds_ag)?, score(ds_al)?, score(ds_dg)?, score(ds_dl)?],
         dp: [
-            parts[6].parse().ok()?,
-            parts[7].parse().ok()?,
-            parts[8].parse().ok()?,
-            parts[9].parse().ok()?,
+            offset(dp_ag)?,
+            offset(dp_al)?,
+            offset(dp_dg)?,
+            offset(dp_dl)?,
         ],
     })
 }
@@ -491,6 +390,18 @@ mod tests {
         assert_eq!(records[2].alt_allele, "A");
         let third: serde_json::Value = serde_json::from_str(&records[2].json).unwrap();
         assert!((third["dsAg"].as_f64().unwrap() - 0.50).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_entries_of_each_key_of_a_line_are_read() {
+        let vcf = "1\t25000\t.\tA\tG\t.\t.\t\
+                   SpliceAI=G|GENE1|0.01|0|0.85|0|5|-28|2|-13;X;SpliceAI=G|GENE2|0.5|0|0|0|1|2|3|4\n";
+        let records = parse_spliceai_vcf(vcf.as_bytes(), &chrom_map()).unwrap();
+        let genes: Vec<_> = records
+            .iter()
+            .map(|r| serde_json::from_str::<serde_json::Value>(&r.json).unwrap()["gene"].clone())
+            .collect();
+        assert_eq!(genes, ["GENE1", "GENE2"]);
     }
 
     #[test]

@@ -2,9 +2,10 @@
 //!
 //! Extracts somatic mutation data from COSMIC's coding mutations file.
 
-use crate::common::{escape_json, normalize_chrom, AnnotationRecord};
+use crate::common::{escape_json, AnnotationRecord};
+use crate::vcf::{self, Info, Records, VcfLine, VcfSource};
 use crate::writer_v2::Osa2Metadata;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::collections::HashMap;
 use std::io::BufRead;
 
@@ -33,85 +34,36 @@ pub fn parse_cosmic_vcf<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,
 ) -> Result<Vec<AnnotationRecord>> {
-    let mut records = Vec::new();
-
-    for line in reader.lines() {
-        let line = line.context("Reading COSMIC VCF")?;
-        if line.starts_with('#') {
-            continue;
-        }
-
-        let fields: Vec<&str> = line.splitn(9, '\t').collect();
-        if fields.len() < 8 {
-            continue;
-        }
-
-        let chrom = normalize_chrom(fields[0]);
-        let chrom_idx = match chrom_to_idx.get(&chrom) {
-            Some(&idx) => idx,
-            None => continue,
-        };
-
-        let pos: u32 = match fields[1].parse() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-
-        let id = fields[2]; // COSV ID
-        let ref_allele = fields[3].to_string();
-        let alt_field = fields[4];
-        let info = fields[7];
-
-        let info_map = parse_info(info);
-        let gene = info_map.get("GENE").cloned().unwrap_or_default();
-        let cnt = info_map.get("CNT").cloned().unwrap_or_default();
-
-        for alt in alt_field.split(',') {
-            if alt == "." || alt == "*" {
-                continue;
-            }
-
-            let mut parts = Vec::new();
-            if !id.is_empty() && id != "." {
-                parts.push(format!("\"id\":\"{}\"", escape_json(id)));
-            }
-            if !gene.is_empty() && gene != "." {
-                parts.push(format!("\"gene\":\"{}\"", escape_json(&gene)));
-            }
-            // CNT is written unquoted, so it must be a validated integer —
-            // the VCF missing-value sentinel "." (or any other garbage)
-            // would otherwise land in the JSON as a bare, unquoted token
-            // and break every downstream serde_json::from_str on this record.
-            if let Ok(count) = cnt.parse::<u64>() {
-                parts.push(format!("\"count\":{}", count));
-            }
-
-            records.push(AnnotationRecord {
-                chrom_idx,
-                position: pos,
-                ref_allele: ref_allele.clone(),
-                alt_allele: alt.to_string(),
-                json: format!("{{{}}}", parts.join(",")),
-            });
-        }
-    }
-
-    records.sort_by(|a, b| {
-        a.chrom_idx
-            .cmp(&b.chrom_idx)
-            .then(a.position.cmp(&b.position))
-    });
-    Ok(records)
+    vcf::collect(reader, chrom_to_idx, Cosmic)
 }
 
-fn parse_info(info: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for pair in info.split(';') {
-        if let Some((k, v)) = pair.split_once('=') {
-            map.insert(k.to_string(), v.to_string());
+struct Cosmic;
+
+impl VcfSource for Cosmic {
+    type Record = AnnotationRecord;
+    const NAME: &'static str = "COSMIC";
+
+    fn read(&mut self, line: &VcfLine<'_>, out: &mut Records<AnnotationRecord>) -> Result<()> {
+        let info = Info::of(line.info);
+        let mut parts = Vec::new();
+        for (key, value) in [("id", Some(line.id)), ("gene", info.get("GENE"))] {
+            if let Some(value) = value.filter(|value| !matches!(*value, "" | ".")) {
+                parts.push(format!("\"{key}\":\"{}\"", escape_json(value)));
+            }
         }
+        // CNT is written unquoted, so it must be a validated integer —
+        // the VCF missing-value sentinel "." (or any other garbage)
+        // would otherwise land in the JSON as a bare, unquoted token
+        // and break every downstream serde_json::from_str on this record.
+        if let Some(count) = info.get("CNT").and_then(|n| n.parse::<u64>().ok()) {
+            parts.push(format!("\"count\":{count}"));
+        }
+        let json = format!("{{{}}}", parts.join(","));
+        for (_, allele) in line.alleles() {
+            out.push_json(line, allele, json.clone());
+        }
+        Ok(())
     }
-    map
 }
 
 #[cfg(test)]
