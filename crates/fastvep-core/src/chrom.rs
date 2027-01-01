@@ -165,6 +165,12 @@ pub fn same_contig(a: &str, b: &str) -> bool {
 
 /// The name a source holds for the contig that `query` spells, from the map that
 /// [`chrom_alias_map`] (or [`ChromSynonyms::alias_map`]) made of the names the source holds.
+pub fn resolve_contig<'a>(map: &'a HashMap<String, String>, query: &str) -> Option<&'a str> {
+    by_contig(map, query).map(String::as_str)
+}
+
+/// What is kept for the contig that `query` spells, in a map whose keys are those of
+/// [`chrom_alias_map`].
 ///
 /// The map is made of the aliases of every name in the source, so a query in the source's own
 /// spelling or in any alias of it is one probe. A query that is the other spelling of an
@@ -172,10 +178,9 @@ pub fn same_contig(a: &str, b: &str) -> bool {
 /// not an alias of anything the source holds, because the accession cannot be turned back into a
 /// UCSC name, so a miss is probed once more by the accession the query spells. That costs an
 /// allocation only for a name of an unplaced or alternate contig.
-pub fn resolve_contig<'a>(map: &'a HashMap<String, String>, query: &str) -> Option<&'a str> {
+pub fn by_contig<'a, V>(map: &'a HashMap<String, V>, query: &str) -> Option<&'a V> {
     map.get(query)
         .or_else(|| map.get(&ucsc_contig_accession(query)?))
-        .map(String::as_str)
 }
 
 /// [`resolve_contig`] over the names a source holds, with the map of their spellings made when the

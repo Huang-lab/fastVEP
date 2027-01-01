@@ -1,9 +1,10 @@
 //! Gene-level disease knowledge shared by the criteria that presuppose it.
 //!
-//! Three of the pathogenic criteria are not statements about a variant on its
+//! Five of the pathogenic criteria are not statements about a variant on its
 //! own. PVS1 says "this null variant destroys a gene whose loss causes
 //! disease". PP2 says "missense is how this gene causes disease". PM1 says
-//! "this residue is where the disease-causing changes cluster". Each rests on
+//! "this residue is where the disease-causing changes cluster". PS2 and PM6 say
+//! "this variant is new in a child who has the gene's disease". Each rests on
 //! a claim about the gene that the variant-level evidence cannot supply, and
 //! each becomes unfalsifiable when that claim is untested.
 //!
@@ -25,7 +26,7 @@ use crate::config::AcmgConfig;
 use crate::sa_extract::ClassificationInput;
 
 /// A reason the gene's disease relationship has been curated and found wanting,
-/// and so cannot support PVS1, PP2 or PM1.
+/// and so cannot support PVS1, PP2, PM1, PS2 or PM6.
 ///
 /// **Blocks on positive evidence, never on absence.** ClinGen has curated
 /// roughly 2,400 genes to Definitive/Strong/Moderate, so "not in the file" is
@@ -40,6 +41,14 @@ use crate::sa_extract::ClassificationInput;
 /// yet. The genes it was meant to catch (RYK, GIGYF2) are absent from ClinGen
 /// too, so absence-blocking was not even selecting for the right thing - it was
 /// selecting for curation coverage.
+///
+/// **A curation is of one disease.** ClinGen refuted SCN9A for epilepsy, and has
+/// nothing in its file of the pain disorder that ClinVar calls new variants of the
+/// gene pathogenic for. So the reason names what was judged. A configuration that
+/// says that the patient has a disease of the gene is believed by PS2 and PM6,
+/// which are about the patient (`criteria::de_novo`), and not here: that
+/// somebody has a disease of SCN9A does not make the loss of it, which PVS1 is
+/// about, the cause.
 pub(crate) fn validity_blocker(input: &ClassificationInput, config: &AcmgConfig) -> Option<String> {
     if !config.require_gene_disease_validity {
         return None;
@@ -48,9 +57,21 @@ pub(crate) fn validity_blocker(input: &ClassificationInput, config: &AcmgConfig)
     if !omim.has_no_valid_relationship() {
         return None;
     }
+    let gene = input.gene_symbol.as_deref().unwrap_or("the gene");
+    let curations = omim.entries();
+    let mut judged: Vec<String> = curations
+        .filter_map(|disease| {
+            Some(format!(
+                "{}: {}",
+                disease.label, disease.clingen?.classification
+            ))
+        })
+        .collect();
+    // one disease can be curated for two modes of inheritance
+    judged.dedup();
     Some(format!(
-        "no_valid_gene_disease_relationship: every ClinGen curation of {} is Limited, Disputed, Refuted or No Known Disease Relationship, so there is no established disease for this variant to be pathogenic for",
-        input.gene_symbol.as_deref().unwrap_or("the gene"),
+        "no_valid_gene_disease_relationship: ClinGen has accepted no disease that it has curated for {gene} ({})",
+        judged.join("; "),
     ))
 }
 
@@ -110,17 +131,11 @@ mod tests {
     use crate::config::GeneOverride;
     use crate::sa_extract::OmimData;
     use crate::test_support::minimal_input;
-    use std::collections::HashMap;
 
     fn gene_override(mechanism: &str) -> GeneOverride {
         GeneOverride {
             mechanism: Some(mechanism.to_string()),
-            ba1_af_threshold: None,
-            bs1_af_threshold: None,
-            pm2_af_threshold: None,
-            disabled_criteria: vec![],
-            strength_overrides: HashMap::new(),
-            disorders: HashMap::new(),
+            ..Default::default()
         }
     }
 
@@ -334,13 +349,43 @@ mod tests {
         assert!(lof_mechanism_blocker(&input, &config).is_none());
     }
 
+    /// ClinGen refuted SCN9A for epilepsy, and ClinVar calls new variants of it pathogenic for a pain
+    /// disorder. That a patient has that one is for the criteria that are about the patient, and does not
+    /// say what a null variant of the gene does.
+    #[test]
+    fn the_gate_names_what_clingen_judged_and_a_phenotype_does_not_open_it() {
+        let mut input = with_phenotypes(&[
+            "epilepsy (ClinGen Refuted/AD, MONDO:0005027)",
+            "epilepsy (ClinGen Refuted/AR, MONDO:0005027)",
+            "a syndrome, type 2 (ClinGen Limited/AD, MONDO:0000001)",
+        ]);
+        input.gene_symbol = Some("SCN9A".into());
+        let blocker = |settings: &str| {
+            let config: AcmgConfig = toml::from_str(settings).unwrap();
+            validity_blocker(&input, &config)
+        };
+        let reason = blocker("").unwrap();
+        assert!(
+            reason.ends_with("for SCN9A (epilepsy: Refuted; a syndrome, type 2: Limited)"),
+            "{reason}"
+        );
+        for settings in [
+            "[trio]\nphenotype = \"highly_specific\"",
+            "[gene_overrides.SCN9A]\nphenotype = \"highly_specific\"",
+            "[gene_overrides.SCN9A]\nmechanism = \"LOF\"",
+        ] {
+            assert_eq!(blocker(settings).as_ref(), Some(&reason), "{settings}");
+        }
+        assert_eq!(blocker("require_gene_disease_validity = false"), None);
+    }
+
     #[test]
     fn test_a_label_split_on_a_semicolon_does_not_leak_past_the_gate() {
         // NSMCE3's only ClinGen curation is Limited, and its label ends in ';'.
         // The converter joins phenotypes with ';' and the reader splits on it,
         // so the gene arrives as an untagged piece and a tagged one. The
         // untagged piece used to count as an established disease and the gene
-        // was not withheld from PVS1, PP2 and PM1.
+        // kept the criteria that the gate withholds.
         let input = with_phenotypes(&[
             "immunodeficiency 49 and neutropenia;",
             "NSMCE3-related (ClinGen Limited/AR, MONDO:0044118)",

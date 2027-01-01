@@ -83,8 +83,10 @@ pub const REFERENCE_STACK: [SourceInfo; 9] = [
         id: "clinvar",
         label: "ClinVar",
         scope: SourceScope::Allele,
-        drives: &["PM2", "BA1", "BS1", "BS2", "PM3", "BP2", "PP5", "BP6"],
-        without: "PM2 loses the check against ClinVar's own population frequencies, BA1, BS1 and BS2 lose the gate on ClinVar's low-penetrance and risk-allele terms, and PM3 and BP2 cannot read the ClinVar class of a companion variant",
+        drives: &[
+            "PM2", "BA1", "BS1", "BS2", "PM3", "BP2", "PS2", "PM6", "PP5", "BP6",
+        ],
+        without: "PM2 loses the check against ClinVar's own population frequencies, BA1, BS1 and BS2 lose the gate on ClinVar's low-penetrance and risk-allele terms, and PM3, BP2, PS2 and PM6 cannot read the ClinVar class of a companion variant",
     },
     SourceInfo {
         source: Source::Revel,
@@ -123,8 +125,10 @@ pub const REFERENCE_STACK: [SourceInfo; 9] = [
         id: "omim",
         label: "gene-disease validity and inheritance (ClinGen, or OMIM)",
         scope: SourceScope::Gene,
-        drives: &["PVS1", "PP2", "PM1", "PM2", "BS2", "PM3", "BP2"],
-        without: "no gene-disease validity or inheritance: the validity gate on PVS1, PP2 and PM1 never blocks, and every gene is read as of unknown inheritance by PM2, BS2, PM3 and BP2",
+        drives: &[
+            "PVS1", "PP2", "PM1", "PS2", "PM6", "PM2", "BS2", "PM3", "BP2",
+        ],
+        without: "no gene-disease validity or inheritance: the validity gate on PVS1, PP2, PM1, PS2 and PM6 never blocks, and every gene is read as of unknown inheritance by PM2, BS2, PM3, BP2, PS2 and PM6",
     },
     SourceInfo {
         source: Source::ClinvarProtein,
@@ -194,6 +198,25 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
+/// What the records that gnomAD has around a variant show of its place, where it has none of the
+/// variant itself.
+///
+/// gnomAD publishes what somebody carries. It has no record of a variant that nobody in it carries,
+/// which is what PM2 is about, and none of any variant in a place that it never looked at: its exomes
+/// hold the exons and what is beside them, and of a variant deep in an intron they say "no record"
+/// whether everybody carries it or nobody does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Survey {
+    /// It looked there.
+    Looked,
+    /// They do not show that it did. It did not, or the database holds a part of its records and not
+    /// those of this place.
+    NotShown,
+    /// They do not show where it looked, here or anywhere: the database holds single places, or a few.
+    CannotSay,
+}
+
 /// Which sources of the reference stack a run has open.
 ///
 /// `Default` is "none": the safe reading of a value nobody filled in is that nothing was
@@ -207,6 +230,9 @@ pub struct LoadedSources {
     /// Sources that are loaded and whose lookup failed for the variant that this copy is for: see
     /// [`LoadedSources::without_answer`].
     unread: u16,
+    /// What gnomAD's records around the variant that this copy is for show: see
+    /// [`LoadedSources::with_gnomad_survey`].
+    gnomad_survey: Option<Survey>,
 }
 
 impl LoadedSources {
@@ -269,6 +295,20 @@ impl LoadedSources {
         self.unread & (1 << source as u16) == 0
     }
 
+    /// These sources, for a variant that gnomAD has no record of, with what its records around the
+    /// variant show.
+    pub fn with_gnomad_survey(mut self, survey: Survey) -> Self {
+        self.gnomad_survey = Some(survey);
+        self
+    }
+
+    /// What gnomAD's records around the variant show, or `None` where nobody asked: gnomAD has a record
+    /// of the variant or none of its chromosome, or the configuration takes every missing one for
+    /// absence.
+    pub fn gnomad_survey(self) -> Option<Survey> {
+        self.gnomad_survey
+    }
+
     /// The sources of the stack that are not loaded, in the order of [`REFERENCE_STACK`].
     pub fn missing(self) -> impl Iterator<Item = &'static SourceInfo> {
         REFERENCE_STACK.iter().filter(move |s| !self.has(s.source))
@@ -324,6 +364,20 @@ mod tests {
         assert!(for_a_variant.covers_variant(Source::Clinvar));
         // The marking belongs to the copy.
         assert!(loaded.covers_variant(Source::Gnomad));
+    }
+
+    #[test]
+    fn what_gnomad_shows_of_one_variants_place_is_of_that_variant() {
+        let loaded = LoadedSources::all();
+        assert_eq!(loaded.gnomad_survey(), None);
+        let for_a_variant = loaded.with_gnomad_survey(Survey::NotShown);
+        assert_eq!(for_a_variant.gnomad_survey(), Some(Survey::NotShown));
+        // It is loaded, holds the chromosome and answered, and the run has the stack it had.
+        assert!(for_a_variant.has(Source::Gnomad));
+        assert!(for_a_variant.covers_variant(Source::Gnomad));
+        assert!(for_a_variant.answered(Source::Gnomad));
+        assert_eq!(for_a_variant.shortfall(), None);
+        assert_eq!(loaded.gnomad_survey(), None);
     }
 
     /// A lookup that failed is neither "no record" nor "not loaded": the four criteria that read the
@@ -453,13 +507,14 @@ mod tests {
 #[cfg(test)]
 mod what_each_source_drives {
     use super::*;
-    use crate::config::AcmgConfig;
+    use crate::config::{AcmgConfig, PhenotypeFit, TrioConfig};
     use crate::criteria::evaluate_all_criteria;
     use crate::sa_extract::{
-        ClassificationInput, ClinvarData, ClinvarProteinData, ClinvarProteinVariant, GnomadData,
-        GnomadGeneData, OmimData, RevelData, SpliceAiData,
+        ClassificationInput, ClinvarData, ClinvarProteinData, ClinvarProteinVariant,
+        CompanionVariant, CompanionVariants, GnomadData, GnomadGeneData, OmimData, RevelData,
+        SpliceAiData,
     };
-    use crate::test_support::minimal_input;
+    use crate::test_support::{companion, companions, genotype, minimal_input};
     use fastvep_core::{Consequence, Impact};
     use std::collections::BTreeSet;
     use std::sync::Arc;
@@ -488,10 +543,31 @@ mod what_each_source_drives {
         code
     }
 
-    fn state(input: &ClassificationInput) -> BTreeSet<(String, bool, bool)> {
-        evaluate_all_criteria(input, &AcmgConfig::default())
-            .into_iter()
-            .map(|c| (base(&c.code).to_string(), c.evaluated, c.met))
+    /// The state of every criterion for a trio whose parents are confirmed, and for one whose parents
+    /// are assumed: PS2 is about the first and PM6 about the second. Each is Supporting by the
+    /// phenotype, so that one level lower is one that is not met.
+    fn state(input: &ClassificationInput) -> BTreeSet<(String, bool, bool, bool)> {
+        let trios = [
+            (true, PhenotypeFit::HighHeterogeneity),
+            (false, PhenotypeFit::Consistent),
+        ];
+        let criteria = trios.map(|(parentage_confirmed, phenotype)| {
+            let names = ["child", "mother", "father"].map(str::to_string);
+            let [child, mother, father] = names;
+            let config = AcmgConfig {
+                trio: Some(TrioConfig {
+                    parentage_confirmed,
+                    phenotype: Some(phenotype),
+                    ..TrioConfig::new(child, Some(mother), Some(father))
+                }),
+                ..Default::default()
+            };
+            (parentage_confirmed, evaluate_all_criteria(input, &config))
+        });
+        let criteria = criteria.into_iter();
+        criteria
+            .flat_map(|(trio, criteria)| criteria.into_iter().map(move |c| (trio, c)))
+            .map(|(trio, c)| (base(&c.code).to_string(), c.evaluated, c.met, trio))
             .collect()
     }
 
@@ -506,9 +582,21 @@ mod what_each_source_drives {
             }
         }
         blank.sources = LoadedSources::from_json_keys(keys);
+        for companion in &mut blank.companion_variants.found {
+            companion.sources = blank.sources;
+        }
         match source {
-            Source::Gnomad => blank.gnomad = None,
-            Source::Clinvar => blank.clinvar = None,
+            Source::Gnomad => {
+                blank.gnomad = None;
+                for companion in &mut blank.companion_variants.found {
+                    companion.gnomad = None;
+                }
+            }
+            Source::Clinvar => {
+                blank.clinvar = None;
+                // a companion is one that ClinVar calls pathogenic
+                blank.companion_variants = CompanionVariants::default();
+            }
             Source::Revel => blank.revel = None,
             Source::SpliceAi => blank.splice_ai = None,
             Source::PhyloP => blank.phylop = None,
@@ -810,8 +898,31 @@ mod what_each_source_drives {
         }
     }
 
+    /// A new variant of a child in a recessive gene, and the other variants there that ClinVar calls
+    /// pathogenic.
+    fn new_in_a_recessive_gene(others: Vec<CompanionVariant>) -> ClassificationInput {
+        ClassificationInput {
+            consequences: vec![Consequence::MissenseVariant],
+            impact: Impact::Moderate,
+            omim: Some(omim("AR")),
+            proband_genotype: Some(genotype(1, 1)),
+            mother_genotype: Some(genotype(0, 2)),
+            father_genotype: Some(genotype(0, 2)),
+            companion_variants: companions(others),
+            ..minimal_input()
+        }
+    }
+
     fn scenarios() -> Vec<(&'static str, ClassificationInput)> {
         vec![
+            (
+                "new variant in a recessive gene",
+                new_in_a_recessive_gene(vec![]),
+            ),
+            (
+                "new variant in a recessive gene with a pathogenic one",
+                new_in_a_recessive_gene(vec![companion("Pathogenic", Some(true))]),
+            ),
             (
                 "missense with only a REVEL score",
                 missense_with_only_a_revel_score(),
@@ -893,6 +1004,17 @@ mod what_each_source_drives {
                 undeclared,
                 info.drives
             );
+        }
+    }
+
+    /// PS2 and PM6 read the gene's disease and the second variant of a recessive one.
+    #[test]
+    fn a_de_novo_variant_is_weighed_by_the_disease_and_by_clinvar() {
+        for source in [Source::Omim, Source::Clinvar] {
+            let changed = changed_by(source);
+            for code in ["PS2", "PM6"] {
+                assert!(changed.contains(code), "{source:?}: {changed:?}");
+            }
         }
     }
 

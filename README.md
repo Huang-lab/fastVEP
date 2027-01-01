@@ -495,7 +495,7 @@ fastVEP supports direct integration with clinical and population databases throu
 | **PrimateAI** | Allele-specific | Primate-based pathogenicity | `--source primateai` |
 | **dbNSFP** | Allele-specific | SIFT/PolyPhen predictions | `--source dbnsfp` |
 | **AlphaMissense** | Allele-specific | Missense pathogenicity score + class | `--source alphamissense` |
-| **OMIM / ClinGen GDV** | Gene-level (`.oga`) | Disease-gene validity and mode of inheritance, driving PVS1, PP2, PM1 (validity) and PM2, BS2, PM3, BP2 (inheritance) in ACMG | `--source omim` |
+| **OMIM / ClinGen GDV** | Gene-level (`.oga`) | Disease-gene validity and mode of inheritance, driving PVS1, PP2, PM1, PS2, PM6 (validity) and PM2, BS2, PM3, BP2, PS2, PM6 (inheritance) in ACMG | `--source omim` |
 | **gnomAD constraint** | Gene-level (`.oga`) | gnomAD constraint metrics (pLI, LOEUF) for PVS1, PP2, BP1 | `--source gnomad_genes` |
 | **ClinVar protein index** | Gene-level (`.oga`) | Pathogenic missense by protein position (PS1, PM1, PM5, BP1) | `--source clinvar_protein` |
 | **Custom VCF** | Allele-specific (`.osa2`) | Any user-supplied VCF, INFO fields become the JSON object | `--source custom_vcf` |
@@ -607,7 +607,7 @@ for the parsing rules and the escaping table.
 | `--cache-dir` | VEP's tabix variation cache, for `Existing_variation`: a directory of `{chr}/all_vars.gz` files, each with a `.csi` or `.tbi` index (what `convert_cache.pl` and the indexed-cache download provide). Only known variants come from it: gene models come from `--gff3`, and VEP's `{start}-{end}.gz` transcript slices are never read. Naming a cache is VEP's `--check_existing`: `Existing_variation`, `CLIN_SIG`, `SOMATIC` and `PHENO`; the frequencies and the PubMed ids need `--af*`, `--max-af` and `--pubmed`, as in VEP. Matching follows VEP's (anchored and minimal indels match, as in `--check_existing`). A directory with no variation file, or a file with no index, stops the run. Contigs are matched through a `chr_synonyms.txt` in the directory and the `chr`, `MT` and unplaced or alternate contig (`chr16_KI270728v1_random`, `KI270728.1`) naming rules | -- |
 | `--transcript-cache` | Path to binary transcript cache file (overrides the auto-managed `<gff3>.fastvep.cache` sidecar) | -- |
 | `--acmg` | Run ACMG-AMP classification (Richards 2015 + ClinGen SVI); adds `ACMG` + `ACMG_CRITERIA` to CSQ, and a last `ACMG_DISORDERS` column with the call against each mode of inheritance of a gene that has more than one; a structural variant (a symbolic ALT or a breakend) is not classified | off |
-| `--acmg-config` | TOML file with custom ACMG thresholds | built-in defaults |
+| `--acmg-config` | TOML file with custom ACMG thresholds, and how well the phenotype of a trio's child fits a gene, which sets the strength of PS2 and PM6 ([docs](docs/ACMG.md#de-novo-detection-ps2--pm6)) | built-in defaults |
 | `--functional-evidence` | Curated functional-evidence TSV supplying PS3/BS3 (columns: chrom, pos, ref, alt, criterion, strength, pmid, note); an entry also suppresses PP3/BP4/BP7 for that variant | -- |
 | `--proband` / `--mother` / `--father` | Sample names for trio analysis — enables PM3 and BP2, and with both parents PS2 or PM6 (de novo) | -- |
 | `--gene-list` | Path to a gene-panel file (one symbol or Ensembl gene ID per line). Tab output drops rows whose transcript isn't on the panel. | -- |

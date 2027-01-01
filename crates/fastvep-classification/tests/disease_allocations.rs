@@ -1,6 +1,6 @@
 //! Pins the allocation behaviour of the classifier's reading of a gene's disease annotation.
 //!
-//! PM2, BS2, PM3, BP2 and the validity gate ask what a gene's diseases say about inheritance and
+//! PM2, BS2, PM3, BP2, PS2, PM6 and the validity gate ask what a gene's diseases say about inheritance and
 //! validity, once for every allele and transcript of every variant, so a question that built a
 //! `String` or a `Vec` would be built millions of times in a run. `crate::disease` reads the stored
 //! phenotype strings in place and says so in its documentation; this test holds it to that. The

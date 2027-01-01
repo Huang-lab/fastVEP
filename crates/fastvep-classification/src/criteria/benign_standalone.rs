@@ -323,13 +323,8 @@ mod tests {
         cfg.gene_overrides.insert(
             gene.to_string(),
             crate::config::GeneOverride {
-                mechanism: None,
                 ba1_af_threshold: Some(threshold),
-                bs1_af_threshold: None,
-                pm2_af_threshold: None,
-                disabled_criteria: vec![],
-                strength_overrides: std::collections::HashMap::new(),
-                disorders: std::collections::HashMap::new(),
+                ..Default::default()
             },
         );
         cfg

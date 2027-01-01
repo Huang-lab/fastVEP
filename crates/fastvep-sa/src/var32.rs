@@ -99,6 +99,13 @@ pub fn encode(pos: u32, ref_allele: &[u8], alt_allele: &[u8]) -> Option<u32> {
     Some(v)
 }
 
+/// The within-chunk position of a Var32, which is what its high bits are, so that the keys of a chunk
+/// are in the order of their positions.
+#[inline]
+pub fn position(v: u32) -> u32 {
+    v >> 12
+}
+
 /// Decode a Var32 back to (within-chunk position, ref_allele, alt_allele).
 ///
 /// `is_long` enforces `rlen + alen <= MAX_COMBINED_LEN` (4) at encode time,
@@ -106,7 +113,7 @@ pub fn encode(pos: u32, ref_allele: &[u8], alt_allele: &[u8]) -> Option<u32> {
 /// Shifts here are statically bounded to 0, 2, 4, 6.
 #[inline]
 pub fn decode(v: u32) -> (u32, Vec<u8>, Vec<u8>) {
-    let pos = (v >> 12) & 0xF_FFFF;
+    let pos = position(v);
     let rlen = (((v >> 10) & 0x3) + 1) as usize;
     let alen = (((v >> 8) & 0x3) + 1) as usize;
     let enc = (v & 0xFF) as u8;

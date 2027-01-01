@@ -215,8 +215,8 @@ impl ClinvarData {
         })
     }
 
-    /// The class that a companion variant counts by for PM3 and BP2, or `None` when ClinVar calls it
-    /// neither Pathogenic nor Likely pathogenic.
+    /// The class that a companion variant counts by for PM3, BP2, PS2 and PM6, or `None` when ClinVar
+    /// calls it neither Pathogenic nor Likely pathogenic.
     ///
     /// PM3 scores a Pathogenic companion and a Likely pathogenic one differently when the phase is
     /// unknown (ClinGen SVI PM3 v1.0, Table 1), so `has_pathogenic`, which is true for both, is not
@@ -744,7 +744,7 @@ impl PhaseEvidence {
 }
 
 /// Another variant of the gene that the proband has one copy of, beside the one copy of the assessed
-/// one: what PM3 and BP2 ask about.
+/// one: what PM3 and BP2 ask about, and in a recessive gene PS2 and PM6.
 #[derive(Debug, Clone)]
 pub struct CompanionVariant {
     /// What the evidence calls it: its HGVSc, or the change to the genome where it has none.

@@ -18,7 +18,9 @@
 //! alternate alleles where that matters: with one of each, a variant that was its own partner once
 //! per transcript, and an allele that was read as another's, looked right.
 
-use fastvep_cli::pipeline::{run_annotate, run_sa_build, AnnotateConfig, PickFlags};
+use fastvep_cli::pipeline::{
+    run_annotate, run_sa_build, run_sa_build_v2, AnnotateConfig, PickFlags,
+};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -60,6 +62,17 @@ fn reference() -> String {
 const GENEMAP: &str = "# Synthetic genemap2 from ClinGen Gene-Disease Validity\n\
 # col5=mim_proxy (always 0), col8=gene_symbol, col12=phenotypes\n\
 \t\t\t\t\t0\t\t\tPM3TEST\t\t\t\ta recessive syndrome (ClinGen Definitive/AR, MONDO:0000001)\n";
+
+/// Another annotation of the gene, by its diseases as ClinGen has curated each: `Definitive/AD`.
+fn with_diseases(dir: &Path, curations: &[&str]) {
+    let diseases: Vec<_> = curations
+        .iter()
+        .enumerate()
+        .map(|(i, curation)| format!("disease {i} (ClinGen {curation}, MONDO:000000{i})"))
+        .collect();
+    let gene = format!("\t\t\t\t\t0\t\t\tPM3TEST\t\t\t\t{}\n", diseases.join("; "));
+    build(dir, "omim", "the diseases", &gene);
+}
 
 const RARE: f64 = 1e-5;
 const COMMON: f64 = 0.3;
@@ -855,6 +868,80 @@ fn a_partner_that_could_not_be_looked_up_is_not_one_that_is_not_there() {
     });
 }
 
+/// Put a gnomAD as `sa-build` writes it by default in the place of the world's: a record of `C>T` at
+/// each base of the second exon and on to `end`, and as many elsewhere as show where gnomAD looked.
+fn with_gnomad_as_far_as(dir: &Path, end: u64) {
+    let sa = dir.join("sa");
+    for file in ["gnomad.osa", "gnomad.osa.idx"] {
+        fs::remove_file(sa.join(file)).unwrap();
+    }
+    let elsewhere = (0..20).flat_map(|n| 10_000 + n * 1_000..10_100 + n * 1_000);
+    let mut vcf =
+        String::from("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
+    for place in (161..=end).chain(elsewhere) {
+        vcf.push_str(&format!(
+            "1\t{place}\t.\tC\tT\t.\tPASS\tAF=1e-6;AC=1;AN=1400000;nhomalt=0\n"
+        ));
+    }
+    let input = dir.join("gnomad.vcf");
+    fs::write(&input, vcf).unwrap();
+    run_sa_build_v2(
+        "gnomad",
+        input.to_str().unwrap(),
+        sa.join("gnomad").to_str().unwrap(),
+        "GRCh38",
+        None,
+        &[],
+        false,
+    )
+    .unwrap();
+}
+
+/// The frequency of a partner is not known where gnomAD could not be read for it or did not look at its
+/// place, and a partner that may be frequent earns nothing. The one at 331 is in the third exon.
+#[test]
+fn a_partner_of_unknown_frequency_does_not_count() {
+    let trio = trio_vcf(&[(165, "0|1", "0/1", "0/0"), (331, "1|0", "0/0", "0/1")]);
+    let of_gnomad = |gnomad| world(&[(331, gnomad)], &[(331, "Pathogenic")], &trio);
+    let is_unknown = |which: &str, all: &[Row]| {
+        let pm3 = criterion(at(all, 165), "PM3");
+        assert_eq!(pm3["met"], false, "{which}: {pm3}");
+        assert_eq!(pm3["evaluated"], false, "{which}: {pm3}");
+    };
+
+    // gnomAD has the partner in 30% of its chromosomes, and cannot be read there
+    let damaged = of_gnomad(COMMON);
+    each_way(damaged.path(), |which, all| {
+        assert_eq!(pm3_points(all, 165), 0.0, "{which}: {}", at(all, 165));
+    });
+    damage(&damaged.path().join("sa/gnomad.osa"));
+    each_way(damaged.path(), is_unknown);
+
+    // It has nothing of the partner, and looked at the second exon only, or at the third too. The
+    // partner is written alone, and as the second allele of a record whose first is a deletion that
+    // reaches from the one exon into the other.
+    let (from, to) = (215, 335);
+    let bases = &reference()[from - 1..to];
+    let (before, after) = (&bases[..331 - from], &bases[331 - from + 1..]);
+    let beside_a_deletion = format!(
+        "{}1\t{from}\t.\t{bases}\t{},{before}A{after}\t.\tPASS\t.\tGT:DP:GQ:PS\t2|0\t0/0\t0/2\n",
+        trio_vcf(&[(165, "0|1", "0/1", "0/0")]),
+        &bases[..1],
+    );
+    for vcf in [&trio, &beside_a_deletion] {
+        let of_gnomad_as_far_as = |end| {
+            let tmp = of_gnomad(RARE);
+            with_gnomad_as_far_as(tmp.path(), end);
+            fs::write(tmp.path().join("trio.vcf"), vcf).unwrap();
+            tmp
+        };
+        each_way(of_gnomad_as_far_as(220).path(), is_unknown);
+        each_way(of_gnomad_as_far_as(380).path(), |which, all| {
+            assert_eq!(pm3_points(all, 165), 1.0, "{which}: {}", at(all, 165));
+        });
+    }
+}
+
 /// The VCF is read once for the partners and once for the variants, and one that comes through a pipe
 /// can be read once. The two runs write the same, and only the piped one says that it keeps a copy.
 #[test]
@@ -1085,34 +1172,258 @@ fn a_poor_genotype_of_a_parent_is_not_passed_over() {
     }
 }
 
-/// PS2 is for parents who are confirmed to be the parents and PM6 for parents who are assumed to
-/// be. The file of settings says which, and the samples are still the ones the run was asked for.
-#[test]
-fn a_de_novo_variant_is_pm6_where_the_parentage_is_assumed() {
+/// What the trio's criterion and PM2 are for a de novo variant at 165, by the settings and the diseases
+/// of the gene, when the child has nothing else.
+fn de_novo_at_165(curations: &[&str], settings: &str, expected: &[&str]) {
     let tmp = world(
         &[(171, COMMON)],
         &[],
         &trio_vcf(&[(165, "0/1:30:99", "0/0:30:99", "0/0:30:99")]),
     );
-    each_way(tmp.path(), |which, all| {
+    with_diseases(tmp.path(), curations);
+    each_way_configured(tmp.path(), settings, |which, all| {
         let assessed = at(all, 165);
         assert_eq!(
             met_codes(assessed),
-            ["PS2", "PM2_Supporting"],
-            "{which}: {assessed}"
+            expected,
+            "{which}, {curations:?}, {settings}: {assessed}"
         );
     });
-    each_way_configured(
-        tmp.path(),
+}
+
+/// PS2 is for parents who are confirmed to be the parents and PM6 for parents who are assumed to
+/// be. The file of settings says which, and the samples are still the ones the run was asked for.
+#[test]
+fn a_de_novo_variant_is_pm6_where_the_parentage_is_assumed() {
+    let dominant = &["Definitive/AD"];
+    de_novo_at_165(dominant, "", &["PS2_Moderate", "PM2_Supporting"]);
+    for settings in [
         "[trio]\nproband = \"another\"\nparentage_confirmed = false\n",
-        |which, all| {
-            let assessed = at(all, 165);
-            assert_eq!(
-                met_codes(assessed),
-                ["PM2_Supporting", "PM6"],
-                "{which}: {assessed}"
-            );
-        },
+        // and the file need not name a sample to say it
+        "[trio]\nparentage_confirmed = false\n",
+    ] {
+        de_novo_at_165(dominant, settings, &["PM2_Supporting", "PM6_Supporting"]);
+    }
+}
+
+/// ClinGen's points for a de novo variant are for how well the phenotype fits the gene. A VCF has none,
+/// so the settings say it, for every gene or for one, and the variant was Strong whatever they said.
+#[test]
+fn what_a_de_novo_variant_is_worth_follows_the_phenotype() {
+    let dominant = &["Definitive/AD"];
+    for (phenotype, confirmed, assumed) in [
+        ("highly_specific", Some("PS2"), Some("PM6")),
+        ("consistent", Some("PS2_Moderate"), Some("PM6_Supporting")),
+        ("high_heterogeneity", Some("PS2_Supporting"), None),
+        ("not_consistent", None, None),
+    ] {
+        let of_every_gene = format!("[trio]\nphenotype = \"{phenotype}\"\n");
+        let of_the_gene = format!(
+            "[trio]\nphenotype = \"not_consistent\"\n\
+             [gene_overrides.PM3TEST]\nphenotype = \"{phenotype}\"\n"
+        );
+        for settings in [&of_every_gene, &of_the_gene] {
+            let mut codes: Vec<_> = confirmed.into_iter().collect();
+            codes.push("PM2_Supporting");
+            de_novo_at_165(dominant, settings, &codes);
+
+            let of_assumed_parents =
+                settings.replacen("[trio]\n", "[trio]\nparentage_confirmed = false\n", 1);
+            let mut codes = vec!["PM2_Supporting"];
+            codes.extend(assumed);
+            de_novo_at_165(dominant, &of_assumed_parents, &codes);
+        }
+    }
+}
+
+/// Of a recessive disease one new variant is half, and the criterion one level lower. Where the gene has a
+/// dominant one as well, the new variant may be the whole of it.
+#[test]
+fn one_new_variant_is_one_level_lower_in_a_recessive_gene() {
+    let recessive = &["Definitive/AR"];
+    de_novo_at_165(recessive, "", &["PS2_Supporting", "PM2_Supporting"]);
+    let specific = "[trio]\nphenotype = \"highly_specific\"\n";
+    de_novo_at_165(recessive, specific, &["PS2_Moderate", "PM2_Supporting"]);
+    let assumed = "[trio]\nparentage_confirmed = false\n";
+    de_novo_at_165(recessive, assumed, &["PM2_Supporting"]);
+    for not_only_recessive in [
+        &["Definitive/AR", "Definitive/AD"][..],
+        &["Definitive/SD"],
+        &["Definitive/XL"],
+    ] {
+        let expected = &["PS2_Moderate", "PM2_Supporting"];
+        de_novo_at_165(not_only_recessive, "", expected);
+    }
+}
+
+/// The second variant that a recessive disease takes is one that ClinVar calls pathogenic, anywhere in
+/// the VCF, and not on the chromosome that the new one is on.
+#[test]
+fn a_second_pathogenic_variant_of_a_recessive_gene_keeps_the_level_of_a_new_one() {
+    let none = "0/0:30:99";
+    for (new, second, class, expected) in [
+        ("0/1:30:99", "0/1:30:99", "Pathogenic", "PS2_Moderate"),
+        (
+            "0/1:30:99",
+            "0/1:30:99",
+            "Likely_pathogenic",
+            "PS2_Moderate",
+        ),
+        (
+            "0/1:30:99",
+            "0/1:30:99",
+            "Uncertain_significance",
+            "PS2_Supporting",
+        ),
+        ("0/1:30:99", none, "Pathogenic", "PS2_Supporting"),
+        // phased by the reads: on the other chromosome, and on the same one
+        (
+            "0|1:30:99:165",
+            "1|0:30:99:165",
+            "Pathogenic",
+            "PS2_Moderate",
+        ),
+        (
+            "0|1:30:99:165",
+            "0|1:30:99:165",
+            "Pathogenic",
+            "PS2_Supporting",
+        ),
+    ] {
+        let tmp = world(
+            &[(165, RARE), (171, RARE)],
+            &[(171, class)],
+            &trio_vcf(&[(165, new, none, none), (171, second, "0/1:30:99", none)]),
+        );
+        each_way(tmp.path(), |which, all| {
+            let it = criterion(at(all, 165), "PS2");
+            assert_eq!(it["code"], expected, "{which}, {second}, {class}: {it}");
+            assert_eq!(it["met"], true, "{which}, {second}, {class}: {it}");
+        });
+    }
+}
+
+/// ClinGen has looked for a disease of the gene and has not found one, so there is none for the child to
+/// have from a new variant in it.
+#[test]
+fn a_new_variant_is_no_evidence_in_a_gene_without_an_established_disease() {
+    for curation in ["Disputed/AD", "Limited/AD", "Refuted/AR"] {
+        let specific = "[trio]\nphenotype = \"highly_specific\"\n";
+        de_novo_at_165(&[curation], specific, &["PM2_Supporting"]);
+        let ungated = format!("require_gene_disease_validity = false\n{specific}");
+        de_novo_at_165(&[curation], &ungated, &["PS2", "PM2_Supporting"]);
+    }
+}
+
+/// `disabled_criteria` was compared with the code that the output has, and a criterion can have its
+/// strength in it: PM2, which by default is `PM2_Supporting`, could not be disabled by its name.
+#[test]
+fn a_criterion_is_disabled_by_its_name() {
+    let dominant = &["Definitive/AD"];
+    for (disabled, left) in [
+        (r#"["PM2"]"#, &["PS2_Moderate"][..]),
+        (r#"["PM2_Supporting"]"#, &["PS2_Moderate"]),
+        (r#"["PS2"]"#, &["PM2_Supporting"]),
+        (r#"["PS2", "PM2"]"#, &[]),
+        // at one strength, which is not the one it has here
+        (r#"["PS2_Strong"]"#, &["PS2_Moderate", "PM2_Supporting"]),
+    ] {
+        let settings = format!("[gene_overrides.PM3TEST]\ndisabled_criteria = {disabled}\n");
+        de_novo_at_165(dominant, &settings, left);
+    }
+    // and here it is the one: `PS2` is how the output spells PS2 at Strong
+    for (disabled, left) in [
+        ("PS2_Strong", &["PM2_Supporting"][..]),
+        ("PS2_Moderate", &["PS2", "PM2_Supporting"]),
+    ] {
+        let settings = format!(
+            "[gene_overrides.PM3TEST]\nphenotype = \"highly_specific\"\ndisabled_criteria = [\"{disabled}\"]\n"
+        );
+        de_novo_at_165(dominant, &settings, left);
+    }
+}
+
+/// A file that says how a trio is read makes none, and a run without `--proband` has none.
+#[test]
+fn a_file_that_names_no_sample_makes_no_trio() {
+    let vcf = trio_vcf(&[(165, "0/1:30:99", "0/0:30:99", "0/0:30:99")]);
+    let tmp = world(&[(171, COMMON)], &[(171, "Benign")], &vcf);
+    let run = |settings: &str, options: &[&str]| {
+        fs::write(tmp.path().join("acmg.toml"), settings).unwrap();
+        let mut all = vec!["--acmg", "--acmg-config", "acmg.toml"];
+        all.extend(options);
+        binary(tmp.path(), "trio.vcf", &all)
+    };
+    let named = [
+        "--proband",
+        "child",
+        "--mother",
+        "mother",
+        "--father",
+        "father",
+    ];
+    let specific = "[trio]\nphenotype = \"highly_specific\"\n";
+
+    let without = run(specific, &[]);
+    assert!(without.ran, "{}", without.stderr);
+    let it = rows(&without.variants());
+    assert_eq!(criterion(at(&it, 165), "PS2")["evaluated"], false);
+
+    // the phenotype is assumed, and the run says so, only where nobody says it
+    let said = "no `phenotype` is set under [trio]";
+    assert!(!without.stderr.contains(said), "{}", without.stderr);
+    assert!(!run(specific, &named).stderr.contains(said));
+    for (settings, worth) in [
+        ("", "(PS2_Moderate at most)"),
+        (
+            "[trio]\nparentage_confirmed = false\n",
+            "(PM6_Supporting at most)",
+        ),
+    ] {
+        let assumed = run(settings, &named);
+        assert!(assumed.stderr.contains(said), "{}", assumed.stderr);
+        assert!(assumed.stderr.contains(worth), "{}", assumed.stderr);
+        assert!(assumed.stderr.contains("PS2 and PM6 a de novo one"));
+    }
+    // nothing is de novo by the genotypes of one parent
+    let of_one_parent = run("", &named[..4]);
+    assert!(of_one_parent.ran, "{}", of_one_parent.stderr);
+    assert!(!of_one_parent.stderr.contains(said));
+    assert!(!of_one_parent.stderr.contains("PS2 and PM6"));
+
+    let parents_alone = run("[trio]\nmother = \"mother\"\n", &[]);
+    assert!(!parents_alone.ran);
+    assert!(parents_alone.stderr.contains("no proband"));
+}
+
+/// What is set for a gene is found by its symbol, and a misspelt one was a setting that did nothing in a
+/// run that said nothing.
+#[test]
+fn a_setting_for_a_gene_that_the_model_does_not_have_says_so() {
+    let vcf = trio_vcf(&[(165, "0/1", "0/0", "0/0")]);
+    let tmp = world(&[(165, RARE)], &[], &vcf);
+    let said = |settings: &str| {
+        fs::write(tmp.path().join("acmg.toml"), settings).unwrap();
+        let options = ["--acmg", "--acmg-config", "acmg.toml"];
+        let run = binary(tmp.path(), "trio.vcf", &options);
+        assert!(run.ran, "{}", run.stderr);
+        let lines = run.stderr.lines();
+        let mut about_it =
+            lines.filter(|line| line.contains("no gene of the gene model is called"));
+        let line = about_it.next().map(str::to_string);
+        assert!(about_it.next().is_none());
+        line
+    };
+    let of = |gene: &str| format!("[gene_overrides.{gene}]\nphenotype = \"highly_specific\"\n");
+    assert_eq!(said(""), None);
+    assert_eq!(said(&of("PM3TEST")), None);
+    let both = said(&(of("Pm3test") + &of("PM3TEST"))).unwrap();
+    assert!(both.contains("is called Pm3test, so what"), "{both}");
+    let many: String = (10..22).map(|n| of(&format!("G{n}"))).collect();
+    let many = said(&many).unwrap();
+    assert!(
+        many.contains("G10, G11, G12, G13, G14, G15, G16, G17, G18, G19 and 2 more, so"),
+        "{many}"
     );
 }
 
@@ -1128,6 +1439,11 @@ fn a_sample_that_the_vcf_does_not_have_is_an_error() {
     for asked in [
         Asked {
             proband: "Child",
+            ..TRIO
+        },
+        // what an empty variable of a script makes of `--proband "$CHILD"`
+        Asked {
+            proband: "",
             ..TRIO
         },
         Asked {

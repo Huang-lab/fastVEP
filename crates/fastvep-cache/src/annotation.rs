@@ -39,6 +39,15 @@ pub struct SaMetadata {
     pub is_positional: bool,
 }
 
+/// Which records show that a source looked at a place ([`AnnotationProvider::surveyed`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Reach {
+    /// In how many chromosomes a record has to be called.
+    pub called: u64,
+    /// How many bases from the place the records on its two sides can be.
+    pub flank: u64,
+}
+
 /// Trait for providing supplementary annotations at the variant level.
 ///
 /// Implementations must be `Send + Sync` to support parallel annotation via rayon.
@@ -73,6 +82,22 @@ pub trait AnnotationProvider: Send + Sync {
     /// it can tell the two apart.
     fn chromosomes(&self) -> Option<Vec<String>> {
         None
+    }
+
+    /// Whether this source looked at `start..=end` of `chrom`, as far as its records around it show;
+    /// `None` when it cannot say, which a caller reads as "it did".
+    ///
+    /// A source that holds what was seen says "no record" of a variant that nobody in its cohort
+    /// carries, and of every variant in a place that it never sequenced. A caller that reads the
+    /// first as evidence asks this before it does.
+    fn surveyed(
+        &self,
+        _chrom: &str,
+        _start: u64,
+        _end: u64,
+        _reach: Reach,
+    ) -> Result<Option<bool>> {
+        Ok(None)
     }
 
     /// Look up annotations for a specific variant position and alleles.

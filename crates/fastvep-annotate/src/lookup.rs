@@ -101,6 +101,10 @@ impl<'a> AlleleQuery<'a> {
         .transpose()
     }
 
+    pub(crate) fn chromosome(&self) -> &str {
+        &self.vf.position.chromosome
+    }
+
     /// Where the VCF has the allele.
     pub(crate) fn position(&self) -> u64 {
         self.pos
@@ -143,16 +147,29 @@ impl<'a> AlleleQuery<'a> {
         })
     }
 
-    /// The first base that the allele changes, or that it puts bases before.
-    fn start(&self) -> u64 {
+    /// The first and the last base that the allele changes, by itself: another allele of its record can
+    /// reach farther. One that only puts bases between two has the second of them for its first, and
+    /// the first for its last.
+    pub(crate) fn span(&self) -> (u64, u64) {
         let (pos, reference, alternate) = self.change();
         let is_bases = |allele: &str| allele.bytes().all(|base| base.is_ascii_alphabetic());
         if !is_bases(reference) || !is_bases(alternate) {
             // a symbolic allele, or one that is not from a VCF
-            return self.vf.position.start;
+            return (self.vf.position.start, self.vf.position.end);
         }
-        let shared = reference.bytes().zip(alternate.bytes());
-        pos + shared.take_while(|(r, a)| r == a).count() as u64
+        let (reference, alternate) = (reference.as_bytes(), alternate.as_bytes());
+        let same = |(r, a): &(&u8, &u8)| r == a;
+        let before = reference.iter().zip(alternate).take_while(same).count();
+        let (reference, alternate) = (&reference[before..], &alternate[before..]);
+        let from_the_end = reference.iter().rev().zip(alternate.iter().rev());
+        let changed = reference.len() - from_the_end.take_while(same).count();
+        let start = pos + before as u64;
+        (start, start + changed as u64 - 1)
+    }
+
+    /// The first base that the allele changes, or that it puts bases before.
+    fn start(&self) -> u64 {
+        self.span().0
     }
 
     /// Whether the allele puts bases between two that it leaves as they are.

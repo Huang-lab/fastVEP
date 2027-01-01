@@ -21,7 +21,7 @@ pub mod sources;
 mod test_support;
 pub mod types;
 
-pub use config::{AcmgConfig, TrioConfig};
+pub use config::{AcmgConfig, PhenotypeFit, TrioConfig};
 pub use disease::{ClingenTag, DiseaseEntry, DisorderContext, Inheritance, ModeOfInheritance};
 pub use functional::{FunctionalCriterion, FunctionalEvidence, FunctionalEvidenceIndex};
 pub use sa_extract::{
@@ -29,7 +29,7 @@ pub use sa_extract::{
     same_splice_position_pathogenic, AnnotatedAllele, ClassificationInput, ClinvarData,
     CompanionVariant, CompanionVariants, GenotypeInfo, GnomadData, Phase, PhaseEvidence,
 };
-pub use sources::{LoadedSources, Source, SourceInfo, SourceScope, REFERENCE_STACK};
+pub use sources::{LoadedSources, Source, SourceInfo, SourceScope, Survey, REFERENCE_STACK};
 pub use types::{
     AcmgClassification, AcmgResult, DisorderClassification, DisorderRef, EvidenceCounts,
     EvidenceCriterion,

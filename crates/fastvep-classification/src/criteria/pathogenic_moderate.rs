@@ -2,6 +2,7 @@ use fastvep_core::Consequence;
 
 use crate::config::AcmgConfig;
 use crate::sa_extract::{ClassificationInput, CompanionClass, CompanionVariant};
+use crate::sources::Survey;
 use crate::types::{EvidenceCriterion, EvidenceDirection, EvidenceStrength};
 
 /// Evaluate all pathogenic moderate criteria: PM1, PM2, PM3, PM4, PM5, PM6.
@@ -452,6 +453,10 @@ fn evaluate_pm2(input: &ClassificationInput, config: &AcmgConfig) -> EvidenceCri
         if let Some(af) = clinvar_pop_af {
             details.insert("clinvar_max_pop_af".into(), serde_json::json!(af));
         }
+        let survey = input.sources.gnomad_survey();
+        if let Some(survey) = survey {
+            details.insert("gnomad_survey".into(), serde_json::json!(survey));
+        }
         match clinvar_pop_af {
             Some(af) if af > crosscheck_cutoff => (
                 false,
@@ -459,6 +464,25 @@ fn evaluate_pm2(input: &ClassificationInput, config: &AcmgConfig) -> EvidenceCri
                 format!(
                     "No gnomAD record, but ClinVar population AF={:.6} exceeds the PM2 rarity bar ({:.6}); not treated as absent (inheritance={})",
                     af, crosscheck_cutoff, inheritance_basis
+                ),
+            ),
+            // gnomAD's exomes reach the exons and a little beyond, and a variant in the rest of the
+            // genome has no record there, rare or not. Neither has one outside what somebody cut the
+            // database to, where gnomAD may have looked: the reason says what the database shows.
+            _ if survey == Some(Survey::NotShown) => (
+                false,
+                false,
+                format!(
+                    "PM2 not evaluated: no gnomAD record, and the database has none nearby that shows that gnomAD looked at this place in {} chromosomes or more, so the absence says nothing about the frequency (inheritance={})",
+                    config.min_an_for_frequency_criteria, inheritance_basis
+                ),
+            ),
+            _ if survey == Some(Survey::CannotSay) => (
+                true,
+                true,
+                format!(
+                    "Absent in gnomAD: no record at this position/allele, in a database that cannot show whether gnomAD looked there (inheritance={}, treating as absent per pm2_absent_when_no_record)",
+                    inheritance_basis
                 ),
             ),
             _ => (
@@ -520,8 +544,9 @@ fn evaluate_pm2(input: &ClassificationInput, config: &AcmgConfig) -> EvidenceCri
 /// give. And the table's "max point 0.5 per family" for a consanguineous homozygote never binds,
 /// because one proband is one occurrence.
 ///
-/// A companion in cis is BP2's and not PM3's. PM3 needs recessive inheritance in the gene's disease
-/// annotation (ClinGen's curated `AR` or `SD`, or the words of an OMIM phenotype).
+/// A companion in cis is BP2's and not PM3's. PM3 needs an autosomal recessive disease in the gene's
+/// annotation (ClinGen's curated `AR` or `SD`, or the words of an OMIM phenotype). OMIM's "X-linked
+/// recessive" is not one: a boy's one X is written `1/1` as well as `1`, and he was scored as homozygous.
 ///
 /// The assessed allele must also meet PM2's rarity threshold (ClinGen SVI PM3 v1.0,
 /// "Allele Frequency"). Without it a homozygous proband earned 0.5 points on a common
@@ -546,7 +571,7 @@ fn evaluate_pm3(
     let is_recessive = input
         .omim
         .as_ref()
-        .is_some_and(|o| o.has_recessive_inheritance());
+        .is_some_and(|o| o.has_autosomal_recessive_disease());
     details.insert("is_recessive_gene".into(), serde_json::json!(is_recessive));
 
     if !is_recessive {
@@ -603,8 +628,7 @@ fn evaluate_pm3(
     }
 
     if config
-        .trio
-        .as_ref()
+        .named_trio()
         .is_some_and(|trio| super::de_novo::homozygous_for_what_neither_parent_has(input, trio))
     {
         return pm3_not_met(
@@ -1125,6 +1149,70 @@ mod tests {
         );
     }
 
+    /// A missing record says nothing where gnomAD did not look. ClinVar's own frequency still does,
+    /// and so does a record that is there, whatever is around it.
+    #[test]
+    fn test_pm2_reads_no_absence_where_gnomad_did_not_look() {
+        let config = AcmgConfig::default();
+        let pm2 = |gnomad: Option<f64>, clinvar: Option<f64>| {
+            let record = |af| GnomadData {
+                all_af: Some(af),
+                ..Default::default()
+            };
+            let mut input = make_input(vec![Consequence::IntronVariant], gnomad.map(record));
+            input.clinvar = Some(ClinvarData {
+                af_tgp: clinvar,
+                ..Default::default()
+            });
+            let all = crate::sources::LoadedSources::all();
+            input.sources = all.with_gnomad_survey(Survey::NotShown);
+            let result = evaluate_pm2(&input, &config);
+            (result.evaluated, result.met, result.summary)
+        };
+        let not_shown = "none nearby that shows that gnomAD looked at this place in 2000";
+        for (gnomad, clinvar, (evaluated, met, says)) in [
+            (None, None, (false, false, not_shown)),
+            (None, Some(0.00001), (false, false, not_shown)),
+            (
+                None,
+                Some(0.0113),
+                (true, false, "ClinVar population AF=0.0113"),
+            ),
+            (Some(0.00001), None, (true, true, "Rare in gnomAD")),
+            (Some(0.01), None, (true, false, "Not rare enough in gnomAD")),
+        ] {
+            let (was_evaluated, was_met, summary) = pm2(gnomad, clinvar);
+            assert_eq!((was_evaluated, was_met), (evaluated, met), "{summary}");
+            assert!(summary.contains(says), "{summary}");
+        }
+    }
+
+    /// What a missing record rests on is in the evidence, for a reader and for a program: the same
+    /// words were written of a place that gnomAD had looked at and of one in a database that cannot say.
+    #[test]
+    fn test_pm2_says_what_the_absence_rests_on() {
+        let pm2 = |survey: Option<Survey>| {
+            let mut input = make_input(vec![Consequence::MissenseVariant], None);
+            if let Some(survey) = survey {
+                input.sources = input.sources.with_gnomad_survey(survey);
+            }
+            evaluate_pm2(&input, &AcmgConfig::default())
+        };
+        let on_its_word = "cannot show whether gnomAD looked";
+        for (survey, met, word, warned) in [
+            (None, true, serde_json::Value::Null, false),
+            (Some(Survey::Looked), true, "looked".into(), false),
+            (Some(Survey::CannotSay), true, "cannot_say".into(), true),
+            (Some(Survey::NotShown), false, "not_shown".into(), false),
+        ] {
+            let result = pm2(survey);
+            assert_eq!((result.met, result.evaluated), (met, met), "{survey:?}");
+            assert_eq!(result.details["gnomad_survey"], word, "{survey:?}");
+            let says = result.summary.contains(on_its_word);
+            assert_eq!(says, warned, "{survey:?}: {}", result.summary);
+        }
+    }
+
     #[test]
     fn test_pm2_no_gnomad_record_not_evaluated_when_strict() {
         // Setting `pm2_absent_when_no_record = false` reverts to the
@@ -1289,13 +1377,8 @@ mod tests {
         config.gene_overrides.insert(
             "TEST".to_string(),
             crate::config::GeneOverride {
-                mechanism: None,
-                ba1_af_threshold: None,
-                bs1_af_threshold: None,
                 pm2_af_threshold: Some(0.001),
-                disabled_criteria: vec![],
-                strength_overrides: Default::default(),
-                disorders: Default::default(),
+                ..Default::default()
             },
         );
         let mut input = make_input(
@@ -1637,13 +1720,8 @@ mod tests {
         config.gene_overrides.insert(
             "TEST".to_string(),
             crate::config::GeneOverride {
-                mechanism: None,
-                ba1_af_threshold: None,
-                bs1_af_threshold: None,
                 pm2_af_threshold: Some(0.01),
-                disabled_criteria: vec![],
-                strength_overrides: Default::default(),
-                disorders: Default::default(),
+                ..Default::default()
             },
         );
         assert!(!pm3(&hom_alt_at(0.005)).met);
@@ -1734,7 +1812,8 @@ mod tests {
         }
     }
 
-    /// One that gnomAD has no record of is absent and rare, unless gnomAD could not be read for it.
+    /// One that gnomAD has no record of is absent and rare, unless gnomAD could not be read for it or
+    /// did not look at its place.
     #[test]
     fn test_pm3_reads_a_companion_that_gnomad_lacks_as_pm2_does() {
         let lacking = |sources| CompanionVariant {
@@ -1744,9 +1823,14 @@ mod tests {
         };
         let all = crate::sources::LoadedSources::all();
         assert!(pm3(&het_with(vec![lacking(all)])).met);
-        let unread = all.without_answer(crate::sources::Source::Gnomad);
-        let r = pm3(&het_with(vec![lacking(unread)]));
-        assert!(!r.met && !r.evaluated, "{}", r.summary);
+        let gnomad = crate::sources::Source::Gnomad;
+        for unknown in [
+            all.without_answer(gnomad),
+            all.with_gnomad_survey(Survey::NotShown),
+        ] {
+            let r = pm3(&het_with(vec![lacking(unknown)]));
+            assert!(!r.met && !r.evaluated, "{}", r.summary);
+        }
     }
 
     /// The frequent ones are left out, and the rare one beside them counts.
@@ -1781,13 +1865,9 @@ mod tests {
             config.gene_overrides.insert(
                 "TEST".to_string(),
                 crate::config::GeneOverride {
-                    mechanism: None,
-                    ba1_af_threshold: None,
-                    bs1_af_threshold: None,
                     pm2_af_threshold: threshold,
                     disabled_criteria: disabled.iter().map(|c| c.to_string()).collect(),
-                    strength_overrides: Default::default(),
-                    disorders: Default::default(),
+                    ..Default::default()
                 },
             );
             config
@@ -2091,6 +2171,24 @@ mod tests {
             );
             assert!(!result.met, "{code}: {}", result.summary);
         }
+    }
+
+    /// A boy's one X is written `1/1` as well as `1`. He has no second copy of the gene and is not
+    /// homozygous for the variant, and OMIM calls the disease recessive.
+    #[test]
+    fn test_pm3_is_for_autosomal_recessive_diseases() {
+        let homozygote_in = |phenotype: &str| {
+            let mut input = ar_input_with_proband(false, true);
+            input.omim = Some(OmimData {
+                mim_number: None,
+                phenotypes: Some(vec![phenotype.into()]),
+            });
+            pm3(&input)
+        };
+        let x_linked = homozygote_in("Hemophilia A, 306700 (3), X-linked recessive");
+        assert!(x_linked.evaluated && !x_linked.met, "{x_linked:?}");
+        let autosomal = homozygote_in("Cystic fibrosis, 219700 (3), Autosomal recessive");
+        assert_eq!(autosomal.code, "PM3_Supporting");
     }
 
     #[test]

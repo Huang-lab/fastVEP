@@ -58,13 +58,13 @@ PROBES = [
 # consequence; "gene" keys sit under the variant's `genes` map.
 ALLELE_SOURCES = [
     ("gnomAD", "gnomad", "BA1 BS1 BS2 PM2"),
-    ("ClinVar", "clinvar", "PM2 backstop, PP5/BP6, PM3/BP2"),
+    ("ClinVar", "clinvar", "PM2 backstop, PP5/BP6, PM3/BP2, PS2/PM6 in recessive genes"),
     ("REVEL", "revel", "PP3 BP4 (missense)"),
     ("SpliceAI", "spliceAI", "PVS1 splice, PP3 BP4 (splice), BP7"),
     ("PhyloP", "phylop", "BP7 conservation tier"),
 ]
 GENE_SOURCES = [
-    ("ClinGen GDV / OMIM", "omim", "PVS1 gate, PP2/PM1 gate"),
+    ("ClinGen GDV / OMIM", "omim", "gate of PVS1 PP2 PM1 PS2 PM6; inheritance for PM2 BS2 PM3 BP2 PS2 PM6"),
     ("gnomAD constraint", "gnomad_genes", "PVS1 pLI/LOEUF, PP2, BP1"),
     ("ClinVar protein index", "clinvar_protein", "PS1 PM1 PM5 BP1"),
 ]

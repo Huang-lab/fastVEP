@@ -117,13 +117,24 @@ fn push_with_overrides(
     gene: Option<&str>,
     config: &AcmgConfig,
 ) {
-    if gene.is_some_and(|g| config.is_criterion_disabled(g, &c.code)) {
+    let Some(name) = gene.filter(|name| config.gene_overrides.contains_key(*name)) else {
+        criteria.push(c);
+        return;
+    };
+    // The code leaves out a strength that is the criterion's own, and a configuration can spell it:
+    // PS2 at Strong is `PS2` in the output and `PS2_Strong` to a reader of ClinGen's tables.
+    let graded = if c.met {
+        format!("{}_{}", base_code(&c.code), c.strength.as_str())
+    } else {
+        c.code.clone()
+    };
+    if config.is_criterion_disabled(name, &graded) {
         return;
     }
     // Only a criterion that fired carries a strength worth changing. Applying
     // the override to the rest would stamp the note onto every criterion this
     // gene declined, which is noise rather than information.
-    if let Some(strength) = config.criterion_strength_override(gene, &c.code) {
+    if let Some(strength) = config.criterion_strength_override(gene, &graded) {
         if c.met && strength != c.strength {
             let base = base_code(&c.code).to_string();
             c.summary = format!(
@@ -602,13 +613,8 @@ mod reconcile_tests {
         config.gene_overrides.insert(
             gene.to_string(),
             crate::config::GeneOverride {
-                mechanism: None,
-                ba1_af_threshold: None,
-                bs1_af_threshold: None,
-                pm2_af_threshold: None,
-                disabled_criteria: vec![],
                 strength_overrides,
-                disorders: std::collections::HashMap::new(),
+                ..Default::default()
             },
         );
         config
@@ -706,13 +712,8 @@ mod reconcile_tests {
         config.gene_overrides.insert(
             "PTEN".to_string(),
             crate::config::GeneOverride {
-                mechanism: None,
-                ba1_af_threshold: None,
-                bs1_af_threshold: None,
-                pm2_af_threshold: None,
                 disabled_criteria: vec!["BP1".to_string()],
-                strength_overrides: std::collections::HashMap::new(),
-                disorders: std::collections::HashMap::new(),
+                ..Default::default()
             },
         );
         let mut out = Vec::new();
@@ -727,6 +728,37 @@ mod reconcile_tests {
             &config,
         );
         assert!(out.is_empty());
+    }
+
+    /// A code leaves out the strength that is the criterion's own, and a configuration can have it: PS2
+    /// at Strong is `PS2` in the output, and `PS2_Strong` names it.
+    #[test]
+    fn a_strength_that_the_code_leaves_out_can_be_named() {
+        let code_with = |disabled: &str, (graded, strength): (&str, EvidenceStrength)| {
+            let gene = crate::config::GeneOverride {
+                disabled_criteria: vec![disabled.to_string()],
+                strength_overrides: [(graded.to_string(), strength)].into(),
+                ..Default::default()
+            };
+            let mut config = AcmgConfig::default();
+            config.gene_overrides.insert("SCN1A".to_string(), gene);
+            let strong = EvidenceStrength::Strong;
+            let ps2 = met("PS2", EvidenceDirection::Pathogenic, strong);
+            let mut out = Vec::new();
+            push_with_overrides(&mut out, ps2, Some("SCN1A"), &config);
+            out.pop().map(|c| c.code)
+        };
+        let (moderate, supporting) = (EvidenceStrength::Moderate, EvidenceStrength::Supporting);
+        let of_another = ("PS2_Moderate", supporting);
+        assert_eq!(code_with("PS2_Strong", of_another), None);
+        assert_eq!(
+            code_with("PS2_Moderate", of_another).as_deref(),
+            Some("PS2")
+        );
+        assert_eq!(
+            code_with("PS2_Moderate", ("PS2_Strong", moderate)).as_deref(),
+            Some("PS2_Moderate")
+        );
     }
 
     fn met(code: &str, dir: EvidenceDirection, strength: EvidenceStrength) -> EvidenceCriterion {

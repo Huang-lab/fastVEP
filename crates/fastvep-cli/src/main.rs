@@ -310,7 +310,8 @@ enum Commands {
         #[arg(long)]
         acmg: bool,
 
-        /// Path to ACMG configuration file (TOML) for custom thresholds
+        /// Path to ACMG configuration file (TOML) for custom thresholds, and for how well the
+        /// phenotype of a trio's child fits a gene, which sets the strength of PS2 and PM6
         #[arg(long)]
         acmg_config: Option<String>,
 

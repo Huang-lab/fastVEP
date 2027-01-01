@@ -195,8 +195,8 @@ impl ClingenTag<'_> {
     ///
     /// Only these four are weak. A classification this module has never seen
     /// counts as established, as it always has, because the alternative is to
-    /// withhold PVS1, PP2 and PM1 from a gene on the strength of a word nobody
-    /// has checked.
+    /// withhold the criteria of the validity gate from a gene on the strength of
+    /// a word nobody has checked.
     pub fn is_weak(&self) -> bool {
         matches!(
             self.classification,
@@ -264,6 +264,17 @@ impl<'a> DiseaseEntry<'a> {
     /// has no weaker tier to fall back on.
     pub fn is_established(&self) -> bool {
         !self.clingen.is_some_and(|t| t.is_weak())
+    }
+
+    /// Whether the disease is X-linked: ClinGen's `XL`, or an OMIM phenotype that
+    /// says so. [`Self::inheritance`] calls OMIM's "X-linked recessive" recessive,
+    /// and a criterion about *autosomal* recessive diseases has to ask this too: a
+    /// boy has no second copy of the gene, so one variant is all there is to find.
+    pub fn is_x_linked(&self) -> bool {
+        match self.clingen {
+            Some(tag) => tag.moi == Some(ModeOfInheritance::XLinked),
+            None => contains_ignore_case(self.label, "x-linked"),
+        }
     }
 
     /// What the entry says about inheritance: the curated mode for a ClinGen
@@ -389,7 +400,7 @@ impl OmimData {
     ///
     /// Considers only diseases that met the evidence threshold: the inheritance
     /// of a relationship ClinGen refuted is not a fact about this gene, and PM2,
-    /// BS2, PM3 and BP2 all branch on it. A gene with an autosomal dominant
+    /// BS2, PM3, BP2, PS2 and PM6 all branch on it. A gene with an autosomal dominant
     /// disease and an autosomal recessive one is both. PM2's threshold, BS2's arm
     /// and BP2's trans arm treat that as neither "dominant only" nor
     /// "recessive only", which is the cautious reading for each; PM3 asks only
@@ -415,6 +426,17 @@ impl OmimData {
     /// curated `AR` or `SD`, or, for an OMIM phenotype, the words that say so.
     pub fn has_recessive_inheritance(&self) -> bool {
         self.inheritance().recessive
+    }
+
+    /// Check if any established disease takes a variant on both chromosomes of a
+    /// pair, as PM3 presumes.
+    ///
+    /// [`Self::has_recessive_inheritance`] is true of an OMIM phenotype that says
+    /// "X-linked recessive" as well, and a boy who has that disease has one
+    /// variant of the gene and no second chromosome.
+    pub fn has_autosomal_recessive_disease(&self) -> bool {
+        let mut established = self.entries().filter(|disease| disease.is_established());
+        established.any(|disease| disease.inheritance().recessive && !disease.is_x_linked())
     }
 
     /// Whether the established diseases fall under more than one mode of
@@ -656,6 +678,53 @@ mod tests {
                 (dominant, recessive),
                 "{text}"
             );
+        }
+    }
+
+    /// By the curated mode where there is one, whatever the label says, and by the words where there is
+    /// none. CSF2RA lies on the X chromosome and is the one gene there that ClinGen curates as
+    /// autosomal recessive: it is in the pseudoautosomal region, and everybody has two copies.
+    #[test]
+    fn test_x_linked_is_the_curated_mode_or_the_words() {
+        for (text, x_linked) in [
+            ("Hemophilia A, 306700 (3), X-linked recessive", true),
+            ("x-linked DOMINANT disorder", true),
+            ("Cystic fibrosis, 219700 (3), Autosomal recessive", false),
+            ("a disease (ClinGen Definitive/XL, MONDO:0000001)", true),
+            (
+                "X-linked disease, as it was named (ClinGen Definitive/AR, MONDO:0000002)",
+                false,
+            ),
+            (
+                "surfactant metabolism dysfunction, pulmonary, 4 (ClinGen Definitive/AR, MONDO:0010424)",
+                false,
+            ),
+        ] {
+            assert_eq!(DiseaseEntry::parse(text).is_x_linked(), x_linked, "{text}");
+        }
+    }
+
+    #[test]
+    fn test_an_autosomal_recessive_disease_is_one_that_the_gene_has_and_that_is_not_x_linked() {
+        for (phenotypes, expected) in [
+            (&["a disease (ClinGen Definitive/AR, MONDO:1)"][..], true),
+            (&["a disease (ClinGen Definitive/SD, MONDO:1)"], true),
+            (&["a disease (ClinGen Limited/AR, MONDO:1)"], false),
+            (&["a disease (ClinGen Definitive/XL, MONDO:1)"], false),
+            (&["a disease (ClinGen Definitive/AD, MONDO:1)"], false),
+            (&["Cystic fibrosis, 219700 (3), Autosomal recessive"], true),
+            (&["Hemophilia A, 306700 (3), X-linked recessive"], false),
+            // one disease of the gene is enough
+            (
+                &[
+                    "a disease (ClinGen Definitive/XL, MONDO:1)",
+                    "another (ClinGen Strong/AR, MONDO:2)",
+                ],
+                true,
+            ),
+        ] {
+            let it = gene(phenotypes).has_autosomal_recessive_disease();
+            assert_eq!(it, expected, "{phenotypes:?}");
         }
     }
 

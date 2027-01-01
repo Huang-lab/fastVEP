@@ -13,10 +13,10 @@
 //!
 //! Both populate the same `omim` json_key. The classifier reads this data
 //! through `fastvep_classification::disease`: the validity gate that withholds
-//! PVS1, PP2 and PM1 from a gene whose curations are all weak, PVS1's
+//! PVS1, PP2, PM1, PS2 and PM6 from a gene whose curations are all weak, PVS1's
 //! disease-gene fallback when gnomAD constraints don't cross the LOF
-//! threshold, and the mode of inheritance that PM2, BS2, PM3 and BP2 branch
-//! on. A ClinGen phenotype ends in a `(ClinGen <classification>/<MOI>, <MONDO
+//! threshold, and the mode of inheritance that PM2, BS2, PM3, BP2, PS2 and PM6
+//! branch on. A ClinGen phenotype ends in a `(ClinGen <classification>/<MOI>, <MONDO
 //! id>)` tag written by the converter, and the classification and the curated
 //! mode of inheritance are read from it; an OMIM phenotype has no tag and its
 //! words are read instead.

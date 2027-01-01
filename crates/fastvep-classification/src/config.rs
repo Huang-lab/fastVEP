@@ -3,12 +3,67 @@ use std::collections::HashMap;
 
 use crate::types::EvidenceStrength;
 
+/// How well the patient's phenotype fits the disease of a gene, which decides what a de novo variant
+/// there is worth: the rows of Table 1 of ClinGen's recommendation (SVI, "Recommendation for De Novo
+/// Criteria (PS2 & PM6)", version 1.1, 2021).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhenotypeFit {
+    /// "Phenotype highly specific for gene".
+    HighlySpecific,
+    /// "Phenotype consistent with gene but not highly specific".
+    ///
+    /// This is what a run is classified with where nobody says, because a VCF has no phenotype. The
+    /// row above is a statement about one patient and one gene that no file makes, and the row below
+    /// one about the disease.
+    #[default]
+    Consistent,
+    /// "Phenotype consistent with gene but not highly specific and high genetic heterogeneity": a
+    /// disease of many genes, as intellectual disability is.
+    HighHeterogeneity,
+    /// "Phenotype not consistent with gene".
+    NotConsistent,
+}
+
+impl PhenotypeFit {
+    /// The points of Table 1 for one patient. Parents who are assumed to be the parents, and not
+    /// confirmed, give half of them in every row.
+    pub fn de_novo_points(self, parentage_confirmed: bool) -> f64 {
+        let confirmed = match self {
+            Self::HighlySpecific => 2.0,
+            Self::Consistent => 1.0,
+            Self::HighHeterogeneity => 0.5,
+            Self::NotConsistent => 0.0,
+        };
+        if parentage_confirmed {
+            confirmed
+        } else {
+            confirmed / 2.0
+        }
+    }
+
+    /// The row in the words of the table, for the summary of a criterion.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::HighlySpecific => "highly specific for the gene",
+            Self::Consistent => "consistent with the gene and not highly specific",
+            Self::HighHeterogeneity => {
+                "consistent with the gene, not highly specific, and of a disease of many genes"
+            }
+            Self::NotConsistent => "not consistent with the gene",
+        }
+    }
+}
+
 /// Trio configuration for de novo and compound heterozygote analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrioConfig {
-    /// Sample name of the proband (required)
-    pub proband: String,
+    /// Sample name of the proband. A file can leave it out, and the parents with it, when all it says
+    /// is how a trio is read: `--proband` names the samples of a run, and a run that names none has no
+    /// trio ([`AcmgConfig::named_trio`]). A name that is empty is a name, which no VCF has: a script
+    /// that passes `--proband ""` has lost the child, and its run is an error and not one without a trio.
+    pub proband: Option<String>,
     /// Sample name of the mother (optional)
     pub mother: Option<String>,
     /// Sample name of the father (optional)
@@ -18,6 +73,10 @@ pub struct TrioConfig {
     /// say, and naming two samples as the parents is taken for the user's word.
     #[serde(default = "default_parentage_confirmed")]
     pub parentage_confirmed: bool,
+    /// How well the child's phenotype fits the disease of a gene, for every gene that
+    /// [`GeneOverride::phenotype`] says nothing of. Left out, it is taken as
+    /// [`PhenotypeFit::Consistent`], and PS2 and PM6 say that it was assumed.
+    pub phenotype: Option<PhenotypeFit>,
     /// Minimum read depth for reliable genotype call (default: 10)
     #[serde(default = "default_min_depth")]
     pub min_depth: u32,
@@ -40,10 +99,11 @@ impl TrioConfig {
     /// The trio of these samples, read as the defaults have it.
     pub fn new(proband: String, mother: Option<String>, father: Option<String>) -> Self {
         Self {
-            proband,
+            proband: Some(proband),
             mother,
             father,
             parentage_confirmed: default_parentage_confirmed(),
+            phenotype: None,
             min_depth: default_min_depth(),
             min_gq: default_min_gq(),
         }
@@ -238,6 +298,18 @@ pub struct AcmgConfig {
     /// that coverage.
     #[serde(default = "default_true")]
     pub pm2_absent_when_no_record: bool,
+    /// How far from a variant gnomAD's records can be, in bases, for its missing record to mean
+    /// that nobody in gnomAD carries it. Default `50`.
+    ///
+    /// gnomAD has no record either of a variant in a place that it did not look at, which for the
+    /// exomes is most of the genome. So PM2 reads a missing record as absence if the variant has a
+    /// record on each side within this distance that was called in
+    /// [`Self::min_an_for_frequency_criteria`] chromosomes, or one within ten bases that was called in
+    /// most of them (`fastvep-sa`'s `survey` has the measurements). A database whose records do not
+    /// show where gnomAD looked, because it was cut to the places of some variants, is taken at its
+    /// word. `0` takes every database at its word.
+    #[serde(default = "default_pm2_absence_flank")]
+    pub pm2_absence_flank: u64,
     /// Minimum allele count (AC) required to fire BS2 on a dominant gene from
     /// gnomAD observations alone. Singleton / doubleton observations of a
     /// novel allele in a 100K-cohort are not sufficient evidence that the
@@ -384,28 +456,28 @@ pub struct AcmgConfig {
     /// `combiner.rs` and in docs/ACMG.md ("Which combining rules apply").
     #[serde(default = "default_true")]
     pub use_point_system: bool,
-    /// Require an established gene-disease relationship before the criteria
-    /// that presuppose one - PVS1, PP2 and PM1 - may fire.
+    /// Withhold the criteria that presuppose a gene-disease relationship -
+    /// PVS1, PP2, PM1, PS2 and PM6 - from a gene that ClinGen has curated and
+    /// found none for.
     ///
     /// Every pathogenic criterion is an argument that a variant disrupts a gene
     /// *in a way that causes a known disease*. PVS1 makes that explicit: Abou
     /// Tayoun 2018 opens by requiring that loss of function be an established
     /// mechanism for the gene, which presupposes the gene causes disease at
     /// all. PP2 and PM1 are the same argument at lower strength - "missense is
-    /// how this gene causes disease", "this residue matters for the disease".
-    /// Applied to a gene with no established relationship, all three assert a
-    /// disease association that nobody has demonstrated.
+    /// how this gene causes disease", "this residue matters for the disease" -
+    /// and PS2 and PM6 are about a child who has the disease of the gene.
     ///
     /// The gate reads the loaded gene-disease source (ClinGen Gene-Disease
-    /// Validity, filtered to Definitive/Strong/Moderate; or OMIM `genemap2` for
-    /// installations still on the legacy source). A gene absent from it takes
-    /// the three criteria to NotEvaluated with
-    /// `no_established_gene_disease_relationship`, which lands the variant in
-    /// VUS - the honest answer when the gene itself is not established.
+    /// Validity; OMIM `genemap2`, the legacy source, has no weak tier and never
+    /// blocks). A gene whose every curation is Limited, Disputed, Refuted or No
+    /// Known Disease Relationship takes the five criteria to NotEvaluated with
+    /// `no_valid_gene_disease_relationship`, unless the configuration says that
+    /// the patient has a disease of it ([`Self::has_a_disease_of`]).
     ///
-    /// **Degrades to a no-op when no gene-disease source is loaded**, since
-    /// "absent from a database that was never opened" is not evidence. Default
-    /// `true`.
+    /// **A gene that is not in the source is not blocked**: most genes are not
+    /// curated yet, and that is not evidence against them
+    /// (`criteria::gene_disease`). Default `true`.
     #[serde(default = "default_true")]
     pub require_gene_disease_validity: bool,
     /// Let a curated disease mechanism decide whether PVS1 applies, instead of
@@ -758,7 +830,7 @@ impl Ba1Exception {
 }
 
 /// Gene-specific overrides for ACMG-AMP criteria.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GeneOverride {
     /// Disease mechanism: `"LOF"`, `"GOF"`, `"DOMINANT_NEGATIVE"` or
@@ -779,7 +851,14 @@ pub struct GeneOverride {
     pub bs1_af_threshold: Option<f64>,
     /// Override PM2 allele frequency threshold
     pub pm2_af_threshold: Option<f64>,
-    /// Criteria codes to disable for this gene
+    /// How well the phenotype of the trio's child fits the disease of this gene, before what
+    /// [`TrioConfig::phenotype`] says of every gene. This is where "highly specific" belongs: a
+    /// phenotype is that for one gene and not for all of them. One that fits also says to PS2 and PM6
+    /// that the child has a disease of the gene, whatever ClinGen made of another
+    /// ([`AcmgConfig::has_a_disease_of`]).
+    pub phenotype: Option<PhenotypeFit>,
+    /// Criteria to disable for this gene. `PM2` is PM2 at whatever strength it was given, and
+    /// `PP3_Strong` or `PS2_Strong` the criterion at that one only, as in `strength_overrides`.
     #[serde(default)]
     pub disabled_criteria: Vec<String>,
     /// Criteria strength overrides (code -> new strength)
@@ -841,6 +920,7 @@ impl Default for AcmgConfig {
             pm1_hotspot_min_pathogenic: 3,
             pm2_downgrade_to_supporting: true,
             pm2_absent_when_no_record: true,
+            pm2_absence_flank: default_pm2_absence_flank(),
             bs2_ad_min_ac: 5,
             bs2_ad_prevalence_threshold: 3e-4,
             bs2_ar_min_hom: 2,
@@ -878,9 +958,14 @@ impl AcmgConfig {
         let trio = self
             .trio
             .get_or_insert_with(|| TrioConfig::new(proband.clone(), None, None));
-        trio.proband = proband;
+        trio.proband = Some(proband);
         trio.mother = mother;
         trio.father = father;
+    }
+
+    /// The trio, if its proband is named. A file that only says how one is read makes none.
+    pub fn named_trio(&self) -> Option<&TrioConfig> {
+        self.trio.as_ref().filter(|trio| trio.proband.is_some())
     }
 
     /// Load configuration from a TOML file.
@@ -914,14 +999,45 @@ impl AcmgConfig {
                 "{name} must be a finite number that is not negative (0 switches the bar off), got {value}"
             );
         }
+        // Parents of nobody would be a run without a trio, and nothing de novo in it.
+        if let Some(trio) = self.trio.as_ref().filter(|trio| trio.proband.is_none()) {
+            anyhow::ensure!(
+                trio.mother.is_none() && trio.father.is_none(),
+                "[trio] names a mother or a father and no proband"
+            );
+        }
         Ok(())
     }
 
     /// Check if a criterion is disabled for a given gene.
+    ///
+    /// By its full code or by its base code, as [`Self::criterion_strength_override`] matches. A
+    /// criterion carries its strength in its code whenever that is not the one Richards 2015 gave it,
+    /// which for PM2 is so by default: `disabled_criteria = ["PM2"]` was compared with `PM2_Supporting`
+    /// and disabled nothing.
     pub fn is_criterion_disabled(&self, gene: &str, criterion_code: &str) -> bool {
-        self.gene_overrides
+        let base = crate::criteria::base_code(criterion_code);
+        self.gene_overrides.get(gene).is_some_and(|o| {
+            let mut disabled = o.disabled_criteria.iter();
+            disabled.any(|c| c == criterion_code || c == base)
+        })
+    }
+
+    /// How well the phenotype of the trio's child fits the disease of `gene`: what the
+    /// configuration says for the gene, or else for every gene, or `None` where it says neither.
+    pub fn phenotype_fit(&self, gene: Option<&str>) -> Option<PhenotypeFit> {
+        let of_the_gene = gene.and_then(|gene| self.gene_overrides.get(gene)?.phenotype);
+        of_the_gene.or_else(|| self.trio.as_ref()?.phenotype)
+    }
+
+    /// Whether the configuration says that the patient has a disease of `gene`, which is what a
+    /// phenotype that fits it, given for this gene and not for all of them, says.
+    pub fn has_a_disease_of(&self, gene: &str) -> bool {
+        let stated = self
+            .gene_overrides
             .get(gene)
-            .is_some_and(|o| o.disabled_criteria.iter().any(|c| c == criterion_code))
+            .and_then(|over| over.phenotype);
+        stated.is_some_and(|fit| fit != PhenotypeFit::NotConsistent)
     }
 
     /// The strength this gene's override assigns to a criterion, if any.
@@ -1173,6 +1289,9 @@ fn default_pm1_window() -> u64 {
 fn default_pm1_threshold() -> u32 {
     3
 }
+fn default_pm2_absence_flank() -> u64 {
+    50
+}
 fn default_true() -> bool {
     true
 }
@@ -1307,8 +1426,8 @@ mod tests {
         cfg.name_trio("X".into(), Some("Y".into()), None);
         let trio = cfg.trio.unwrap();
         assert_eq!(
-            (trio.proband.as_str(), trio.mother.as_deref(), trio.father),
-            ("X", Some("Y"), None)
+            (trio.proband.as_deref(), trio.mother.as_deref(), trio.father),
+            (Some("X"), Some("Y"), None)
         );
         assert_eq!(
             (trio.min_depth, trio.min_gq, trio.parentage_confirmed),
@@ -1324,10 +1443,86 @@ mod tests {
         );
     }
 
-    /// Every knob has two defaults: the `Default` impl, and the serde function a
-    /// key missing from a TOML file falls back on. Nothing else makes them agree,
-    /// and a lab that omits `bs2_ad_prevalence_threshold` would otherwise get a
-    /// different threshold from the one the docs and the benchmark quote.
+    /// How a trio is read can be said without naming one: the command line names the samples. It used
+    /// to be a file that could not be read, "missing field `proband`", beside a `--proband`.
+    #[test]
+    fn a_file_can_say_how_a_trio_is_read_and_name_none() {
+        let file = "[trio]\nparentage_confirmed = false\nphenotype = \"high_heterogeneity\"\n";
+        let mut cfg: AcmgConfig = toml::from_str(file).unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.named_trio().is_none());
+        cfg.name_trio("X".into(), Some("Y".into()), Some("Z".into()));
+        let trio = cfg.named_trio().unwrap();
+        assert_eq!(
+            (trio.parentage_confirmed, trio.phenotype),
+            (false, Some(PhenotypeFit::HighHeterogeneity))
+        );
+
+        let parents_alone: AcmgConfig = toml::from_str("[trio]\nmother = \"Y\"\n").unwrap();
+        let error = parents_alone.validate().unwrap_err().to_string();
+        assert!(error.contains("no proband"), "{error}");
+
+        // An empty name is one that no VCF has, and the command line can still give another.
+        let empty = "[trio]\nproband = \"\"\nmother = \"Y\"\n";
+        let mut cfg: AcmgConfig = toml::from_str(empty).unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.named_trio().is_some());
+        cfg.name_trio("X".into(), None, None);
+        assert_eq!(cfg.named_trio().unwrap().proband.as_deref(), Some("X"));
+    }
+
+    /// Every spelling of a phenotype, and that another one is refused and not taken for the default.
+    #[test]
+    fn a_phenotype_is_one_of_four_words() {
+        let parsed = |word: &str| {
+            let toml = format!("[gene_overrides.SCN1A]\nphenotype = \"{word}\"\n");
+            let config = toml::from_str::<AcmgConfig>(&toml).ok()?;
+            config.phenotype_fit(Some("SCN1A"))
+        };
+        for (word, fit) in [
+            ("highly_specific", PhenotypeFit::HighlySpecific),
+            ("consistent", PhenotypeFit::Consistent),
+            ("high_heterogeneity", PhenotypeFit::HighHeterogeneity),
+            ("not_consistent", PhenotypeFit::NotConsistent),
+        ] {
+            assert_eq!(parsed(word), Some(fit));
+        }
+        for word in ["specific", "HighlySpecific", "highly specific", ""] {
+            assert_eq!(parsed(word), None, "{word}");
+        }
+    }
+
+    /// A criterion is disabled by its name, whatever the strength in its code. By default PM2 is
+    /// `PM2_Supporting` in the output, and the documented `disabled_criteria = ["PM2"]` left it there.
+    #[test]
+    fn a_criterion_is_disabled_at_every_strength_by_its_name_and_at_one_by_its_code() {
+        let mut config = AcmgConfig::default();
+        let disabled = ["PM2", "PP3_Strong", "PVS1"].map(str::to_string);
+        config.gene_overrides.insert(
+            "MYH7".into(),
+            GeneOverride {
+                disabled_criteria: disabled.into(),
+                ..Default::default()
+            },
+        );
+        for (code, is_disabled) in [
+            ("PM2_Supporting", true),
+            ("PM2", true),
+            ("PVS1_Strong", true),
+            ("PP3_Strong", true),
+            ("PP3_Moderate", false),
+            ("PP3", false),
+            ("PM5", false),
+        ] {
+            assert_eq!(
+                config.is_criterion_disabled("MYH7", code),
+                is_disabled,
+                "{code}"
+            );
+            assert!(!config.is_criterion_disabled("ANOTHER", code), "{code}");
+        }
+    }
+
     /// C282Y of HFE by its position alone, as a gene symbol and an HGVS expression that do not match
     /// the list leave it.
     #[test]
@@ -1346,6 +1541,10 @@ mod tests {
         }
     }
 
+    /// Every knob has two defaults: the `Default` impl, and the serde function a
+    /// key missing from a TOML file falls back on. Nothing else makes them agree,
+    /// and a lab that omits `bs2_ad_prevalence_threshold` would otherwise get a
+    /// different threshold from the one the docs and the benchmark quote.
     #[test]
     fn test_an_empty_toml_is_the_default_config() {
         let from_empty: AcmgConfig = toml::from_str("").unwrap();
@@ -1407,12 +1606,8 @@ mod tests {
             "BRCA1".to_string(),
             GeneOverride {
                 mechanism: Some("LOF".to_string()),
-                ba1_af_threshold: None,
                 bs1_af_threshold: Some(0.001),
-                pm2_af_threshold: None,
-                disabled_criteria: vec![],
-                strength_overrides: HashMap::new(),
-                disorders: HashMap::new(),
+                ..Default::default()
             },
         );
         assert_eq!(cfg.effective_bs1_threshold(Some("BRCA1")), 0.001);

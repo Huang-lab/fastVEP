@@ -46,8 +46,9 @@ impl Trio {
                 describe_samples(samples)
             ),
         };
+        let proband = names.proband.as_deref().unwrap_or_default();
         let trio = Self {
-            proband: column("proband", &names.proband)?,
+            proband: column("proband", proband)?,
             mother: names
                 .mother
                 .as_ref()
@@ -68,7 +69,7 @@ impl Trio {
         {
             bail!(
                 "The proband, the mother and the father are different samples, and one is given twice: {:?}, {:?}, {:?}",
-                names.proband,
+                proband,
                 names.mother.as_deref().unwrap_or("-"),
                 names.father.as_deref().unwrap_or("-")
             );

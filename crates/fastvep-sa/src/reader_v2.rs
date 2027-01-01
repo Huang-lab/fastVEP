@@ -30,10 +30,11 @@ use crate::chunk::{delta_decode, Chunk, JsonBlobs};
 use crate::common::sa_cache_budget_bytes;
 use crate::fields::{Field, FieldType};
 use crate::kmer16::{LongVariant, OtherVariant};
+use crate::survey::{Nearest, Sample};
 use crate::var32;
 use crate::writer_v2::{read_u32_array, Osa2Metadata};
 use anyhow::{Context, Result};
-use fastvep_cache::annotation::{AnnotationProvider, AnnotationValue, SaMetadata};
+use fastvep_cache::annotation::{AnnotationProvider, AnnotationValue, Reach, SaMetadata};
 use fastvep_core::{chrom_alias_map_of, resolve_contig};
 use flate2::{Crc, Decompress, FlushDecompress, Status};
 use memmap2::Mmap;
@@ -193,7 +194,16 @@ pub struct Osa2Reader {
     /// Bounded by `MAX_REMEMBERED_CHUNK_FAILURES`; past that the verdict simply
     /// is not remembered, which is slow but still correct.
     failed_chunks: Mutex<HashMap<BlockKey, Arc<str>>>,
+    /// Which of a chunk's `values` is the allele number, in a database that has it as a column.
+    allele_number: Option<usize>,
+    /// For each chromosome, by its number in `chrom_index`: in how many chromosomes of the cohort a well
+    /// covered place is called, or none if the records do not show where the source looked
+    /// ([`Sample::well_covered`]), once that was asked.
+    well_covered: Vec<OnceLock<Option<u64>>>,
 }
+
+/// The column of a gnomAD database that says in how many chromosomes a record was called.
+const ALLELE_NUMBER: &str = "allAn";
 
 impl Osa2Reader {
     /// Open an .osa2 file. Chunks are cached in the shared, byte-budgeted cache.
@@ -308,7 +318,13 @@ impl Osa2Reader {
         // per-query path is a single allocation-free hash lookup.
         let chrom_lookup = chrom_alias_map_of(chrom_index.keys(), &metadata.assembly);
 
+        let allele_number = fields
+            .iter()
+            .filter(|field| field.ftype != FieldType::JsonBlob)
+            .position(|field| field.alias == ALLELE_NUMBER);
+
         Ok(Self {
+            well_covered: chrom_index.iter().map(|_| OnceLock::new()).collect(),
             path: path.to_path_buf(),
             mmap,
             entries,
@@ -323,6 +339,7 @@ impl Osa2Reader {
             string_tables,
             chrom_index,
             chrom_lookup,
+            allele_number,
         })
     }
 
@@ -549,6 +566,45 @@ impl Osa2Reader {
         Ok(chunk)
     }
 
+    /// What the records of `chrom` show of where the source looked, of those called in `least`
+    /// chromosomes or more. The first question about a chromosome reads the positions and the allele
+    /// numbers of some of its chunks, and its `least` holds for the others, as a run has one.
+    fn well_covered(&self, chrom: &str, least: u64) -> Option<u64> {
+        let number = *self.chrom_index.get(chrom)? as usize;
+        *self.well_covered[number].get_or_init(|| {
+            let of_the_chromosome = format!("fastsa/{chrom}/");
+            let of = |(name, entry): (&'_ String, &EntryLoc)| {
+                let chunk = name.strip_suffix("var32.bin")?;
+                let is_it = chunk.starts_with(&of_the_chromosome);
+                is_it.then(|| (entry.crc32, chunk.to_string()))
+            };
+            let mut chunks: Vec<(u32, String)> = self.entries.iter().filter_map(of).collect();
+            // By their checksums, which is an order that has nothing to do with the genome and is
+            // the same in every run. That of the entries is another one each time.
+            chunks.sort_unstable();
+            let column = |chunk: &str, name: &str| -> Option<Vec<u32>> {
+                let entry = self.read_entry(&format!("{chunk}{name}.bin")).ok()??;
+                read_u32_array(&entry).ok()
+            };
+            let mut sample = Sample::of_records_called_in(least);
+            for (_, chunk) in &chunks {
+                // One that cannot be read is reported by the lookup that meets it.
+                let Some((mut keys, called)) =
+                    column(chunk, "var32").zip(column(chunk, ALLELE_NUMBER))
+                else {
+                    continue;
+                };
+                delta_decode(&mut keys);
+                let places = keys.iter().map(|key| var32::position(*key));
+                sample.add(places.zip(called));
+                if sample.is_enough() {
+                    break;
+                }
+            }
+            sample.well_covered()
+        })
+    }
+
     /// Query a variant in the chunk that would contain it.
     fn query(
         &self,
@@ -724,6 +780,50 @@ impl AnnotationProvider for Osa2Reader {
         let mut names: Vec<String> = self.chrom_index.keys().cloned().collect();
         names.sort();
         Some(names)
+    }
+
+    /// From the records with short alleles: where there are others there are many of these.
+    fn surveyed(&self, chrom: &str, start: u64, end: u64, reach: Reach) -> Result<Option<bool>> {
+        let (Some(column), Some(chrom)) = (self.allele_number, self.resolve_chrom(chrom)) else {
+            return Ok(None);
+        };
+        let Some(well_covered) = self.well_covered(chrom, reach.called) else {
+            return Ok(None);
+        };
+        let first = start.min(end).saturating_sub(reach.flank);
+        let last = start.max(end).saturating_add(reach.flank);
+        let last = last.min(u32::MAX.into());
+        let mut nearest = Nearest::to(start, end);
+        let mut unread = None;
+        for chunk_id in (first >> self.metadata.chunk_bits)..=(last >> self.metadata.chunk_bits) {
+            let chunk = match self.get_chunk(chrom, chunk_id as u32) {
+                Ok(chunk) => chunk,
+                // The place can be at the border of two, and the records of the other be enough.
+                Err(err) => {
+                    unread = Some(err);
+                    continue;
+                }
+            };
+            // None for a stretch that has no record.
+            let Some(called) = chunk.values.get(column) else {
+                continue;
+            };
+            let place =
+                |key: u32| (chunk_id << self.metadata.chunk_bits) + u64::from(var32::position(key));
+            let from = chunk.var32s.partition_point(|key| place(*key) < first);
+            let records = chunk.var32s[from..].iter().zip(&called[from..]);
+            for (key, called) in records.take_while(|(key, _)| place(**key) <= last) {
+                // A missing one is `u32::MAX`, and a record without it is one that was called.
+                let called = u64::from(*called);
+                if called >= reach.called {
+                    nearest.add(place(*key), called >= well_covered);
+                }
+            }
+        }
+        match (nearest.show_a_look(reach.flank), unread) {
+            (false, Some(err)) => Err(err),
+            (looked, _) => Ok(Some(looked)),
+        }
     }
 
     fn annotate_position(

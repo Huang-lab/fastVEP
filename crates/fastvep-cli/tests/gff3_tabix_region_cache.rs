@@ -363,3 +363,39 @@ fn a_record_that_reaches_past_what_the_index_addresses_does_not_void_its_contig(
         "the SNV in gene A is annotated against it: {csq}"
     );
 }
+
+/// A region load has the genes beside the variants, so it does not say which genes there are: a setting
+/// for another gene of the same file is not one for a gene that does not exist.
+#[test]
+fn a_region_load_does_not_say_that_a_gene_is_missing() {
+    let dir = TempDir::new().unwrap();
+    let indexed = write_tabix_gff3(dir.path());
+    let whole = dir.path().join("whole.gff3");
+    std::fs::write(&whole, gff3_lines().join("\n") + "\n").unwrap();
+    let fasta = write_fasta(dir.path());
+    let vcf = write_vcf(dir.path(), "a.vcf", GENE_A_CDS + 7);
+    let settings = dir.path().join("acmg.toml");
+    std::fs::write(
+        &settings,
+        "[gene_overrides.ELSEWHERE]\ndisabled_criteria = [\"BP1\"]\n",
+    )
+    .unwrap();
+    for (gff3, says_so) in [(&whole, true), (&indexed, false)] {
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_fastvep"))
+            .arg("annotate")
+            .arg("-i")
+            .arg(&vcf)
+            .arg("--gff3")
+            .arg(gff3)
+            .arg("--fasta")
+            .arg(&fasta)
+            .args(["-o", "-", "--acmg", "--no-progress", "--acmg-config"])
+            .arg(&settings)
+            .output()
+            .unwrap();
+        let said = String::from_utf8(run.stderr).unwrap();
+        assert!(run.status.success(), "{said}");
+        let about_it = said.contains("no gene of the gene model is called ELSEWHERE");
+        assert_eq!(about_it, says_so, "{}: {said}", gff3.display());
+    }
+}
