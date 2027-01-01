@@ -3,7 +3,8 @@
 //! The index maps (chromosome, position) -> file offset so the reader can
 //! seek directly to the relevant compressed block.
 
-use crate::common::{MAX_INDEX_PAYLOAD, OSA_MAGIC, SCHEMA_VERSION};
+use crate::common::OSA_MAGIC;
+use crate::payload;
 use anyhow::Result;
 use fastvep_core::{chrom_alias_map, resolve_contig};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,7 @@ pub struct IndexHeader {
 pub struct SaIndex {
     pub header: IndexHeader,
     /// Chromosome name -> list of block references, sorted by start_pos.
+    #[serde(serialize_with = "payload::in_key_order")]
     pub chromosomes: HashMap<String, Vec<BlockRef>>,
     /// Every accepted spelling of every chromosome in the index → its key in
     /// `chromosomes` (issue #37). Derived state, not part of the on-disk format:
@@ -145,61 +147,12 @@ impl SaIndex {
 
     /// Serialize the index to a writer.
     pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
-        // Magic + schema version
-        writer.write_all(OSA_MAGIC)?;
-        writer.write_all(&SCHEMA_VERSION.to_le_bytes())?;
-
-        // Serialize the rest with bincode
-        let data = bincode::serialize(self)?;
-        writer.write_all(&(data.len() as u64).to_le_bytes())?;
-        writer.write_all(&data)?;
-        Ok(())
+        payload::write(writer, OSA_MAGIC, self)
     }
 
     /// Deserialize the index from a reader.
     pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
-        // Verify magic
-        let mut magic = [0u8; 8];
-        reader.read_exact(&mut magic)?;
-        if &magic != OSA_MAGIC {
-            anyhow::bail!(
-                "Invalid OSA index magic: expected {:?}, got {:?}",
-                OSA_MAGIC,
-                magic
-            );
-        }
-
-        // Verify schema version
-        let mut version_bytes = [0u8; 2];
-        reader.read_exact(&mut version_bytes)?;
-        let version = u16::from_le_bytes(version_bytes);
-        if version != SCHEMA_VERSION {
-            anyhow::bail!(
-                "Unsupported schema version: expected {}, got {}",
-                SCHEMA_VERSION,
-                version
-            );
-        }
-
-        // Read bincode data
-        let mut len_bytes = [0u8; 8];
-        reader.read_exact(&mut len_bytes)?;
-        let len_u64 = u64::from_le_bytes(len_bytes);
-        if len_u64 > MAX_INDEX_PAYLOAD {
-            anyhow::bail!(
-                "Index payload size {} exceeds limit {}",
-                len_u64,
-                MAX_INDEX_PAYLOAD
-            );
-        }
-        let len: usize = len_u64
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("Index payload size {} exceeds usize", len_u64))?;
-
-        let mut data = vec![0u8; len];
-        reader.read_exact(&mut data)?;
-
-        let mut index: SaIndex = bincode::deserialize(&data)?;
+        let mut index: SaIndex = payload::read(reader, OSA_MAGIC, ".osa.idx")?;
         // `chrom_lookup` is `#[serde(skip)]`, so it arrives empty regardless of
         // what the file held. Build it before the index is queried.
         index.rebuild_chrom_lookup();
@@ -210,6 +163,7 @@ impl SaIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::SCHEMA_VERSION;
 
     #[test]
     fn test_index_round_trip() {
@@ -321,8 +275,9 @@ mod tests {
 
     #[test]
     fn write_to_output_is_unchanged_by_the_derived_field() {
-        // Guards the on-disk format: the bytes `write_to` emits must equal
-        // magic + version + len + bincode((header, chromosomes)).
+        // Guards the on-disk format: the bytes `write_to` emits must start with
+        // magic + version + len + bincode((header, chromosomes)), which is where
+        // a reader stops that does not know of the CRC-32 (see `payload`).
         let mut index = SaIndex::new(test_header());
         index.add_block(
             "chr1",
@@ -345,7 +300,7 @@ mod tests {
         expected.extend_from_slice(&(payload.len() as u64).to_le_bytes());
         expected.extend_from_slice(&payload);
 
-        assert_eq!(actual, expected);
+        assert!(actual.starts_with(&expected));
     }
 
     /// #198: a database that holds an unplaced or alternate contig under one spelling answers a

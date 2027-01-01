@@ -20,6 +20,7 @@ pub mod gene;
 pub mod index;
 pub mod interval;
 pub mod kmer16;
+mod payload;
 pub mod reader;
 pub mod reader_v2;
 pub mod sources;

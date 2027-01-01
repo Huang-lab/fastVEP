@@ -3496,6 +3496,7 @@ mod tests {
                 is_array: false,
                 json_string: r#"{"note":"top-level"}"#.into(),
             }],
+            unread_sources: vec![],
             gene_annotations: vec![
                 GeneAnnotation {
                     gene_symbol: "GENE1".into(),

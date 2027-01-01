@@ -906,19 +906,12 @@ fn annotate_variant(ctx: &AnnotationContext<'_>, vf: &mut VariationFeature, know
     // (intergenic, transcript-overlapping, and sa_only scaffold) so
     // supplementary databases attach to every record that matches.
     if !sa_providers.is_empty() {
-        let allele_results = fastvep_annotate::supplementary_for_alleles(
+        fastvep_annotate::attach_supplementary(
             vf,
             sa_providers,
             seq_provider.map(|sp| sp as &dyn SequenceProvider),
             normalize_gnomad_queries,
         );
-        for tv in &mut vf.transcript_variations {
-            for aa in &mut tv.allele_annotations {
-                if let Some(results) = allele_results.get(aa.allele.as_str()) {
-                    aa.supplementary.extend(results.iter().cloned());
-                }
-            }
-        }
     }
 
     // Gene-level annotation pass (OMIM, gnomAD gene constraints, etc.)
@@ -962,6 +955,7 @@ fn annotate_variant(ctx: &AnnotationContext<'_>, vf: &mut VariationFeature, know
         // view that carries none.
         let query_alleles = vf.query_alleles();
         let mut row_transcripts = RowTranscripts::new(&overlapping);
+        let sources = coverage.sources_for(sources, vf);
 
         for tv in &mut vf.transcript_variations {
             let gene_sym = tv.gene_symbol.as_deref().unwrap_or("");
@@ -997,7 +991,7 @@ fn annotate_variant(ctx: &AnnotationContext<'_>, vf: &mut VariationFeature, know
                     aa.exon,
                     aa.protein_length,
                     aa.escapes_nmd,
-                    coverage.sources_for(sources, &vf.position.chromosome),
+                    sources,
                     fastvep_annotate::splice_ps1_evidence(aa, &gene_anns, &query_alleles, alt_idx),
                     alt_idx
                         .and_then(|i| query_alleles.get(i))

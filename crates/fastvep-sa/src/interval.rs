@@ -3,7 +3,8 @@
 //! Used for structural variant databases (gnomAD SV, ClinGen dosage, DGV)
 //! where annotations are regions rather than point positions.
 
-use crate::common::{IntervalRecord, MAX_INDEX_PAYLOAD, OSI_MAGIC, SCHEMA_VERSION};
+use crate::common::{IntervalRecord, OSI_MAGIC};
+use crate::payload;
 use anyhow::Result;
 use fastvep_cache::annotation::{AnnotationProvider, AnnotationValue, SaMetadata};
 use fastvep_core::{chrom_alias_map, resolve_contig};
@@ -27,6 +28,7 @@ pub struct IntervalHeader {
 pub struct IntervalIndex {
     pub header: IntervalHeader,
     /// Chromosome -> sorted list of intervals.
+    #[serde(serialize_with = "payload::in_key_order")]
     pub intervals: HashMap<String, Vec<StoredInterval>>,
     /// Per-chromosome prefix maxima of `end`: `end_maxima[chrom][i] ==
     /// max(intervals[chrom][0..=i].end)`. Because it is monotonically
@@ -221,42 +223,12 @@ impl IntervalIndex {
 
     /// Serialize to a writer.
     pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_all(OSI_MAGIC)?;
-        writer.write_all(&SCHEMA_VERSION.to_le_bytes())?;
-        let data = bincode::serialize(self)?;
-        writer.write_all(&(data.len() as u64).to_le_bytes())?;
-        writer.write_all(&data)?;
-        Ok(())
+        payload::write(writer, OSI_MAGIC, self)
     }
 
     /// Deserialize from a reader.
     pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
-        let mut magic = [0u8; 8];
-        reader.read_exact(&mut magic)?;
-        if &magic != OSI_MAGIC {
-            anyhow::bail!("Invalid OSI magic");
-        }
-        let mut ver = [0u8; 2];
-        reader.read_exact(&mut ver)?;
-        if u16::from_le_bytes(ver) != SCHEMA_VERSION {
-            anyhow::bail!("Unsupported OSI schema version");
-        }
-        let mut len_bytes = [0u8; 8];
-        reader.read_exact(&mut len_bytes)?;
-        let len_u64 = u64::from_le_bytes(len_bytes);
-        if len_u64 > MAX_INDEX_PAYLOAD {
-            anyhow::bail!(
-                "OSI payload size {} exceeds limit {}",
-                len_u64,
-                MAX_INDEX_PAYLOAD
-            );
-        }
-        let len: usize = len_u64
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("OSI payload size {} exceeds usize", len_u64))?;
-        let mut data = vec![0u8; len];
-        reader.read_exact(&mut data)?;
-        let mut index: IntervalIndex = bincode::deserialize(&data)?;
+        let mut index: IntervalIndex = payload::read(reader, OSI_MAGIC, ".osi")?;
         // `find_overlapping` relies on per-chromosome intervals being sorted
         // by `start`. The writer enforces this via `sort()`, but a hand-
         // crafted or partially-corrupted .osi could violate the invariant
@@ -364,6 +336,7 @@ impl AnnotationProvider for OsiReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::SCHEMA_VERSION;
 
     #[test]
     fn test_interval_round_trip() {
@@ -817,7 +790,8 @@ mod tests {
     #[test]
     fn write_to_output_is_unchanged_by_the_derived_field() {
         // Guards the on-disk format explicitly: the bytes `write_to` emits must
-        // equal magic + version + len + bincode((header, intervals)).
+        // start with magic + version + len + bincode((header, intervals)), which is
+        // where a reader stops that does not know of the CRC-32 (see `payload`).
         let mut index = IntervalIndex::new(test_header());
         index.add(IntervalRecord {
             chrom: "chr1".into(),
@@ -838,7 +812,7 @@ mod tests {
         expected.extend_from_slice(&(payload.len() as u64).to_le_bytes());
         expected.extend_from_slice(&payload);
 
-        assert_eq!(actual, expected);
+        assert!(actual.starts_with(&expected));
     }
 
     #[test]

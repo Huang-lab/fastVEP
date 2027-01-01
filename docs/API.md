@@ -295,7 +295,8 @@ The per-variant shape follows Ensembl VEP's JSON output, so clients written agai
 `time_ms` is server-side annotation time, excluding transport.
 
 `warnings`, present only when there is something to say, lists the databases that could not be read for some of the lookups while the request was answered (`gnomad could not be read for 3 variant lookup(s) ...`).
-A database that opens and cannot inflate one chunk answers "no record" at the positions of that chunk, which is the same in the annotation as a variant it does not hold, and for gnomAD that reads as absence from the population; the warning is how a client tells the two apart.
+A database that opens and cannot read one chunk, because the file is damaged there, adds no annotation to the variants in that chunk, and neither does a database that does not hold them; the warning is how a client tells the two apart.
+With `acmg`, the criteria that read gnomAD are not evaluated for such a variant, and their summaries say why.
 The count is the server's, so a lookup of a concurrent request that failed is among them, and `GET /api/status` carries the total since the server started as `sa_lookup_errors` (`{"gnomad": 3}`, empty when every lookup was answered).
 
 `"pick": true` reduces each variant to one transcript, chosen by the same hierarchy as `fastvep annotate --pick`: MANE Select, then MANE Plus Clinical, canonical, APPRIS, TSL, biotype, CCDS, and only then consequence severity.

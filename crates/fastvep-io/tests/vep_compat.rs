@@ -544,6 +544,7 @@ fn mock_vf_missense() -> VariationFeature {
         sv: None,
         supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
+        unread_sources: Vec::new(),
     }
 }
 
@@ -659,6 +660,7 @@ fn test_csq_frameshift_codon_format() {
         sv: None,
         supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
+        unread_sources: Vec::new(),
     };
 
     let csq = output::format_csq(&vf, output::DEFAULT_CSQ_FIELDS);
@@ -894,6 +896,7 @@ fn test_csq_frameshift_full_42_field_match() {
         sv: None,
         supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
+        unread_sources: Vec::new(),
     };
 
     let csq = output::format_csq(&vf, output::DEFAULT_CSQ_FIELDS);
@@ -1039,6 +1042,7 @@ fn test_csq_downstream_variant_match() {
         sv: None,
         supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
+        unread_sources: Vec::new(),
     };
 
     let csq = output::format_csq(&vf, output::DEFAULT_CSQ_FIELDS);
@@ -1138,6 +1142,7 @@ fn test_csq_intron_variant_match() {
         sv: None,
         supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
+        unread_sources: Vec::new(),
     };
 
     let csq = output::format_csq(&vf, output::DEFAULT_CSQ_FIELDS);

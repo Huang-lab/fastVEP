@@ -102,8 +102,40 @@ impl Fixture {
         self
     }
 
+    /// Damage the gnomAD database where its records are, as a bad disk or a bad copy does: it still
+    /// opens, and every lookup in it fails.
+    fn with_damaged_gnomad(self) -> Self {
+        let path = self.path("sa/gnomad.osa");
+        let mut bytes = fs::read(&path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xff;
+        fs::write(&path, bytes).unwrap();
+        self
+    }
+
     fn path(&self, name: &str) -> String {
         self.dir.path().join(name).to_string_lossy().into()
+    }
+
+    /// The library behind the web servers, with the fixture's files loaded.
+    fn library(&self, with_sa_dir: bool) -> AnnotationContext {
+        let sa_dir = with_sa_dir.then(|| self.path("sa"));
+        let mut ctx = AnnotationContext::new(
+            Some(&self.path("genes.gff3")),
+            Some(&self.path("genome.fa")),
+            sa_dir.as_deref(),
+            5000,
+        )
+        .expect("the fixture should load");
+        ctx.hgvs = true;
+        ctx
+    }
+
+    /// The fixture's variants, annotated and classified by the library.
+    fn annotate_in_library(&self, ctx: &AnnotationContext) -> Vec<Value> {
+        let vcf = fs::read_to_string(self.path("in.vcf")).unwrap();
+        ctx.annotate_vcf_text_with_acmg(&vcf, None, Some(&AcmgConfig::default()))
+            .expect("annotation should succeed")
     }
 
     fn annotate(&self, with_sa_dir: bool) -> Vec<Value> {
@@ -253,25 +285,12 @@ fn a_run_without_acmg_has_nothing_to_warn_about() {
 #[test]
 fn the_library_path_that_the_web_servers_use_reads_the_loaded_sources_as_the_command_line_does() {
     let fixture = Fixture::new(&[100]).with_gnomad_record(200, 0.2, 200_000);
-    let annotate = |sa_dir: Option<String>| {
-        let mut ctx = AnnotationContext::new(
-            Some(&fixture.path("genes.gff3")),
-            Some(&fixture.path("genome.fa")),
-            sa_dir.as_deref(),
-            5000,
-        )
-        .expect("the fixture should load");
-        ctx.hgvs = true;
-        let sources = ctx.loaded_sources();
-        let acmg = AcmgConfig::default();
-        let vcf = fs::read_to_string(fixture.path("in.vcf")).unwrap();
-        let results = ctx
-            .annotate_vcf_text_with_acmg(&vcf, None, Some(&acmg))
-            .expect("annotation should succeed");
-        (sources, results)
+    let annotate = |with_sa_dir| {
+        let ctx = fixture.library(with_sa_dir);
+        (ctx.loaded_sources(), fixture.annotate_in_library(&ctx))
     };
 
-    let (sources, results) = annotate(None);
+    let (sources, results) = annotate(false);
     assert!(Source::ALL.iter().all(|s| !sources.has(*s)));
     let pm2 = criterion(&results[0], "PM2");
     assert_eq!(pm2["evaluated"], false, "{pm2}");
@@ -280,7 +299,7 @@ fn the_library_path_that_the_web_servers_use_reads_the_loaded_sources_as_the_com
         .unwrap()
         .contains("no gnomAD database is loaded"));
 
-    let (sources, results) = annotate(Some(fixture.path("sa")));
+    let (sources, results) = annotate(true);
     assert!(sources.has(Source::Gnomad));
     assert_eq!(sources.missing().count(), 8);
     let pm2 = criterion(&results[0], "PM2");
@@ -343,19 +362,9 @@ fn the_command_line_names_the_chromosomes_that_the_loaded_gnomad_lacks() {
 #[test]
 fn the_library_path_reads_the_chromosomes_the_loaded_gnomad_holds_as_the_command_line_does() {
     let fixture = Fixture::new(&[100]).with_gnomad_record_on("2", 200, 0.2, 200_000);
-    let mut ctx = AnnotationContext::new(
-        Some(&fixture.path("genes.gff3")),
-        Some(&fixture.path("genome.fa")),
-        Some(&fixture.path("sa")),
-        5000,
-    )
-    .expect("the fixture should load");
-    ctx.hgvs = true;
+    let ctx = fixture.library(true);
     assert_eq!(ctx.gnomad_lacks(), ["1"]);
-    let vcf = fs::read_to_string(fixture.path("in.vcf")).unwrap();
-    let results = ctx
-        .annotate_vcf_text_with_acmg(&vcf, None, Some(&AcmgConfig::default()))
-        .expect("annotation should succeed");
+    let results = fixture.annotate_in_library(&ctx);
     let pm2 = criterion(&results[0], "PM2");
     assert_eq!(pm2["evaluated"], false, "{pm2}");
     assert!(pm2["summary"]
@@ -365,12 +374,36 @@ fn the_library_path_reads_the_chromosomes_the_loaded_gnomad_holds_as_the_command
 
     // Held, nothing is lacking.
     let held = Fixture::new(&[100]).with_gnomad_record_on("1", 200, 0.2, 200_000);
-    let ctx = AnnotationContext::new(
-        Some(&held.path("genes.gff3")),
-        Some(&held.path("genome.fa")),
-        Some(&held.path("sa")),
-        5000,
-    )
-    .expect("the fixture should load");
-    assert!(ctx.gnomad_lacks().is_empty());
+    assert!(held.library(true).gnomad_lacks().is_empty());
+}
+
+/// A gnomAD that holds the variant, at 20%, and cannot be read where it does. The annotation shows a
+/// failed lookup by having no gnomAD field, as it shows a variant that gnomAD has never seen, so a
+/// common variant was "absent from the population" for as long as nobody read the end of the log.
+#[test]
+fn a_gnomad_database_that_cannot_be_read_does_not_make_a_variant_absent_from_the_population() {
+    let intact = Fixture::new(&[100]).with_gnomad_record(100, 0.2, 200_000);
+    assert_eq!(criterion(&intact.annotate(true)[0], "BA1")["met"], true);
+
+    let damaged = intact.with_damaged_gnomad();
+    let from_the_library = damaged.annotate_in_library(&damaged.library(true));
+    for variants in [damaged.annotate(true), from_the_library] {
+        for code in ["PM2", "BA1", "BS1", "BS2"] {
+            let c = criterion(&variants[0], code);
+            assert_eq!(c["evaluated"], false, "{c}");
+            assert_eq!(c["met"], false, "{c}");
+            let summary = c["summary"].as_str().unwrap();
+            assert!(summary.contains("could not be read"), "{c}");
+        }
+    }
+
+    // and the run says so, naming the file
+    let sa = damaged.path("sa");
+    let (output, _) = run_binary(&damaged, &["--acmg", "--sa-dir", &sa]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("gnomad could not be read for 1 variant lookup"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("gnomad.osa"), "{stderr}");
 }

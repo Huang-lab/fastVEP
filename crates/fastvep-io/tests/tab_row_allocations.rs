@@ -137,6 +137,7 @@ fn variation(transcripts: usize, alts: &[&str]) -> VariationFeature {
         sv: None,
         supplementary_annotations: Vec::new(),
         gene_annotations: Vec::new(),
+        unread_sources: Vec::new(),
     }
 }
 
