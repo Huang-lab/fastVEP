@@ -201,7 +201,7 @@ use_point_system = true                # true (the default): score the PATHOGENI
                                        # measurement behind that split.
 
 # ── Gene-level preconditions (require omim.oga / ClinGen GDV) ──
-require_gene_disease_validity = true   # PVS1, PP2 and PM1 report NotEvaluated with
+require_gene_disease_validity = true   # PVS1, PP2, PM1, PS2 and PM6 report NotEvaluated with
                                        # `no_valid_gene_disease_relationship` when EVERY ClinGen
                                        # curation of the gene is Limited/Disputed/Refuted/No Known
                                        # Disease Relationship. A gene ClinGen has not curated is
@@ -265,13 +265,16 @@ reason = "leaky splice allele of late-onset Pompe disease, pathogenic in trans w
 
 # ── Trio analysis ──
 [trio]
-proband = "CHILD01"
+proband = "CHILD01"            # The names can be left out here and given as --proband, --mother and --father
 mother = "MOTHER01"
 father = "FATHER01"
 min_depth = 10                 # Minimum read depth for reliable genotype
 min_gq = 20                    # Minimum genotype quality
 parentage_confirmed = true     # The mother and the father are confirmed to be the parents: a de
                                # novo variant is PS2. false: they are assumed to be, and it is PM6
+phenotype = "consistent"       # How well the child's phenotype fits the gene, which decides what a de novo variant
+                               # is worth: "highly_specific", "consistent" (assumed when left out),
+                               # "high_heterogeneity" or "not_consistent". See "De Novo Detection"
 
 # ── Curated disease mechanisms (default table; PCSK9, IFIH1, MYH7, RASopathies, ...) ──
 # Specifying gene_mechanisms in TOML REPLACES the default table.
@@ -292,6 +295,11 @@ bs1_af_threshold = 0.001
 [gene_overrides.TP53]
 mechanism = "LOF_and_GOF"
 disabled_criteria = ["BP1"]    # By the base code, at every strength ("PM2" is PM2_Supporting too), or by a graded one
+
+[gene_overrides.SCN1A]
+phenotype = "highly_specific"  # The child's phenotype and this gene, before what [trio] says of every gene. It also
+                               # says that the patient has a disease of the gene, so that PS2 and PM6 are
+                               # evaluated where ClinGen has judged another one and found little evidence for it
 
 # Cap or raise a criterion for one gene, which is what a VCEP specification
 # routinely does. Keyed by the base code (`PP3` catches PP3_Strong and
@@ -822,7 +830,7 @@ is what the head-to-head concordance numbers rest on. This is a flag, not a beha
 
 ## Gene-disease validity: curated-negative, never absent
 
-`require_gene_disease_validity` blocks PVS1, PP2 and PM1 on **positive evidence against** a
+`require_gene_disease_validity` blocks PVS1, PP2, PM1, PS2 and PM6 on **positive evidence against** a
 gene-disease relationship, never on absence from the file.
 
 ClinGen Gene-Disease Validity classifies each proposed gene-disease pair as Definitive, Strong,
@@ -842,6 +850,14 @@ The consequence, stated plainly: fastVEP cannot automatically decline PVS1 for a
 believes is not disease-associated unless ClinGen has said so. RYK and GIGYF2 come back as
 reference-discordant pathogenic in v11 for exactly this reason. `gene_overrides.<GENE>.disabled_criteria` is the
 manual route.
+
+The gate can be wrong the other way too, because ClinGen judges one disease at a time.
+SCN9A has one curation in the file, Refuted for epilepsy, and ClinVar calls a variant of it that was new in a patient pathogenic for paroxysmal extreme pain disorder, which ClinGen has not curated there.
+KCND3 (Disputed for Brugada syndrome, where ClinVar names a spinocerebellar ataxia) and CLCN2 (Refuted for epilepsy, where ClinVar names a familial hyperaldosteronism) are others.
+So the reason names what ClinGen judged (`ClinGen has accepted no disease that it has curated for SCN9A (epilepsy: Refuted)`).
+A `phenotype` under `[gene_overrides.<GENE>]`, whatever it is but `not_consistent`, says that the patient has another disease of the gene, and PS2 and PM6, which are about the patient, are then evaluated.
+PVS1, PP2 and PM1 stay withheld: that somebody has a disease of the gene does not say that the loss of it, or a missense change in it, is the cause.
+Leave the setting out where the patient's disease is the one that ClinGen judged.
 
 ## Which combining rules apply
 
@@ -890,7 +906,7 @@ ACMG classification draws on multiple supplementary annotation (SA) sources. Pla
 | Source | SA Key | Used By | Description |
 |---|---|---|---|
 | **gnomAD** | `gnomad` | BA1, BS1, BS2, PM2, PM3 (rarity gate) | Per-population allele frequencies + AN + homozygote counts (BA1/BS1 max-pop AF; BA1/BS1 require AN ≥ 2,000) |
-| **ClinVar** | `clinvar` | PM2 (frequency backstop), BA1, BS1 and BS2 (low-penetrance gate), PM3 and BP2 (companion lookup); PP5, BP6 (off by default per SVI); PS4 only when `use_clinvar_stars_as_ps4_proxy = true` | Clinical significance, review status, phenotypes, population frequencies (ExAC, 1000 Genomes, ESP); companion-variant lookups for PM3 / BP2 |
+| **ClinVar** | `clinvar` | PM2 (frequency backstop), BA1, BS1 and BS2 (low-penetrance gate), PM3, BP2, PS2 and PM6 (companion lookup); PP5, BP6 (off by default per SVI); PS4 only when `use_clinvar_stars_as_ps4_proxy = true` | Clinical significance, review status, phenotypes, population frequencies (ExAC, 1000 Genomes, ESP); companion-variant lookups for PM3, BP2, PS2 and PM6 |
 | **REVEL** | `revel` | PP3 (missense), BP4 (missense, including Very Strong band ≤ 0.003) | Missense pathogenicity score (0-1); not applied to non-missense per Pejaver 2022 |
 | **SpliceAI** | `spliceai` | PP3 (caps at Supporting per Walker 2023), BP4 (≤ 0.1 → Supporting), BP7 | Splice site delta scores |
 | **dbNSFP** | `dbnsfp` | Transparency-only (SIFT / PolyPhen surfaced in `details`) | The pre-PR1 ≥3-of-4 consensus path was removed per Pejaver 2022. |
@@ -908,7 +924,7 @@ The 1000 Genomes (`onekg`), TOPMed (`topmed`), AlphaMissense, PrimateAI, dbSNP a
 | Source | SA Key | Used By | Description |
 |---|---|---|---|
 | **gnomAD Gene Constraints** | `gnomad_genes` | PVS1, PP2, BP1 | pLI, LOEUF, misZ, synZ |
-| **ClinGen GDV** (or OMIM) | `omim` | PVS1, PP2, PM1, BS2, PM3, BP2 | Gene-disease validity, disease associations, inheritance patterns |
+| **ClinGen GDV** (or OMIM) | `omim` | PVS1, PP2, PM1, PM2, BS2, PM3, BP2, PS2, PM6 | Gene-disease validity, disease associations, inheritance patterns |
 | **ClinVar gene index** | `clinvar_protein` | PS1, PM1, PM5, BP1 | Two indices in one file. Classified missense by protein position, both directions: pathogenic entries drive PS1's missense path, PM5 and PM1's hotspot count, benign entries drive PM1's "without benign variation" test. Plus canonical splice-dinucleotide variants by genomic position, driving [PS1's splice path](#ps1-for-splicing) |
 
 ### Optional Sources
@@ -1001,7 +1017,7 @@ When a `.oga` is missing, dependent criteria (PVS1, PS1, PM1, PM5, PM3, BP1, BP2
 `spliceIndexed` does the same job for PS1's splice path.
 Rebuilding the source is what switches either half on.
 Prefer `variant_summary.txt.gz` over `clinvar.vcf.gz` as the input: the VCF exposes neither a protein change for most records nor an HGVS `c.` token at all, so it yields very few protein entries and no splice index whatsoever.
-The gene-disease validity gate degrades the other way round, and deliberately: with no `omim.oga` loaded it does not fire at all, because a gene missing from a file nobody opened is not a gene without a disease. Loading the source is therefore what switches the gate on, and PVS1/PP2/PM1 become *stricter* when it is present, not more permissive. See [ACMG_SETUP.md](ACMG_SETUP.md) for download URLs, expected file sizes, and end-to-end verification.
+The gene-disease validity gate degrades the other way round, and deliberately: with no `omim.oga` loaded it does not fire at all, because a gene missing from a file nobody opened is not a gene without a disease. Loading the source is therefore what switches the gate on, and PVS1, PP2, PM1, PS2 and PM6 become *stricter* when it is present, not more permissive. See [ACMG_SETUP.md](ACMG_SETUP.md) for download URLs, expected file sizes, and end-to-end verification.
 
 ## Evidence Criteria Reference
 
@@ -1011,7 +1027,7 @@ The gene-disease validity gate degrades the other way round, and deliberately: w
 |---|---|---|---|---|
 | **PVS1** | Very Strong → Supporting* | Null variant in LOF-intolerant gene; graded per Abou Tayoun 2018 decision tree (NMD prediction, %protein removed, critical region, alt start codon, last exon). Two gene-level preconditions run first: the gene must have an established gene-disease relationship, and its curated mechanism must not exclude loss of function. A change HGVS places wholly inside an intron beyond ±2 is not a null variant whatever term its record's anchor produced, and neither is an in-frame exonic change under a splice-only term - see [Where HGVS places an indel](#where-hgvs-places-an-indel) | Consequence + HGVS placement + pLI/LOEUF/ClinGen GDV + curated mechanism + transcript context | Yes |
 | **PS1** | Strong | Same AA change as established pathogenic missense **or** canonical ±1/2 splice predicted to produce same RNA outcome (Walker 2023) | ClinVar protein index + splice catalog | Yes (with .oga) |
-| **PS2** | Strong | De novo, in neither parent, with the parentage confirmed | Trio VCF genotypes | Yes (with both parents) |
+| **PS2** | Supporting-Strong* | De novo, in neither parent, with the parentage confirmed. Its strength follows ClinGen's points for how well the child's phenotype fits the gene, which the configuration says: Moderate where it does not, one level lower in a recessive gene without a second pathogenic variant, and NotEvaluated in a gene that ClinGen has curated and found no disease for - see [De Novo Detection](#de-novo-detection-ps2--pm6) | Trio VCF genotypes + `phenotype` setting + ClinGen GDV + ClinVar | Yes (with both parents) |
 | **PS3** | Strong | Functional studies show damaging. Read from `--functional-evidence`; suppresses PP3/BP4/BP7 for that variant (SVI ranks experimental evidence above prediction) | Curated TSV | Yes (with file) |
 | **PS4** | Strong | Prevalence in affected >> controls | Case-control statistics (NotEvaluated by default; ClinVar review-stars proxy is invalid per SVI, opt in via `use_clinvar_stars_as_ps4_proxy`) | No (Partial in proxy mode) |
 | **PM1** | Moderate | Mutational hotspot / critical domain **without benign variation** - both halves of Richards 2015's wording are tested, so a window that also holds benign ClinVar missense does not count. NotEvaluated where the gene has no established gene-disease relationship: a cluster of assertions in an uncurated gene is not evidence of a critical region | ClinVar protein density (both directions) + ClinGen GDV | Yes (with .oga) |
@@ -1019,14 +1035,14 @@ The gene-disease validity gate degrades the other way round, and deliberately: w
 | **PM3** | Supporting, Moderate* | In trans with pathogenic (recessive); points-based per SVI v1.0 Table 1 (in-trans/P or LP=1.0pt, unphased/P=0.5pt, unphased/LP=0.25pt, hom=0.5pt or 1.0pt if `pm3_non_consanguineous`), given once for the one proband of a run; both alleles must meet the PM2 rarity threshold | VCF genotypes + ClinVar + gnomAD | Yes (with a proband) |
 | **PM4** | Moderate | Protein length change (in-frame/stop-loss). Not applied where HGVS places the change wholly inside an intron beyond ±2: no exon base is edited, so the protein is unchanged | Consequence type + HGVS placement | Yes |
 | **PM5** | Moderate | Different pathogenic missense at same residue | ClinVar protein index | Yes (with .oga) |
-| **PM6** | Moderate | De novo, in neither parent, with the parentage assumed (`parentage_confirmed = false`) | Trio VCF genotypes | Yes (with both parents) |
+| **PM6** | Supporting, Moderate* | De novo, in neither parent, with the parentage assumed (`parentage_confirmed = false`). As PS2, for half of the points: Supporting where the configuration does not say how the phenotype fits | Trio VCF genotypes + `phenotype` setting + ClinGen GDV + ClinVar | Yes (with both parents) |
 | **PP1** | Supporting | Co-segregation in family | Pedigree data | No |
 | **PP2** | Supporting | Missense in constrained gene. NotEvaluated where the gene has no established gene-disease relationship: missense constraint measures tolerance to variation, not that missense is how the gene causes disease | Gene misZ score + ClinGen GDV | Yes |
 | **PP3** | Supporting-Strong | Computational evidence (deleterious) — REVEL **missense-only** (Pejaver 2022) + SpliceAI ≥ 0.2 caps at Supporting (Walker 2023). Ensemble SIFT/PolyPhen/PhyloP/GERP consensus path removed (Pejaver 2022 endorses single calibrated tool only). | REVEL + SpliceAI | Yes |
 | **PP4** | Supporting | Phenotype-specific for single-gene disease | HPO phenotype data | No |
 | **PP5** | Supporting | Reputable source reports pathogenic | ClinVar (disabled by default per SVI) | Partial |
 
-*\*PM2 is downgraded from Moderate to Supporting per ClinGen SVI recommendation. PVS1 and PM3 are escalated/de-escalated by graded subcodes (e.g. `PVS1_Strong`, `PM3_Supporting`).*
+*\*PM2 is downgraded from Moderate to Supporting per ClinGen SVI recommendation. PVS1, PM3, PS2 and PM6 are escalated/de-escalated by graded subcodes (e.g. `PVS1_Strong`, `PM3_Supporting`, `PS2_Moderate`).*
 
 ### Benign Criteria
 
@@ -1190,7 +1206,7 @@ That is limitation 27, which has what a combined cap at Strong would do.
 ### Genes with more than one mode of inheritance
 
 ClinGen's guidance on genes associated with several disorders (version 1, January 2024) is to classify a variant against each disease on its own, because a variant can be benign for one and pathogenic for another.
-The criteria that depend on the disease are the ones that branch on its mode of inheritance (PM2's frequency threshold, which arm of BS2 applies, whether PM3 can apply, BP2) and on its validity (whether PVS1, PP2 and PM1 are withheld).
+The criteria that depend on the disease are the ones that branch on its mode of inheritance (PM2's frequency threshold, which arm of BS2 applies, whether PM3 can apply, BP2, and what PS2 and PM6 are worth without a second variant) and on its validity (whether PVS1, PP2, PM1, PS2 and PM6 are withheld).
 A gene with an autosomal dominant disease and an autosomal recessive one is two questions to them, and a single call has to read the gene's diseases together.
 PM2's threshold, BS2's arm and BP2's trans arm take the reading for a gene that is neither dominant only nor recessive only, which is the cautious one for each and answers neither disease.
 PM3 asks only that one established disease be recessive, because the observation it counts, a variant in trans with a pathogenic one, is evidence about the variant whatever else the gene causes.
@@ -1221,11 +1237,11 @@ The web evidence modal lists the same entries under "By mode of inheritance".
 `inheritance` is ClinGen's code (`AD`, `AR`, `XL`, `SD`, `MT`, `UD`), or `unspecified` for the entries that carry no curated mode: a curation whose code ClinGen left blank or this version does not know, and the untagged phenotypes of an OMIM `genemap2.txt` source.
 The untagged phenotypes of an OMIM gene all share one context, so such a gene has no list of its own, and what the classifier made of it is the call for the gene as a whole, which reads each phenotype by its words.
 `SD` (semidominant) reads as both dominant and recessive, and `XL`, `MT` and `UD` as neither, so they take the arm for unknown inheritance.
-Only established diseases make a mode: a gene whose only curation is Limited, Disputed, Refuted or No Known Disease Relationship has none, and is withheld from PVS1, PP2 and PM1 as before.
+Only established diseases make a mode: a gene whose only curation is Limited, Disputed, Refuted or No Known Disease Relationship has none, and is withheld from PVS1, PP2, PM1, PS2 and PM6.
 
 On the ClinVar 2-star+ benchmark, 128 genes have more than one mode, and 87,599 of the 673,278 scored variants (13.0%) are in them.
 For 482 of those variants the modes give different classes, and for 435 of them different directions; of the 20,754 ClinVar pathogenic-side variants among them, 15 differ in class and 14 in direction.
-The effect on a benchmark is small because only two criteria ever differ between the modes there: BS2, for 2,976 variants, and PM2, for 1,461 (PM3 and BP2 need a proband, which the benchmark lacks), and the criteria that the modes meet differ at all for 4,437 of the 87,599 variants (5.1%).
+The effect on a benchmark is small because only two criteria ever differ between the modes there: BS2, for 2,976 variants, and PM2, for 1,461 (PM3, BP2, PS2 and PM6 need a proband, which the benchmark lacks), and the criteria that the modes meet differ at all for 4,437 of the 87,599 variants (5.1%).
 For a variant in ABCC8, ATM, BRCA1, BRCA2 or PKD1 that is the call to read before reporting.
 
 ## Classification Combination Rules
@@ -1292,6 +1308,7 @@ So, by default:
 - PVS1 + PM2_Supporting + BP4_Supporting → LP (9 points; the lone supporting benign criterion makes no call and is below Strong)
 - PVS1 + 2 BS → VUS (rule 4: both sides reach a call)
 - PVS1 + BS1 alone → VUS (rule 2: PVS1 alone is 8 points and Likely Pathogenic, and BS1 is a Strong benign criterion that makes no call)
+- PS2_Moderate + 2 BP → LB (rule 5: a de novo variant is below Strong unless its phenotype is highly specific for the gene; as `PS2` it is VUS by rule 1)
 
 With `use_point_system = false` a lone PVS1 reaches no call, so the second example is VUS by rule 1, and the third is a plain VUS with no "Conflicting" label, because neither side has a call.
 
@@ -1303,10 +1320,11 @@ The criteria read a genotype for the allele that is assessed: a parent with `0/2
 
 ### De Novo Detection (PS2 / PM6)
 
-A variant is de novo when the proband carries it and neither parent does, each by a genotype that was called in full and passes the quality thresholds (DP >= 10 and GQ >= 20 by default).
+A variant is de novo when the proband carries it and neither parent does, each by a genotype that passes the quality thresholds (DP >= 10 and GQ >= 20 by default).
+A parent's has to be called in full, because `./0` can hide the variant; a child's `./1` has it.
 
-- **PS2** (Strong): the two samples are confirmed to be the parents, which is what naming them is taken to mean.
-- **PM6** (Moderate): the same observation with the parentage assumed, which `parentage_confirmed = false` in the `[trio]` table of the configuration file says.
+- **PS2**: the two samples are confirmed to be the parents, which is what naming them is taken to mean.
+- **PM6**: the same observation with the parentage assumed, which `parentage_confirmed = false` in the `[trio]` table of the configuration file says.
 
 The parentage is all that separates the two (ClinGen SVI, "Recommendation for De Novo Criteria (PS2 & PM6)", version 1.1: "confirmed/assumed is with regards to parental relationships and not de novo status").
 Both parents have to be tested: "If the parents have not been tested for parentage or for the variant, no points should be awarded."
@@ -1316,9 +1334,45 @@ And the child has to be heterozygous.
 A child who is homozygous for what neither parent has would have two new mutations of one base, so one of the three genotypes is wrong, and neither these two criteria nor PM3 are evaluated.
 The X, the Y and the mitochondrial genome are left out of that, because the one chromosome of a male is written `1/1` as well as `1`.
 
-The recommendation asks for two things that the classification does not apply.
-Its points depend on whether the patient's phenotype is the gene's and how specific it is, which a VCF does not say, so the strengths are those of Richards 2015 and the phenotype is for the reader to judge.
-And it lowers the strength by one level for a recessive condition with no second pathogenic variant in the gene.
+**What a de novo variant is worth.**
+New variants are found in people without the disease too, the participants of gnomAD among them, so one is evidence only if its gene has the disease that the child has.
+That is why the recommendation gives points for how well the phenotype fits the gene, and the points set the strength:
+
+| `phenotype` | In the words of the recommendation | PS2 | PM6 |
+|---|---|---|---|
+| `highly_specific` | "Phenotype highly specific for gene" | Strong (2 points) | Moderate (1) |
+| `consistent` | "Phenotype consistent with gene but not highly specific" | Moderate (1) | Supporting (0.5) |
+| `high_heterogeneity` | "Phenotype consistent with gene but not highly specific and high genetic heterogeneity" | Supporting (0.5) | not met (0.25) |
+| `not_consistent` | "Phenotype not consistent with gene" | not met (0) | not met (0) |
+
+A VCF has no phenotype, so the configuration says it, in the `[trio]` table for every gene or in `[gene_overrides.<GENE>]` for one, which goes first.
+Where it does not, `consistent` is assumed; the criterion's summary says so, and so does the command line for a run that names both parents.
+`highly_specific` is a statement about one patient and one gene, so it belongs to the gene.
+The code carries a strength that is not the one Richards 2015 gives the criterion: `PS2_Moderate`, `PS2_Supporting`, `PM6_Supporting`.
+
+Two things need no phenotype.
+A new variant in a gene whose disease is autosomal recessive does not explain it alone, so "without an additional pathogenic/likely pathogenic variant identified, the strength of evidence should be decreased by one level".
+The additional variant is another one that the proband is heterozygous for in the gene, that ClinVar calls Pathogenic or Likely pathogenic, and that is not known to be on the same chromosome.
+Its frequency does not matter, because the recommendation does not ask for it: a new variant of PAH beside p.Arg408Trp, which has a frequency of 0.0014 in gnomAD's exomes, keeps its level, and PM3, whose recommendation asks for rare variants, does not count that pair.
+A gene that has a dominant or an X-linked disease as well is not lowered in the call for the gene as a whole, and its recessive entry in `per_disorder` is.
+And "the phenotype in the patient must be consistent with the gene/disease association", so in a gene whose every ClinGen curation is Limited, Disputed, Refuted or No Known Disease Relationship neither criterion is evaluated, unless the configuration gives a `phenotype` for that gene other than `not_consistent` ([Gene-disease validity](#gene-disease-validity-curated-negative-never-absent)).
+
+The points are those of one child.
+The recommendation adds up the points of unrelated children who have the same variant, up to Very Strong at 4, and a run sees one.
+
+What the phenotype changes was measured by giving variants to a child whose parents do not have them, against the databases of the benchmark ([`22_de_novo_variants.py`](../analysis/acmg_benchmark/scripts/22_de_novo_variants.py)):
+
+| Variants, each new in the child | n | No trio | `high_heterogeneity` | `consistent` (default) | `highly_specific` |
+|---|---:|---:|---:|---:|---:|
+| ClinVar Pathogenic or Likely pathogenic, and recorded there as seen de novo (at most four for a gene) | 1,866 | 42.8% | 57.6% | 68.6% | 87.8% |
+| ClinVar VUS, and recorded there as seen de novo (the same) | 200 | 4.0% | 6.5% | 13.5% | 40.0% |
+| Seen de novo in a participant of gnomAD's v4.1 exomes (high confidence, in a coding sequence) | 1,953 | 3.5% | 3.9% | 4.9% | 15.0% |
+
+The figures are the share called Pathogenic or Likely pathogenic.
+ClinVar's submitters may have counted the de novo observation in their own call, so the first row is not an independent test.
+The last row is how often a variant is called so for being new in somebody who took part in gnomAD.
+The benign side follows the strength as well, because PS2 withholds a benign call at Strong and not below it ([Conflicting Evidence](#conflicting-evidence)): of the 1,953, 318 are called Benign or Likely benign by default, as without a trio, and 35 with `highly_specific`.
+No variant of the first two rows is, with any of the settings.
 
 ### Compound Heterozygote Detection (PM3 / BP2)
 
@@ -1474,7 +1528,7 @@ Output (JSON / VCF CSQ / TSV)
 |---|---|
 | `crates/fastvep-annotate/src/variant.rs` | `VariantAnnotator`: annotates one variant, for the command line and the web servers |
 | `crates/fastvep-annotate/src/acmg.rs` | `Classifier`: what the classification reads of a variant, and the result on each of its rows |
-| `crates/fastvep-annotate/src/trio.rs`, `companions.rs`, `phase.rs` | The samples of a trio, the companions of PM3 and BP2, and which chromosome each is on |
+| `crates/fastvep-annotate/src/trio.rs`, `companions.rs`, `phase.rs` | The samples of a trio, the companions of PM3, BP2, PS2 and PM6, and which chromosome each is on |
 | `crates/fastvep-annotate/src/lib.rs`, `crates/fastvep-cli/src/pipeline/annotate.rs` | The two callers: they load the gene models and the databases, and read the VCF |
 | `crates/fastvep-io/src/variant.rs` | `AlleleAnnotation.acmg_classification: Option<serde_json::Value>` |
 | `crates/fastvep-io/src/output.rs` | ACMG in JSON, VCF CSQ (`ACMG`, `ACMG_CRITERIA`), TSV |
@@ -1493,11 +1547,12 @@ Output (JSON / VCF CSQ / TSV)
 8. **BP7 exon-edge / deep-intronic extension** uses optional `at_exon_edge` / `intronic_offset` fields. Both pipelines populate them from the transcript's exon coordinates; a caller of the classification crate that does not gets the legacy synonymous-only rule.
 9. **BP3** requires a RepeatMasker interval `.osi`. Build it from the UCSC track - see [Building the RepeatMasker track](#building-the-repeatmasker-track-bp3). Without one BP3 reports `evaluated: false` rather than assuming a variant is not in a repeat.
 10. **PS2 and PM6** need the genotypes of the proband and of both parents, and **PM3 and BP2** the genotypes of the proband. A single sample of a VCF can be the proband.
+    PS2 and PM6 need as well what no file of a run says, how well the child's phenotype fits the gene; where the configuration does not say it, they assume that it is consistent and not highly specific ([De Novo Detection](#de-novo-detection-ps2--pm6)).
 11. **PM3 counts one proband, and a companion is one that ClinVar calls Pathogenic or Likely pathogenic.** So it is at most Moderate, and a second variant that ClinVar does not have, such as a new frameshift, is no companion whatever fastVEP calls it.
 12. **A gene with several disorders is classified once for each mode of inheritance, not once for each disorder, and no disorder is chosen for you.**
     A gene whose established ClinGen curations fall under more than one mode of inheritance (128 genes of the ClinVar benchmark, 87,599 of its 673,278 scored variants) is also classified against each, and the result carries a `per_disorder` list: in JSON an array of entries, each naming the diseases it was made against with their MONDO identifiers, and in a VCF run with `--acmg` a last CSQ column, `ACMG_DISORDERS` (see [Genes with more than one mode of inheritance](#genes-with-more-than-one-mode-of-inheritance)).
-    The call for the gene as a whole reads the modes together, which is the cautious reading for PM2's threshold, BS2's arm and BP2's trans arm (PM3 asks only that one established disease be recessive), and is unchanged by the list.
-    The modes are grouped by inheritance and not by disease because every criterion that branches on a disease branches on its mode of inheritance (PM2's threshold, BS2's arm, PM3, BP2) or on its validity, and two diseases of one gene that share a mode are classified identically.
+    The call for the gene as a whole reads the modes together, which is the cautious reading for PM2's threshold, BS2's arm and BP2's trans arm (PM3 asks only that one established disease be autosomal recessive, and PS2 and PM6 that none be dominant before they lower a new variant without a second one), and is unchanged by the list.
+    The modes are grouped by inheritance and not by disease because every criterion that branches on a disease branches on its mode of inheritance (PM2's threshold, BS2's arm, PM3, BP2, PS2 and PM6) or on its validity, and two diseases of one gene that share a mode are classified identically.
     Three things are not done.
     The `disorders` blocks of the generated VCEP table are still not read, because the generator writes the same thresholds under every disorder of a gene and nothing in it says which disorder a threshold was meant for.
     The `--disorder MONDO:...` selector that the round-2 plan named is not implemented, so the user reads the list and chooses.

@@ -1,5 +1,5 @@
 //! The other variants of a gene that the proband has and that ClinVar calls Pathogenic or Likely
-//! pathogenic, which PM3 and BP2 assess a variant against.
+//! pathogenic, which PM3 and BP2 assess a variant against, and in a recessive gene PS2 and PM6.
 //!
 //! The other of such a pair can be anywhere in the VCF. So it is looked for in a pass over the whole of
 //! it ([`Trio::find_companions`]), before any variant is classified, and each is then classified once,

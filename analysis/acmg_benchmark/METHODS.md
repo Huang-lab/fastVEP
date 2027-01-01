@@ -36,7 +36,7 @@ that drove each call in `details.pp3_source` / `details.ps1_path` /
 |-----------|----------|-------------|---------------------|
 | PVS1 | VS / Strong / Moderate / Supporting (Abou Tayoun 2018 decision tree) | Null variant (nonsense, frameshift, canonical splice, start-loss, whole-gene deletion) in LOF-intolerant gene | Consequence + gnomAD constraints + transcript NMD prediction + critical-region check + alt-start distance |
 | PS1 | Strong | Same amino acid change as known pathogenic missense, **or** same RNA outcome for canonical splice (Walker 2023) | ClinVar protein-position index + same-position pathogenic splice catalog |
-| PS2 | Strong | De novo, parentage confirmed | VCF genotype (proband + both parents) + DP/GQ thresholds |
+| PS2 | Strong / Moderate / Supporting (SVI v1.1 points) | De novo, parentage confirmed | VCF genotype (proband + both parents) + DP/GQ thresholds, and the configured fit of the phenotype (Moderate where there is none) |
 | PS3 | Strong | Functional studies | Not automatable — NotEvaluated |
 | PS4 | Strong | Prevalence in affected vs controls | **NotEvaluated by default** — requires case-control statistics. Optional legacy proxy via `use_clinvar_stars_as_ps4_proxy` |
 | PM1 | Moderate | Mutational hotspot / functional domain | ClinVar protein-position density. Capped against PP3 per Pejaver 2022 |
@@ -44,7 +44,7 @@ that drove each call in `details.pp3_source` / `details.ps1_path` /
 | PM3 | Supporting/Moderate | In trans with pathogenic (recessive) | **SVI PM3 v1.0 points-based**: the points of one proband, by its P / LP companion and the phase, or by its homozygosity → 0.5 / 1.0 thresholds |
 | PM4 | Moderate | Protein length change | Consequence (in-frame indel, stop-loss) |
 | PM5 | Moderate | Novel missense at known pathogenic position | ClinVar protein-position index (different alt AA) |
-| PM6 | Moderate | De novo, parentage assumed (`parentage_confirmed = false`) | VCF genotype (proband + both parents) + DP/GQ thresholds. Mutually exclusive with PS2 |
+| PM6 | Moderate / Supporting (SVI v1.1 points) | De novo, parentage assumed (`parentage_confirmed = false`) | As PS2, for half of the points. Mutually exclusive with PS2 |
 | PP2 | Supporting | Missense in constrained gene | gnomAD missense Z-score ≥ 3.09 |
 | PP3 | Supporting / Moderate / Strong (Pejaver 2022 + Walker 2023) | Computational pathogenic evidence | REVEL (missense only) or SpliceAI ≥ 0.2 (Supporting only) |
 | PP4 | Supporting | Phenotype-specific | Not automatable — NotEvaluated |
@@ -251,7 +251,9 @@ The classifier has since added two guards and a veto to this rule: a call is wit
 
 When a multi-sample VCF with trio configuration is provided:
 - **PS2** (de novo): proband carries the variant and neither parent does,
-  all pass DP ≥ 10 / GQ ≥ 20, and the parentage is confirmed.
+  all pass DP ≥ 10 / GQ ≥ 20, and the parentage is confirmed. Its strength
+  follows the points of SVI v1.1 for the phenotype (`docs/ACMG.md`, "De Novo
+  Detection").
 - **PM6** (de novo): the same observation with the parentage assumed;
   mutually exclusive with PS2.
 - **PM3** (compound het): SVI v1.0 points scoring (above). Recessive gene

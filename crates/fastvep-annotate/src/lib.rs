@@ -456,7 +456,7 @@ impl AnnotationContext {
             });
 
         let mut trio = acmg_config
-            .and_then(|config| config.trio.as_ref())
+            .and_then(|config| config.named_trio())
             .map(|names| Trio::new(names, &vcf_parser.sample_names()))
             .transpose()?;
 

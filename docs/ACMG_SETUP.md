@@ -31,11 +31,11 @@ The "silent effect if absent" column is the one that matters: fastVEP marks a cr
 | Source | `--source` | Scope | Drives | Silent effect if absent |
 |---|---|---|---|---|
 | gnomAD v4.1 sites | `gnomad` | allele | BA1, BS1, BS2, PM2, PM3 (rarity gate) | BA1, BS1, BS2 and PM2 are not evaluated. PM3 cannot establish that the assessed allele is rare enough to score |
-| ClinVar | `clinvar` | allele | PM2 frequency backstop, BA1/BS1/BS2 low-penetrance gate, PM3/BP2 companion lookup, PP5/BP6 | PM2 loses its backstop, so a common variant absent from gnomAD reads as absent from the population, and a low-penetrance or risk allele can meet BA1, BS1 or BS2 |
+| ClinVar | `clinvar` | allele | PM2 frequency backstop, BA1/BS1/BS2 low-penetrance gate, PM3/BP2/PS2/PM6 companion lookup, PP5/BP6 | PM2 loses its backstop, so a common variant absent from gnomAD reads as absent from the population, and a low-penetrance or risk allele can meet BA1, BS1 or BS2 |
 | REVEL v1.3 | `revel` | allele | PP3, BP4 (missense) | No computational evidence on any missense variant |
 | SpliceAI, **from gnomAD's `spliceai_ds_max`** | `spliceai` | allele | PVS1 splice branch, PP3, BP4 (splice), BP7 | No splice prediction: PVS1 cannot check a predicted-intact site, BP7 cannot clear a synonymous variant |
 | PhyloP, **from gnomAD's `phylop`** (Zoonomia) | `phylop` | allele | BP7 conservation tier | BP7 stops distinguishing conserved from unconserved positions |
-| ClinGen Gene-Disease Validity | `omim` | gene | PVS1 gate, PP2/PM1 gate | The gene-validity gate never blocks, so PVS1 can fire in genes ClinGen curated and refuted |
+| ClinGen Gene-Disease Validity | `omim` | gene | Validity gate of PVS1, PP2, PM1, PS2 and PM6; inheritance for PM2, BS2, PM3, BP2, PS2 and PM6 | The gene-validity gate never blocks, so PVS1 can fire in genes ClinGen curated and refuted, and every gene is read as of unknown inheritance |
 | gnomAD gene constraints | `gnomad_genes` | gene | PVS1 (pLI/LOEUF), PP2, BP1 | PVS1 loses its constraint evidence and PP2/BP1 stop evaluating |
 | ClinVar protein + splice index | `clinvar_protein` | gene | PS1, PM1, PM5, BP1 | Four criteria stop evaluating entirely |
 | RepeatMasker | `custom_bed` | interval | BP3 | BP3 reports "cannot tell" for every in-frame indel |
@@ -407,11 +407,11 @@ It exits non-zero when a source answers nothing, so it can gate a deployment.
 ```
 source                 key                    status    evidence
 gnomAD                 gnomad                 OK        7/8 annotated                 BA1 BS1 BS2 PM2
-ClinVar                clinvar                OK        8/8 annotated                 PM2 backstop, PP5/BP6, PM3/BP2
+ClinVar                clinvar                OK        8/8 annotated                 PM2 backstop, PP5/BP6, PM3/BP2, PS2/PM6 in recessive genes
 REVEL                  revel                  OK        3/8 annotated                 PP3 BP4 (missense)
 SpliceAI               spliceAI               OK        6/8 annotated                 PVS1 splice, PP3 BP4 (splice), BP7
 PhyloP                 phylop                 OK        6/8 annotated                 BP7 conservation tier
-ClinGen GDV / OMIM     omim                   OK        7/8 variants' genes           PVS1 gate, PP2/PM1 gate
+ClinGen GDV / OMIM     omim                   OK        7/8 variants' genes           gate of PVS1 PP2 PM1 PS2 PM6; inheritance for PM2 BS2 PM3 BP2 PS2 PM6
 gnomAD constraint      gnomad_genes           OK        8/8 variants' genes           PVS1 pLI/LOEUF, PP2, BP1
 ClinVar protein index  clinvar_protein        OK        8/8 variants' genes           PS1 PM1 PM5 BP1
 RepeatMasker           (BP3 evaluated)        OK        BP3 evaluated 8/8             BP3
@@ -476,8 +476,9 @@ It carries the full ACMG block for every criterion, including the ones that did 
 `vcf` is the format to use once you are past setup.
 It is the only format that carries per-transcript ACMG and ACMG_CRITERIA fields in a stable column position, and it is roughly 40x smaller than pretty-printed JSON on a large cohort.
 
-For trio analysis, add `--proband`, `--mother` and `--father` with the sample names, which turns on PS2, PM3 and BP2 ([Trio Analysis](ACMG.md#trio-analysis)).
+For trio analysis, add `--proband`, `--mother` and `--father` with the sample names, which turns on PS2 or PM6, PM3 and BP2 ([Trio Analysis](ACMG.md#trio-analysis)).
 PM3 and BP2 need only `--proband`, and the VCF is then read twice.
+Say in the configuration file how well the child's phenotype fits the gene (`phenotype`), because that decides what a de novo variant is worth: PS2 is Moderate where nothing is said, and Strong where the phenotype is highly specific ([De Novo Detection](ACMG.md#de-novo-detection-ps2--pm6)).
 For curated experimental evidence, `--functional-evidence` takes a TSV of chrom, pos, ref, alt, criterion, strength, pmid, note, and supplies PS3/BS3.
 An entry there also suppresses PP3/BP4/BP7 for that variant, because ClinGen SVI ranks experimental evidence above computational prediction.
 

@@ -703,13 +703,9 @@ mod tests {
         config.gene_overrides.insert(
             "ABCA4".to_string(),
             crate::config::GeneOverride {
-                mechanism: None,
                 ba1_af_threshold: Some(0.163),
                 bs1_af_threshold: Some(0.0163),
-                pm2_af_threshold: None,
-                disabled_criteria: vec![],
-                strength_overrides: std::collections::HashMap::new(),
-                disorders: std::collections::HashMap::new(),
+                ..Default::default()
             },
         );
         let input = ClassificationInput {

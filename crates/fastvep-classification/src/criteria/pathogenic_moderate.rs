@@ -604,8 +604,7 @@ fn evaluate_pm3(
     }
 
     if config
-        .trio
-        .as_ref()
+        .named_trio()
         .is_some_and(|trio| super::de_novo::homozygous_for_what_neither_parent_has(input, trio))
     {
         return pm3_not_met(
@@ -1290,13 +1289,8 @@ mod tests {
         config.gene_overrides.insert(
             "TEST".to_string(),
             crate::config::GeneOverride {
-                mechanism: None,
-                ba1_af_threshold: None,
-                bs1_af_threshold: None,
                 pm2_af_threshold: Some(0.001),
-                disabled_criteria: vec![],
-                strength_overrides: Default::default(),
-                disorders: Default::default(),
+                ..Default::default()
             },
         );
         let mut input = make_input(
@@ -1638,13 +1632,8 @@ mod tests {
         config.gene_overrides.insert(
             "TEST".to_string(),
             crate::config::GeneOverride {
-                mechanism: None,
-                ba1_af_threshold: None,
-                bs1_af_threshold: None,
                 pm2_af_threshold: Some(0.01),
-                disabled_criteria: vec![],
-                strength_overrides: Default::default(),
-                disorders: Default::default(),
+                ..Default::default()
             },
         );
         assert!(!pm3(&hom_alt_at(0.005)).met);
@@ -1782,13 +1771,9 @@ mod tests {
             config.gene_overrides.insert(
                 "TEST".to_string(),
                 crate::config::GeneOverride {
-                    mechanism: None,
-                    ba1_af_threshold: None,
-                    bs1_af_threshold: None,
                     pm2_af_threshold: threshold,
                     disabled_criteria: disabled.iter().map(|c| c.to_string()).collect(),
-                    strength_overrides: Default::default(),
-                    disorders: Default::default(),
+                    ..Default::default()
                 },
             );
             config

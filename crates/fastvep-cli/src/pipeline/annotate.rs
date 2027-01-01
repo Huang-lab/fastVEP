@@ -1084,7 +1084,7 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
     let predictor = ConsequencePredictor::new(config.distance, config.distance);
 
     // Open input VCF (supports plain text or gzipped VCF)
-    let trio_names = acmg_config.as_ref().and_then(|acmg| acmg.trio.as_ref());
+    let trio_names = acmg_config.as_ref().and_then(|acmg| acmg.named_trio());
     let input = match trio_names {
         Some(_) => VcfInput::that_can_be_read_again(&config.input)?,
         None => VcfInput::Path(config.input.clone()),
@@ -1103,6 +1103,20 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
     let mut trio = trio_names
         .map(|names| Trio::new(names, &vcf_parser.sample_names()))
         .transpose()?;
+    // What a de novo variant takes: a genotype of each parent.
+    let with_both_parents =
+        trio_names.filter(|names| names.mother.is_some() && names.father.is_some());
+    // A VCF does not say what the child has, and what a de novo variant is worth depends on it.
+    if let Some(names) = with_both_parents.filter(|names| names.phenotype.is_none()) {
+        let worth = if names.parentage_confirmed {
+            "PS2_Moderate"
+        } else {
+            "PM6_Supporting"
+        };
+        eprintln!(
+            "note: no `phenotype` is set under [trio] in an --acmg-config file, so a de novo variant is weighed as that of a child whose phenotype is consistent with its gene and not highly specific ({worth} at most), unless [gene_overrides.GENE] sets one for the gene (docs/ACMG.md, De Novo Detection)"
+        );
+    }
 
     // Open output
     let output_writer: Box<dyn io::Write + Send> = if config.output == "-" {
@@ -1358,8 +1372,13 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
         let records = std::iter::from_fn(|| vcf.next_variant().transpose());
         trio.find_companions(&annotator, records)?;
         if let Some(found) = trio.companions_found() {
+            let de_novo = if with_both_parents.is_some() {
+                ", and PS2 and PM6 a de novo one of a recessive gene"
+            } else {
+                ""
+            };
             eprintln!(
-                "The proband has {found} variant(s) beside another allele that ClinVar calls pathogenic or likely pathogenic: PM3 and BP2 assess the others of their genes against them"
+                "The proband has {found} variant(s) beside another allele that ClinVar calls pathogenic or likely pathogenic: PM3 and BP2 assess the others of their genes against them{de_novo}"
             );
         }
         vcf_parser = open_vcf()?;

@@ -195,8 +195,8 @@ impl ClingenTag<'_> {
     ///
     /// Only these four are weak. A classification this module has never seen
     /// counts as established, as it always has, because the alternative is to
-    /// withhold PVS1, PP2 and PM1 from a gene on the strength of a word nobody
-    /// has checked.
+    /// withhold the criteria of the validity gate from a gene on the strength of
+    /// a word nobody has checked.
     pub fn is_weak(&self) -> bool {
         matches!(
             self.classification,
@@ -400,7 +400,7 @@ impl OmimData {
     ///
     /// Considers only diseases that met the evidence threshold: the inheritance
     /// of a relationship ClinGen refuted is not a fact about this gene, and PM2,
-    /// BS2, PM3 and BP2 all branch on it. A gene with an autosomal dominant
+    /// BS2, PM3, BP2, PS2 and PM6 all branch on it. A gene with an autosomal dominant
     /// disease and an autosomal recessive one is both. PM2's threshold, BS2's arm
     /// and BP2's trans arm treat that as neither "dominant only" nor
     /// "recessive only", which is the cautious reading for each; PM3 asks only

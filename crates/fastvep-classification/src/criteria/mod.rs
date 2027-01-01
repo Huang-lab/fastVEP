@@ -613,13 +613,8 @@ mod reconcile_tests {
         config.gene_overrides.insert(
             gene.to_string(),
             crate::config::GeneOverride {
-                mechanism: None,
-                ba1_af_threshold: None,
-                bs1_af_threshold: None,
-                pm2_af_threshold: None,
-                disabled_criteria: vec![],
                 strength_overrides,
-                disorders: std::collections::HashMap::new(),
+                ..Default::default()
             },
         );
         config
@@ -717,13 +712,8 @@ mod reconcile_tests {
         config.gene_overrides.insert(
             "PTEN".to_string(),
             crate::config::GeneOverride {
-                mechanism: None,
-                ba1_af_threshold: None,
-                bs1_af_threshold: None,
-                pm2_af_threshold: None,
                 disabled_criteria: vec!["BP1".to_string()],
-                strength_overrides: std::collections::HashMap::new(),
-                disorders: std::collections::HashMap::new(),
+                ..Default::default()
             },
         );
         let mut out = Vec::new();

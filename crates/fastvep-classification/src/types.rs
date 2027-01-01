@@ -111,11 +111,12 @@ pub struct AcmgResult {
     /// Empty for the great majority of genes, which have one. A gene with an
     /// autosomal dominant disease and an autosomal recessive one - 124 genes in
     /// ClinGen's export of 11 October 2026 - has criteria that depend on the
-    /// inheritance (PM2's frequency threshold, which arm of BS2 applies, PM3, BP2),
-    /// and the call above reads its diseases together: PM2's threshold, BS2's arm and
-    /// BP2's trans arm take the reading for a gene that is neither dominant only
-    /// nor recessive only, which is the cautious one for each, and PM3 asks only
-    /// that one of the diseases be recessive. ClinGen's guidance on genes with
+    /// inheritance (PM2's frequency threshold, which arm of BS2 applies, PM3, BP2,
+    /// and PS2 and PM6), and the call above reads its diseases together: PM2's
+    /// threshold, BS2's arm and BP2's trans arm take the reading for a gene that is
+    /// neither dominant only nor recessive only, which is the cautious one for each,
+    /// PM3 asks only that one of the diseases be recessive, and PS2 and PM6 that none
+    /// be dominant before they weigh a new variant as half of a pair. ClinGen's guidance on genes with
     /// several disorders (January 2024) is to answer each against its own
     /// disease, and this is that answer. The call above is unchanged by it: no
     /// disorder is picked on the user's behalf.
