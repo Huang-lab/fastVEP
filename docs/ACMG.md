@@ -1142,7 +1142,8 @@ A companion is Pathogenic or Likely pathogenic by its own ClinVar record.
 `Likely_pathogenic` (ClinVar's spelling) is Likely pathogenic, a record that names both (`Pathogenic/Likely_pathogenic`) is read as Pathogenic, and a conflicting record is neither.
 A met PP5 or PS4 is not read, because PP5 does not say Pathogenic from Likely pathogenic and both are off by default.
 BP2 counts a companion of either class.
-Requires recessive inheritance in the gene's disease annotation: ClinGen's curated `AR` or `SD` on an established curation, or the words of an OMIM phenotype.
+Requires an autosomal recessive disease in the gene's annotation: ClinGen's curated `AR` or `SD` on an established curation, or the words of an OMIM phenotype.
+An X-linked recessive disease is not one: a boy has one X, whose genotype is written `1/1` as well as `1`, and no second copy of the gene for another variant to be on.
 
 The ClinGen SVI recommendation (v1.0, "Allele Frequency") makes PM3 "contingent on the allele frequency of the variant being assessed and the variant presumably on the other allele both being sufficiently rare (meets PM2 threshold)", to avoid applying it to "high frequency variants that are likely to occur in trans with P/LP variants based on frequency".
 So the variant has to pass the test PM2 applies, the same function with the same thresholds (4e-5 or 7e-5 by gene inheritance, or a per-gene `pm2_af_threshold`), and a companion scores only if it passes the same test.

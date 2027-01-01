@@ -520,8 +520,9 @@ fn evaluate_pm2(input: &ClassificationInput, config: &AcmgConfig) -> EvidenceCri
 /// give. And the table's "max point 0.5 per family" for a consanguineous homozygote never binds,
 /// because one proband is one occurrence.
 ///
-/// A companion in cis is BP2's and not PM3's. PM3 needs recessive inheritance in the gene's disease
-/// annotation (ClinGen's curated `AR` or `SD`, or the words of an OMIM phenotype).
+/// A companion in cis is BP2's and not PM3's. PM3 needs an autosomal recessive disease in the gene's
+/// annotation (ClinGen's curated `AR` or `SD`, or the words of an OMIM phenotype). OMIM's "X-linked
+/// recessive" is not one: a boy's one X is written `1/1` as well as `1`, and he was scored as homozygous.
 ///
 /// The assessed allele must also meet PM2's rarity threshold (ClinGen SVI PM3 v1.0,
 /// "Allele Frequency"). Without it a homozygous proband earned 0.5 points on a common
@@ -546,7 +547,7 @@ fn evaluate_pm3(
     let is_recessive = input
         .omim
         .as_ref()
-        .is_some_and(|o| o.has_recessive_inheritance());
+        .is_some_and(|o| o.has_autosomal_recessive_disease());
     details.insert("is_recessive_gene".into(), serde_json::json!(is_recessive));
 
     if !is_recessive {
@@ -2091,6 +2092,24 @@ mod tests {
             );
             assert!(!result.met, "{code}: {}", result.summary);
         }
+    }
+
+    /// A boy's one X is written `1/1` as well as `1`. He has no second copy of the gene and is not
+    /// homozygous for the variant, and OMIM calls the disease recessive.
+    #[test]
+    fn test_pm3_is_for_autosomal_recessive_diseases() {
+        let homozygote_in = |phenotype: &str| {
+            let mut input = ar_input_with_proband(false, true);
+            input.omim = Some(OmimData {
+                mim_number: None,
+                phenotypes: Some(vec![phenotype.into()]),
+            });
+            pm3(&input)
+        };
+        let x_linked = homozygote_in("Hemophilia A, 306700 (3), X-linked recessive");
+        assert!(x_linked.evaluated && !x_linked.met, "{x_linked:?}");
+        let autosomal = homozygote_in("Cystic fibrosis, 219700 (3), Autosomal recessive");
+        assert_eq!(autosomal.code, "PM3_Supporting");
     }
 
     #[test]
