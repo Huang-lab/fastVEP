@@ -27,8 +27,7 @@ pub struct AlleleQuery<'a> {
     reference: Cow<'a, str>,
     alternate: Cow<'a, str>,
     sequence: Option<&'a dyn SequenceProvider>,
-    /// `None` where it is as the VCF has it.
-    normalized: OnceCell<Option<NormalizedVariant>>,
+    rewritten: OnceCell<Vec<NormalizedVariant>>,
 }
 
 impl<'a> AlleleQuery<'a> {
@@ -50,7 +49,7 @@ impl<'a> AlleleQuery<'a> {
                 reference: reference.into(),
                 alternate: alternate.into(),
                 sequence,
-                normalized: OnceCell::new(),
+                rewritten: OnceCell::new(),
             },
             // The variant is not from a VCF.
             None => Self::parsed(vf, &vf.alt_alleles[alt], sequence),
@@ -69,22 +68,21 @@ impl<'a> AlleleQuery<'a> {
             reference: vf.ref_allele.to_string().into(),
             alternate: allele.to_string().into(),
             sequence,
-            normalized: OnceCell::new(),
+            rewritten: OnceCell::new(),
         }
     }
 
     /// What `look` finds for the allele at a position, by its `REF` and `ALT`.
     ///
-    /// It is asked for the allele as the VCF wrote it and then, if there is nothing, for the change by
-    /// itself. A source that has several alleles in a record can have padded them as the VCF has.
+    /// It is asked for the allele as the VCF wrote it and then, while there is nothing, for it without
+    /// the bases that it does not change and for it at the leftmost of its places. What is looked in can
+    /// have it in any of the three: padded as the VCF has it, if it has several alleles in a record;
+    /// where its source has it, if `sa-build` took those bases off, since that has no reference sequence
+    /// to move an indel by; and at the leftmost place, where a release has its indels.
     pub fn find<T>(&self, look: impl Fn(u64, &str, &str) -> Option<T>) -> Option<T> {
         look(self.pos, &self.reference, &self.alternate).or_else(|| {
-            let NormalizedVariant {
-                pos,
-                ref_allele,
-                alt_allele,
-            } = self.normalized()?;
-            look(*pos, ref_allele, alt_allele)
+            let mut others = self.rewritten().iter();
+            others.find_map(|way| look(way.pos, &way.ref_allele, &way.alt_allele))
         })
     }
 
@@ -110,28 +108,39 @@ impl<'a> AlleleQuery<'a> {
 
     /// The change by itself: `POS`, `REF` and `ALT`, the same whichever way a record writes it.
     pub(crate) fn change(&self) -> (u64, &str, &str) {
-        match self.normalized() {
+        match self.rewritten().last() {
             Some(change) => (change.pos, &change.ref_allele, &change.alt_allele),
             None => (self.pos, &self.reference, &self.alternate),
         }
     }
 
-    fn normalized(&self) -> Option<&NormalizedVariant> {
-        let work_out = || {
+    /// The other ways to write the allele, in the order they are looked up in: without the bases that
+    /// it does not change, and that at the leftmost of its places. One that is as the VCF has it, or
+    /// like the one before it, is left out.
+    fn rewritten(&self) -> &[NormalizedVariant] {
+        self.rewritten.get_or_init(|| {
             // One base for another is as short as it gets, and most alleles are that.
             let is_a_base = |allele: &str| matches!(allele.as_bytes(), [b'A'..=b'Z']);
             if is_a_base(&self.reference) && is_a_base(&self.alternate) {
-                return None;
+                return Vec::new();
             }
             let chromosome = &self.vf.position.chromosome;
             let (reference, alternate) = (&*self.reference, &*self.alternate);
-            let change =
-                normalize_variant(self.sequence, chromosome, self.pos, reference, alternate);
-            let as_written = (change.pos, &*change.ref_allele, &*change.alt_allele)
-                == (self.pos, reference, alternate);
-            (!as_written).then_some(change)
-        };
-        self.normalized.get_or_init(work_out).as_ref()
+            let by =
+                |sequence| normalize_variant(sequence, chromosome, self.pos, reference, alternate);
+            let as_written = |way: &NormalizedVariant| {
+                (way.pos, &*way.ref_allele, &*way.alt_allele) == (self.pos, reference, alternate)
+            };
+            let leftmost = by(self.sequence);
+            // What is as short as it gets and leftmost has no base to take off.
+            if as_written(&leftmost) {
+                return Vec::new();
+            }
+            let mut ways = vec![by(None), leftmost];
+            ways.dedup();
+            ways.retain(|way| !as_written(way));
+            ways
+        })
     }
 
     /// The first base that the allele changes, or that it puts bases before.

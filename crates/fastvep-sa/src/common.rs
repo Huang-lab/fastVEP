@@ -1,5 +1,7 @@
 //! Constants and common types for the fastSA binary annotation format.
 
+use std::path::{Path, PathBuf};
+
 /// Magic bytes for position/allele-level annotation files (.osa).
 pub const OSA_MAGIC: &[u8; 8] = b"FSTSA_01";
 
@@ -98,6 +100,12 @@ pub struct AnnotationRecord {
     pub json: String,
 }
 
+/// Put records in the order that a writer takes them in: by contig and position, and those of one
+/// place as they were.
+pub(crate) fn sort_by_place(records: &mut [AnnotationRecord]) {
+    records.sort_by_key(|record| (record.chrom_idx, record.position));
+}
+
 /// A single interval annotation record.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct IntervalRecord {
@@ -116,6 +124,26 @@ pub struct IntervalRecord {
 /// Re-exported from `fastvep-core` so SA readers and the cache builder share a
 /// single implementation. See [`fastvep_core::chrom::chrom_aliases`].
 pub use fastvep_core::chrom_aliases;
+
+/// The file of the database that is called `base`, which can end in the extension of one already.
+///
+/// This is not `Path::with_extension`, for which an extension is what comes after the last dot. A
+/// release has files like `gnomad.genomes.v4.1.sites.chr1`, and without that part the database of one
+/// chromosome was written over the one of another.
+pub fn database_path(base: &Path, extension: &str) -> PathBuf {
+    let of_a_database = ["osa", "osa2", "osi", "oga"].map(std::ffi::OsStr::new);
+    let name = match base.extension() {
+        Some(extension) if of_a_database.contains(&extension) => base.file_stem(),
+        _ => base.file_name(),
+    };
+    let Some(name) = name else {
+        return base.to_path_buf(); // a directory (`..`), which cannot be written to
+    };
+    let mut name = name.to_os_string();
+    name.push(".");
+    name.push(extension);
+    base.with_file_name(name)
+}
 
 /// A contig name as a source's builder keys it: with the `chr` prefix, whatever the source wrote.
 ///
@@ -172,6 +200,24 @@ pub fn escape_json(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_database_has_the_whole_name_it_was_given() {
+        for (base, path) in [
+            ("sa/gnomad.v4.1.chr1", "sa/gnomad.v4.1.chr1.osa2"),
+            ("clinvar", "clinvar.osa2"),
+            // the name of a database already, of this kind or of another
+            ("sa/gnomad.v4.1.osa2", "sa/gnomad.v4.1.osa2"),
+            ("sa/gnomad.v4.1.osa", "sa/gnomad.v4.1.osa2"),
+            // a directory: a file without a name of its own would be a hidden one
+            ("sa/", "sa.osa2"),
+            ("..", ".."),
+        ] {
+            assert_eq!(database_path(Path::new(base), "osa2"), Path::new(path));
+        }
+        let index = database_path(Path::new("gnomad.v4.1"), "osa.idx");
+        assert_eq!(index, Path::new("gnomad.v4.1.osa.idx"));
+    }
 
     // Single test for the (process-global) env-driven cache sizing so the
     // env-var mutations can't race one another; it only calls the pure sizing

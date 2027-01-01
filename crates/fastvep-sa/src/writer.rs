@@ -5,7 +5,9 @@
 //! to the data file while building the index.
 
 use crate::block::{BlockEntry, SaBlock};
-use crate::common::{AnnotationRecord, DEFAULT_BLOCK_SIZE, OSA_MAGIC, SCHEMA_VERSION};
+use crate::common::{
+    database_path, AnnotationRecord, DEFAULT_BLOCK_SIZE, OSA_MAGIC, SCHEMA_VERSION,
+};
 use crate::index::{BlockRef, IndexHeader, SaIndex};
 use anyhow::{Context, Result};
 use std::io::{BufWriter, Write};
@@ -176,8 +178,8 @@ impl SaWriter {
         records: impl Iterator<Item = AnnotationRecord>,
         chrom_map: &[String],
     ) -> Result<()> {
-        let data_path = base_path.with_extension("osa");
-        let idx_path = base_path.with_extension("osa.idx");
+        let data_path = database_path(base_path, "osa");
+        let idx_path = database_path(base_path, "osa.idx");
 
         let data_file = std::fs::File::create(&data_path).with_context(|| {
             format!(
@@ -205,8 +207,8 @@ impl SaWriter {
         records: impl Iterator<Item = Result<AnnotationRecord>>,
         chrom_map: &[String],
     ) -> Result<()> {
-        let data_path = base_path.with_extension("osa");
-        let idx_path = base_path.with_extension("osa.idx");
+        let data_path = database_path(base_path, "osa");
+        let idx_path = database_path(base_path, "osa.idx");
 
         let data_file = std::fs::File::create(&data_path).with_context(|| {
             format!(

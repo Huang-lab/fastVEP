@@ -17,13 +17,14 @@
 //!
 //! We pick the scheme by scanning `##INFO=<ID=...>` header lines.
 
-use crate::common::{normalize_chrom, AnnotationRecord};
+use crate::common::AnnotationRecord;
 use crate::extra_info::ExtraInfo;
 use crate::fields::{Field, FieldType};
+use crate::vcf::{Info, Records, VcfLine, VcfRecords, VcfSource};
 use crate::writer_v2::{Osa2Metadata, Osa2Record};
 use anyhow::{Context, Result};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::rc::Rc;
 
@@ -160,11 +161,10 @@ enum ExtValue {
 /// populated from exactly the same logic. Must stay in the same order as
 /// [`extended_fields`]; `test_extended_fields_match_extended_values` enforces it.
 fn extended_values(
-    info_map: &HashMap<String, String>,
-    filter_column: &str,
+    info: &Info<'_>,
+    line: &VcfLine<'_>,
     allele_idx: usize,
     field_names: &FieldNames,
-    site: (&str, u32),
 ) -> Vec<(&'static str, ExtValue)> {
     let mut out = Vec::with_capacity(
         XY_ALLELE_INTS.len()
@@ -176,13 +176,7 @@ fn extended_values(
 
     // Every extended key is looked up under the name *this* release spells it
     // with; `ext_key` is identity on the standard release.
-    let values_for = |key: &str| {
-        split_info_values(
-            info_map
-                .get(field_names.ext_key(key).as_ref())
-                .map(String::as_str),
-        )
-    };
+    let values_for = |key: &str| info.values(&field_names.ext_key(key));
 
     for (key, alias, _) in XY_ALLELE_INTS {
         let vals = values_for(key);
@@ -207,16 +201,16 @@ fn extended_values(
     }
     for (key, alias, _) in INFO_FLAGS {
         let set = if *alias == "nonPar" && field_names.derive_non_par {
-            is_non_par_grch38(site.0, site.1)
+            is_non_par_grch38(line.chrom, line.position)
         } else {
-            info_map.contains_key(*key)
+            info.has(key)
         };
         out.push((*alias, ExtValue::Flag(set)));
     }
     for (name, alias, _) in FILTER_FLAGS {
         out.push((
             *alias,
-            ExtValue::Flag(filter_fired(info_map, filter_column, name)),
+            ExtValue::Flag(filter_fired(info, line.filter, name)),
         ));
     }
 
@@ -328,15 +322,12 @@ const JOINT_FILTER_KEYS: &[&str] = &["exomes_filters", "genomes_filters"];
 /// the exomes and clean in the genomes still has one untrustworthy component,
 /// and the flag says which filter fired, not how much of the merge it covers.
 /// Which side failed remains readable from the FILTER column itself.
-fn filter_fired(info_map: &HashMap<String, String>, filter_column: &str, name: &str) -> bool {
-    if filter_has(filter_column, name) {
-        return true;
-    }
-    JOINT_FILTER_KEYS.iter().any(|key| {
-        info_map
-            .get(*key)
-            .is_some_and(|v| v.split(',').any(|f| f == name))
-    })
+fn filter_fired(info: &Info<'_>, filter_column: &str, name: &str) -> bool {
+    filter_has(filter_column, name)
+        || JOINT_FILTER_KEYS.iter().any(|key| {
+            info.get(key)
+                .is_some_and(|v| v.split(',').any(|f| f == name))
+        })
 }
 
 /// INFO field names for a particular gnomAD release flavor.
@@ -405,7 +396,7 @@ impl FieldNames {
     ///
     /// Borrows rather than allocates when the flavor is empty. The caller has
     /// the key as a `&'static str` from a descriptor table and wants it only to
-    /// index `info_map`, and this runs once per extended column per allele of
+    /// index INFO, and this runs once per extended column per allele of
     /// every record in the build - so on the standard release, which is what
     /// the genome-scale exomes and genomes databases are built from, returning
     /// `String` would heap-copy four static keys per allele to look each one up
@@ -516,13 +507,7 @@ pub fn parse_gnomad_vcf<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,
 ) -> Result<Vec<AnnotationRecord>> {
-    let mut records: Vec<_> = iter_gnomad_vcf(reader, chrom_to_idx).collect::<Result<_>>()?;
-    records.sort_by(|a, b| {
-        a.chrom_idx
-            .cmp(&b.chrom_idx)
-            .then(a.position.cmp(&b.position))
-    });
-    Ok(records)
+    crate::vcf::collect(reader, chrom_to_idx, GnomadJson::default())
 }
 
 /// Stream a coordinate-sorted gnomAD VCF as `AnnotationRecord`s without
@@ -531,153 +516,108 @@ pub fn parse_gnomad_vcf<R: BufRead>(
 /// The input must already be sorted by chromosome and position (all standard
 /// gnomAD releases are). The writer will detect and error on out-of-order
 /// records.
-pub fn iter_gnomad_vcf<'a, R: BufRead>(
+///
+/// `extra` adds the `--extra-info` columns to every record, after the built-in ones.
+pub fn iter_gnomad_vcf<'a, R: BufRead + 'a>(
     reader: R,
     chrom_to_idx: &'a HashMap<String, u16>,
-) -> GnomadRecordIter<'a, R> {
-    GnomadRecordIter {
-        lines: reader.lines(),
-        chrom_to_idx,
-        pending: VecDeque::new(),
-        info_ids: HashSet::new(),
-        field_names: None,
-        extra: None,
+    extra: Option<Rc<ExtraInfo>>,
+) -> impl Iterator<Item = Result<AnnotationRecord>> + 'a {
+    let source = GnomadJson {
+        release: Release::default(),
+        extra,
+    };
+    VcfRecords::new(reader, chrom_to_idx, source)
+}
+
+/// What the release of the file calls its fields, learned from the header.
+#[derive(Default)]
+struct Release {
+    info_ids: HashSet<String>,
+    field_names: Option<FieldNames>,
+}
+
+impl Release {
+    fn header(&mut self, line: &str) {
+        if let Some(id) = parse_info_id(line) {
+            self.info_ids.insert(id.to_string());
+        }
+    }
+
+    /// The names, which are settled at the first record.
+    fn field_names(&mut self) -> &FieldNames {
+        self.field_names.get_or_insert_with(|| {
+            warn_if_region_flags_missing(&self.info_ids);
+            detect_field_names(&self.info_ids)
+        })
     }
 }
 
-pub struct GnomadRecordIter<'a, R: BufRead> {
-    lines: std::io::Lines<R>,
-    chrom_to_idx: &'a HashMap<String, u16>,
-    pending: VecDeque<AnnotationRecord>,
-    info_ids: HashSet<String>,
-    field_names: Option<FieldNames>,
+/// The global AF/AN/AC/nhomalt of a line, split once for all of its alleles.
+struct GlobalCounts<'l> {
+    af: Vec<&'l str>,
+    /// One for the site, and not one for each allele.
+    an: Option<&'l str>,
+    ac: Vec<&'l str>,
+    nhomalt: Vec<&'l str>,
+}
+
+impl<'l> GlobalCounts<'l> {
+    fn of(info: &Info<'l>, field_names: &FieldNames) -> Self {
+        Self {
+            af: info.values(&field_names.af),
+            an: info
+                .get(&field_names.an)
+                .and_then(|counts| counts.split(',').next()),
+            ac: info.values(&field_names.ac),
+            nhomalt: info.values(&field_names.nhomalt),
+        }
+    }
+}
+
+#[derive(Default)]
+struct GnomadJson {
+    release: Release,
     extra: Option<Rc<ExtraInfo>>,
 }
 
-impl<R: BufRead> GnomadRecordIter<'_, R> {
-    /// Write the `--extra-info` columns into every record, after the built-in ones.
-    pub fn with_extra_info(mut self, extra: Rc<ExtraInfo>) -> Self {
-        self.extra = Some(extra);
-        self
+impl VcfSource for GnomadJson {
+    type Record = AnnotationRecord;
+    const NAME: &'static str = "gnomAD";
+
+    fn header(&mut self, line: &str) {
+        self.release.header(line);
     }
-}
 
-impl<R: BufRead> Iterator for GnomadRecordIter<'_, R> {
-    type Item = Result<AnnotationRecord>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(record) = self.pending.pop_front() {
-                return Some(Ok(record));
-            }
-
-            let line = match self.lines.next()? {
-                Ok(l) => l,
-                Err(e) => return Some(Err(e).context("Reading gnomAD VCF line")),
-            };
-
-            if line.starts_with('#') {
-                if let Some(id) = parse_info_id(&line) {
-                    self.info_ids.insert(id.to_string());
-                }
-                continue;
-            }
-
-            let field_names = self.field_names.get_or_insert_with(|| {
-                warn_if_region_flags_missing(&self.info_ids);
-                detect_field_names(&self.info_ids)
-            });
-
-            let fields: Vec<&str> = line.splitn(9, '\t').collect();
-            if fields.len() < 8 {
-                continue;
-            }
-
-            let chrom = normalize_chrom(fields[0]);
-            let chrom_idx = match self.chrom_to_idx.get(&chrom) {
-                Some(&idx) => idx,
-                None => continue,
-            };
-
-            let pos: u32 = match fields[1].parse() {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-
-            let ref_allele = fields[3].to_string();
-            let alt_field = fields[4];
-            let filter_column = fields[6];
-            let info = fields[7];
-
-            let info_map = parse_info(info);
-            let alts: Vec<&str> = alt_field.split(',').collect();
-            let all_afs = split_info_values(info_map.get(&field_names.af).map(|s| s.as_str()));
-            let all_ans = split_info_values(info_map.get(&field_names.an).map(|s| s.as_str()));
-            let all_acs = split_info_values(info_map.get(&field_names.ac).map(|s| s.as_str()));
-            let all_nhomalt =
-                split_info_values(info_map.get(&field_names.nhomalt).map(|s| s.as_str()));
-
-            for (i, alt) in alts.iter().enumerate() {
-                if *alt == "." || *alt == "*" {
-                    continue;
-                }
-                let json = build_gnomad_json(
-                    GlobalCounts {
-                        af: all_afs.get(i).map(|s| s.as_str()),
-                        an: all_ans.first().map(|s| s.as_str()),
-                        ac: all_acs.get(i).map(|s| s.as_str()),
-                        nhomalt: all_nhomalt.get(i).map(|s| s.as_str()),
-                    },
-                    &info_map,
-                    filter_column,
-                    i,
-                    field_names,
-                    (&chrom, pos),
-                    self.extra.as_deref(),
-                );
-                self.pending.push_back(AnnotationRecord {
-                    chrom_idx,
-                    position: pos,
-                    ref_allele: ref_allele.clone(),
-                    alt_allele: alt.to_string(),
-                    json,
-                });
-            }
+    fn read(&mut self, line: &VcfLine<'_>, out: &mut Records<AnnotationRecord>) -> Result<()> {
+        let field_names = self.release.field_names();
+        let info = Info::of(line.info);
+        let counts = GlobalCounts::of(&info, field_names);
+        for (i, allele) in line.alleles() {
+            let json =
+                build_gnomad_json(&counts, &info, line, i, field_names, self.extra.as_deref());
+            out.push_json(line, allele, json);
         }
+        Ok(())
     }
-}
-
-/// The global AF/AN/AC/nhomalt for one alternate allele, already sliced out of
-/// the INFO column by the caller. Bundled so they are split once per VCF line
-/// rather than once per alternate allele.
-struct GlobalCounts<'a> {
-    af: Option<&'a str>,
-    an: Option<&'a str>,
-    ac: Option<&'a str>,
-    nhomalt: Option<&'a str>,
 }
 
 fn build_gnomad_json(
-    counts: GlobalCounts<'_>,
-    info_map: &HashMap<String, String>,
-    filter_column: &str,
+    counts: &GlobalCounts<'_>,
+    info: &Info<'_>,
+    line: &VcfLine<'_>,
     allele_idx: usize,
     field_names: &FieldNames,
-    site: (&str, u32),
     extra: Option<&ExtraInfo>,
 ) -> String {
-    let GlobalCounts {
-        af,
-        an,
-        ac,
-        nhomalt,
-    } = counts;
     let mut parts = Vec::new();
 
-    if let Some(af_str) = af {
-        if let Ok(f) = af_str.parse::<f64>() {
-            parts.push(format!("\"allAf\":{:.6e}", f));
-        }
+    if let Some(f) = counts
+        .af
+        .get(allele_idx)
+        .and_then(|s| s.parse::<f64>().ok())
+    {
+        parts.push(format!("\"allAf\":{f:.6e}"));
     }
 
     // AN/AC/nhomalt are written unquoted, so each must be a validated
@@ -685,41 +625,28 @@ fn build_gnomad_json(
     // sentinel or other garbage) would otherwise land in the JSON as a bare,
     // unquoted token and break every downstream serde_json::from_str on this
     // record. Mirrors the CNT validation in sources/cosmic.rs.
-    if let Some(an_str) = an {
-        if let Ok(n) = an_str.parse::<u64>() {
-            parts.push(format!("\"allAn\":{}", n));
-        }
-    }
-
-    if let Some(ac_str) = ac {
-        if let Ok(n) = ac_str.parse::<u64>() {
-            parts.push(format!("\"allAc\":{}", n));
-        }
-    }
-
-    if let Some(nh) = nhomalt {
-        if let Ok(n) = nh.parse::<u64>() {
-            parts.push(format!("\"allHc\":{}", n));
+    for (alias, count) in [
+        ("allAn", counts.an),
+        ("allAc", counts.ac.get(allele_idx).copied()),
+        ("allHc", counts.nhomalt.get(allele_idx).copied()),
+    ] {
+        if let Some(n) = count.and_then(|s| s.parse::<u64>().ok()) {
+            parts.push(format!("\"{alias}\":{n}"));
         }
     }
 
     // Per-population AFs
     for pop in POPULATIONS {
-        let key = field_names.pop_key(pop);
-        if let Some(val) = info_map.get(&key) {
-            let vals = split_info_values(Some(val.as_str()));
-            if let Some(af_str) = vals.get(allele_idx) {
-                if let Ok(f) = af_str.parse::<f64>() {
-                    parts.push(format!("\"{}Af\":{:.6e}", pop, f));
-                }
-            }
+        let values = info.values(&field_names.pop_key(pop));
+        if let Some(f) = values.get(allele_idx).and_then(|s| s.parse::<f64>().ok()) {
+            parts.push(format!("\"{pop}Af\":{f:.6e}"));
         }
     }
 
     // Extended QC / stratified columns. Absent values and unset flags are
     // omitted entirely, so a site with nothing to report costs no bytes and an
     // older consumer that does not know these keys is unaffected.
-    for (alias, value) in extended_values(info_map, filter_column, allele_idx, field_names, site) {
+    for (alias, value) in extended_values(info, line, allele_idx, field_names) {
         match value {
             ExtValue::Int(Some(n)) => parts.push(format!("\"{}\":{}", alias, n)),
             ExtValue::Float(Some(f)) if f.is_finite() => {
@@ -731,38 +658,10 @@ fn build_gnomad_json(
     }
 
     if let Some(extra) = extra {
-        extra.json_members(info_map, allele_idx, &mut parts);
+        extra.json_members(info, allele_idx, &mut parts);
     }
 
     format!("{{{}}}", parts.join(","))
-}
-
-/// Parse a VCF INFO column into a key -> value map.
-///
-/// Bare flags (`Number=0` entries such as `segdup`, which appear with no `=`)
-/// are stored with an empty value, so `contains_key` answers "is this flag
-/// set?" while `get` on a valued key is unaffected.
-fn parse_info(info: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for pair in info.split(';') {
-        match pair.split_once('=') {
-            Some((key, value)) => {
-                map.insert(key.to_string(), value.to_string());
-            }
-            None if !pair.is_empty() && pair != "." => {
-                map.insert(pair.to_string(), String::new());
-            }
-            None => {}
-        }
-    }
-    map
-}
-
-fn split_info_values(value: Option<&str>) -> Vec<String> {
-    match value {
-        Some(v) => v.split(',').map(|s| s.to_string()).collect(),
-        None => Vec::new(),
-    }
 }
 
 // =============================================================================
@@ -912,149 +811,77 @@ pub fn gnomad_osa2_metadata(assembly: &str) -> Osa2Metadata {
 /// value arrays (parallel to [`gnomad_osa2_fields`]), without buffering the
 /// whole file. Reuses the same INFO field-name detection as the v1 path, so
 /// v2/v3/v4/joint releases and hyphen-separated local files are all handled.
-pub fn iter_gnomad_osa2<'a, R: BufRead>(
+///
+/// `extra` adds the `--extra-info` columns to every record, after the columns of
+/// [`gnomad_osa2_fields`]; the writer takes `ExtraInfo::fields` in the same order.
+pub fn iter_gnomad_osa2<'a, R: BufRead + 'a>(
     reader: R,
     chrom_to_idx: &'a HashMap<String, u16>,
-) -> GnomadOsa2Iter<'a, R> {
-    GnomadOsa2Iter {
-        lines: reader.lines(),
-        chrom_to_idx,
+    extra: Option<Rc<ExtraInfo>>,
+) -> impl Iterator<Item = Result<Osa2Record>> + 'a {
+    let source = GnomadColumns {
+        release: Release::default(),
         fields: gnomad_osa2_fields(),
-        pending: VecDeque::new(),
-        info_ids: HashSet::new(),
-        field_names: None,
-        extra: None,
-    }
+        extra,
+    };
+    VcfRecords::new(reader, chrom_to_idx, source)
 }
 
-pub struct GnomadOsa2Iter<'a, R: BufRead> {
-    lines: std::io::Lines<R>,
-    chrom_to_idx: &'a HashMap<String, u16>,
+struct GnomadColumns {
+    release: Release,
     fields: Vec<Field>,
-    pending: VecDeque<Osa2Record>,
-    info_ids: HashSet<String>,
-    field_names: Option<FieldNames>,
     extra: Option<Rc<ExtraInfo>>,
 }
 
-impl<R: BufRead> GnomadOsa2Iter<'_, R> {
-    /// Append the `--extra-info` columns to every record, after the columns of
-    /// [`gnomad_osa2_fields`]; the writer takes `ExtraInfo::fields` in the same order.
-    pub fn with_extra_info(mut self, extra: Rc<ExtraInfo>) -> Self {
-        self.extra = Some(extra);
-        self
+impl VcfSource for GnomadColumns {
+    type Record = Osa2Record;
+    const NAME: &'static str = "gnomAD";
+
+    fn header(&mut self, line: &str) {
+        self.release.header(line);
     }
-}
 
-impl<R: BufRead> Iterator for GnomadOsa2Iter<'_, R> {
-    type Item = Result<Osa2Record>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(record) = self.pending.pop_front() {
-                return Some(Ok(record));
+    fn read(&mut self, line: &VcfLine<'_>, out: &mut Records<Osa2Record>) -> Result<()> {
+        let field_names = self.release.field_names();
+        let fields = &self.fields;
+        let info = Info::of(line.info);
+        let counts = GlobalCounts::of(&info, field_names);
+        for (i, allele) in line.alleles() {
+            // Value order MUST match `gnomad_osa2_fields()`.
+            let mut values = Vec::with_capacity(fields.len());
+            values.push(enc_float(&fields[0], counts.af.get(i).copied()));
+            values.push(enc_int(&fields[1], counts.an));
+            values.push(enc_int(&fields[2], counts.ac.get(i).copied()));
+            values.push(enc_int(&fields[3], counts.nhomalt.get(i).copied()));
+            for (field, pop) in fields[4..].iter().zip(POPULATIONS) {
+                let of_pop = info.values(&field_names.pop_key(pop));
+                values.push(enc_float(field, of_pop.get(i).copied()));
             }
-
-            let line = match self.lines.next()? {
-                Ok(l) => l,
-                Err(e) => return Some(Err(e).context("Reading gnomAD VCF line")),
+            let extended = extended_values(&info, line, i, field_names);
+            for (field, (_, value)) in fields[extended_offset()..].iter().zip(extended) {
+                values.push(encode_ext(field, value));
+            }
+            if let Some(extra) = &self.extra {
+                let of_extra = extra.encode(&info, i).with_context(|| {
+                    format!(
+                        "gnomAD record {}:{} {}>{}",
+                        line.chrom, allele.position, allele.reference, allele.alternate
+                    )
+                })?;
+                values.extend(of_extra);
+            }
+            let record = Osa2Record {
+                chrom: line.chrom.to_string(),
+                position: allele.position,
+                ref_allele: allele.reference.as_bytes().to_vec(),
+                alt_allele: allele.alternate.as_bytes().to_vec(),
+                values,
+                json_blob: None,
             };
-
-            if line.starts_with('#') {
-                if let Some(id) = parse_info_id(&line) {
-                    self.info_ids.insert(id.to_string());
-                }
-                continue;
-            }
-
-            let field_names = self.field_names.get_or_insert_with(|| {
-                warn_if_region_flags_missing(&self.info_ids);
-                detect_field_names(&self.info_ids)
-            });
-
-            let cols: Vec<&str> = line.splitn(9, '\t').collect();
-            if cols.len() < 8 {
-                continue;
-            }
-
-            let chrom = normalize_chrom(cols[0]);
-            if !self.chrom_to_idx.contains_key(&chrom) {
-                continue;
-            }
-            let pos: u32 = match cols[1].parse() {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            let ref_allele = cols[3].as_bytes().to_vec();
-            let alt_field = cols[4];
-            let filter_column = cols[6];
-            let info_map = parse_info(cols[7]);
-
-            let all_afs = split_info_values(info_map.get(&field_names.af).map(|s| s.as_str()));
-            // AN is a per-site (Number=1) value; AF/AC/nhomalt are per-allele.
-            let an = all_from(&info_map, &field_names.an);
-            let all_acs = split_info_values(info_map.get(&field_names.ac).map(|s| s.as_str()));
-            let all_nh = split_info_values(info_map.get(&field_names.nhomalt).map(|s| s.as_str()));
-
-            for (ai, alt) in alt_field.split(',').enumerate() {
-                if alt == "." || alt == "*" {
-                    continue;
-                }
-                // Value order MUST match `gnomad_osa2_fields()`.
-                let mut values = Vec::with_capacity(self.fields.len());
-                values.push(enc_float(
-                    &self.fields[0],
-                    all_afs.get(ai).map(|s| s.as_str()),
-                ));
-                values.push(enc_int(&self.fields[1], an.first().map(|s| s.as_str())));
-                values.push(enc_int(
-                    &self.fields[2],
-                    all_acs.get(ai).map(|s| s.as_str()),
-                ));
-                values.push(enc_int(&self.fields[3], all_nh.get(ai).map(|s| s.as_str())));
-                for (pi, pop) in POPULATIONS.iter().enumerate() {
-                    let key = field_names.pop_key(pop);
-                    let vals = split_info_values(info_map.get(&key).map(|s| s.as_str()));
-                    values.push(enc_float(
-                        &self.fields[4 + pi],
-                        vals.get(ai).map(|s| s.as_str()),
-                    ));
-                }
-                let ext_off = extended_offset();
-                for (ei, (_, value)) in
-                    extended_values(&info_map, filter_column, ai, field_names, (&chrom, pos))
-                        .into_iter()
-                        .enumerate()
-                {
-                    values.push(encode_ext(&self.fields[ext_off + ei], value));
-                }
-                if let Some(extra) = &self.extra {
-                    match extra.encode(&info_map, ai) {
-                        Ok(extra_values) => values.extend(extra_values),
-                        Err(e) => {
-                            return Some(Err(e.context(format!(
-                                "gnomAD record {chrom}:{pos} {}>{alt}",
-                                String::from_utf8_lossy(&ref_allele)
-                            ))))
-                        }
-                    }
-                }
-
-                self.pending.push_back(Osa2Record {
-                    chrom: chrom.clone(),
-                    position: pos,
-                    ref_allele: ref_allele.clone(),
-                    alt_allele: alt.as_bytes().to_vec(),
-                    values,
-                    json_blob: None,
-                });
-            }
+            out.push(&allele, record);
         }
+        Ok(())
     }
-}
-
-fn all_from(info: &HashMap<String, String>, key: &str) -> Vec<String> {
-    split_info_values(info.get(key).map(|s| s.as_str()))
 }
 
 fn enc_float(field: &Field, raw: Option<&str>) -> u32 {
@@ -1309,7 +1136,7 @@ chr1\t10001\t.\tA\tG\t.\tPASS\tAF=0.001;AN=150000;AC=150;nhomalt=2;AF_afr=0.002;
 chr1\t20000\t.\tC\tT,A\t.\tPASS\tAF=0.01,0.005;AN=140000;AC=1400,700;nhomalt=10,3;AF_eas=0.02,0.01
 ";
         let map = chr1_map();
-        let recs: Vec<Osa2Record> = iter_gnomad_osa2(vcf.as_bytes(), &map)
+        let recs: Vec<Osa2Record> = iter_gnomad_osa2(vcf.as_bytes(), &map, None)
             .collect::<Result<_>>()
             .unwrap();
         assert_eq!(recs.len(), 3); // 1 SNV + 2 from the multi-allelic site
@@ -1347,7 +1174,7 @@ chr1\t20000\t.\tC\tT,A\t.\tPASS\tAF=0.01,0.005;AN=140000;AC=1400,700;nhomalt=10,
 chr1\t10001\t.\tA\tG\t.\tPASS\tAF_joint=0.001;AN_joint=150000;AC_joint=150;AF_joint_nfe=0.0005
 ";
         let map = chr1_map();
-        let recs: Vec<Osa2Record> = iter_gnomad_osa2(vcf.as_bytes(), &map)
+        let recs: Vec<Osa2Record> = iter_gnomad_osa2(vcf.as_bytes(), &map, None)
             .collect::<Result<_>>()
             .unwrap();
         assert_eq!(recs.len(), 1);
@@ -1376,13 +1203,17 @@ chr1\t600\t.\tA\tG\t.\tPASS\tAF=0.2;AN=1000;AC=200;nhomalt=20;non_par;AC_XY=37;A
         // positionally. If they ever fall out of order, every extended column
         // in a v2 database silently holds another column's value.
         let fields = extended_fields();
-        let values = extended_values(
-            &HashMap::new(),
-            "PASS",
-            0,
-            &FieldNames::standard(),
-            ("chr1", 1),
-        );
+        let line = VcfLine {
+            chrom: "chr1",
+            chrom_idx: 0,
+            position: 1,
+            id: ".",
+            reference: "C",
+            alternates: "A",
+            filter: "PASS",
+            info: ".",
+        };
+        let values = extended_values(&Info::of(line.info), &line, 0, &FieldNames::standard());
         assert_eq!(fields.len(), values.len());
         for (f, (alias, _)) in fields.iter().zip(values.iter()) {
             assert_eq!(&f.alias, alias, "extended schema and extraction diverged");
@@ -1425,7 +1256,7 @@ chr1\t600\t.\tA\tG\t.\tPASS\tAF=0.2;AN=1000;AC=200;nhomalt=20;non_par;AC_XY=37;A
     #[test]
     fn test_osa2_encodes_extended_columns() {
         let map = chr1_map();
-        let recs: Vec<Osa2Record> = iter_gnomad_osa2(CHRX_VCF.as_bytes(), &map)
+        let recs: Vec<Osa2Record> = iter_gnomad_osa2(CHRX_VCF.as_bytes(), &map, None)
             .collect::<Result<_>>()
             .unwrap();
         let fields = gnomad_osa2_fields();
@@ -1513,7 +1344,7 @@ chr1\t10001\t.\tA\tG\t.\tEXOMES_FILTERED\tAF_joint=0.2;AN_joint=1000;AC_joint=20
         // Structural rather than a timing or allocation-count assertion,
         // because the property is structural: the caller already holds the key
         // as a `&'static str` from a descriptor table and wants it only to
-        // index `info_map`. `extended_values` resolves four of them
+        // index INFO. `extended_values` resolves four of them
         // (`XY_ALLELE_INTS` + `XY_SITE_INTS` + `FAF_FLOATS`) for every allele
         // of every record, so on the standard release - the one the
         // genome-scale exomes and genomes databases are built from - an owned
@@ -1550,9 +1381,7 @@ chr1\t10001\t.\tA\tG\t.\tEXOMES_FILTERED\tAF_joint=0.2;AN_joint=1000;AC_joint=20
 
     #[test]
     fn test_filter_fired_reads_either_callset_and_splits_on_commas() {
-        let mut info = HashMap::new();
-        info.insert("exomes_filters".to_string(), "AC0,AS_VQSR".to_string());
-        info.insert("genomes_filters".to_string(), "InbreedingCoeff".to_string());
+        let info = Info::of("exomes_filters=AC0,AS_VQSR;genomes_filters=InbreedingCoeff");
 
         // A name from either callset counts, and the lists are comma-separated
         // (`Number=.`), not semicolon-separated like the FILTER column.
@@ -1568,7 +1397,7 @@ chr1\t10001\t.\tA\tG\t.\tEXOMES_FILTERED\tAF_joint=0.2;AN_joint=1000;AC_joint=20
         // A merge verdict on its own reports no filter. The verdict says which
         // side failed, not what failed, so with the per-callset lists absent
         // there is nothing to report - and nothing may be invented.
-        let verdict_only = HashMap::new();
+        let verdict_only = Info::of(".");
         for verdict in ["EXOMES_FILTERED", "GENOMES_FILTERED", "BOTH_FILTERED"] {
             for (name, _, _) in FILTER_FLAGS {
                 assert!(
@@ -1580,7 +1409,7 @@ chr1\t10001\t.\tA\tG\t.\tEXOMES_FILTERED\tAF_joint=0.2;AN_joint=1000;AC_joint=20
 
         // With no joint keys present, only the column decides - the standard
         // release is untouched.
-        let empty = HashMap::new();
+        let empty = Info::of(".");
         assert!(filter_fired(&empty, "AC0;AS_VQSR", "AC0"));
         assert!(!filter_fired(&empty, "PASS", "AC0"));
     }
@@ -1589,7 +1418,7 @@ chr1\t10001\t.\tA\tG\t.\tEXOMES_FILTERED\tAF_joint=0.2;AN_joint=1000;AC_joint=20
     fn test_osa2_joint_extended_columns_match_the_v1_json() {
         // Both encoders walk the same extraction, so a fix that reached only
         // one of them would disappear when the build format changed.
-        let recs: Vec<Osa2Record> = iter_gnomad_osa2(JOINT_EXT_VCF.as_bytes(), &chr1_map())
+        let recs: Vec<Osa2Record> = iter_gnomad_osa2(JOINT_EXT_VCF.as_bytes(), &chr1_map(), None)
             .collect::<Result<_>>()
             .unwrap();
         let fields = gnomad_osa2_fields();
@@ -1632,18 +1461,6 @@ chr1\t10001\t.\tA\tG\t.\tEXOMES_FILTERED\tAF_joint=0.2;AN_joint=1000;AC_joint=20
     }
 
     #[test]
-    fn test_parse_info_records_bare_flags_without_disturbing_valued_keys() {
-        let info = parse_info("AF=0.1;segdup;AN=100;.;lcr");
-        assert_eq!(info.get("AF").map(|s| s.as_str()), Some("0.1"));
-        assert_eq!(info.get("AN").map(|s| s.as_str()), Some("100"));
-        assert!(info.contains_key("segdup"));
-        assert!(info.contains_key("lcr"));
-        assert!(!info.contains_key("non_par"));
-        // The "." placeholder is not a flag.
-        assert!(!info.contains_key("."));
-    }
-
-    #[test]
     fn test_iter_gnomad_osa2_skips_unknown_contigs() {
         let vcf = "\
 ##fileformat=VCFv4.2
@@ -1653,7 +1470,7 @@ chr2\t100\t.\tA\tG\t.\tPASS\tAF=0.5
 chr1\t200\t.\tA\tG\t.\tPASS\tAF=0.5
 ";
         let map = chr1_map(); // only chr1 is valid
-        let recs: Vec<Osa2Record> = iter_gnomad_osa2(vcf.as_bytes(), &map)
+        let recs: Vec<Osa2Record> = iter_gnomad_osa2(vcf.as_bytes(), &map, None)
             .collect::<Result<_>>()
             .unwrap();
         assert_eq!(recs.len(), 1);
@@ -1746,7 +1563,7 @@ chr1\t10001\t.\tA\tG\t.\tPASS\tAF_joint=0.001;AN_joint=1000;AC_joint=1;nhomalt_j
     #[test]
     fn test_joint_release_derives_non_par_in_the_v2_encoder() {
         let map = chrx_and_chr1_map();
-        let recs: Vec<Osa2Record> = iter_gnomad_osa2(JOINT_CHRX_VCF.as_bytes(), &map)
+        let recs: Vec<Osa2Record> = iter_gnomad_osa2(JOINT_CHRX_VCF.as_bytes(), &map, None)
             .collect::<Result<_>>()
             .unwrap();
         let fields = gnomad_osa2_fields();
@@ -1815,8 +1632,7 @@ chr1\t10002\t.\tC\tT\t.\tPASS\tAF=0.002;AN=150000;AC=300;AC_nfe=2;fafmax_faf95_m
     fn test_v1_json_carries_the_extra_info_columns() {
         let extra = extra_info_for(EXTRA_INFO_VCF, EXTRA_ENTRIES);
         let records: Vec<AnnotationRecord> =
-            iter_gnomad_vcf(EXTRA_INFO_VCF.as_bytes(), &chr1_map())
-                .with_extra_info(extra)
+            iter_gnomad_vcf(EXTRA_INFO_VCF.as_bytes(), &chr1_map(), Some(extra))
                 .collect::<Result<_>>()
                 .unwrap();
         let v: serde_json::Value = serde_json::from_str(&records[0].json).unwrap();
@@ -1838,10 +1654,13 @@ chr1\t10002\t.\tC\tT\t.\tPASS\tAF=0.002;AN=150000;AC=300;AC_nfe=2;fafmax_faf95_m
         let extra = extra_info_for(EXTRA_INFO_VCF, EXTRA_ENTRIES);
         let builtin = gnomad_osa2_fields();
         let extra_fields = extra.fields();
-        let recs: Vec<Osa2Record> = iter_gnomad_osa2(EXTRA_INFO_VCF.as_bytes(), &chr1_map())
-            .with_extra_info(Rc::clone(&extra))
-            .collect::<Result<_>>()
-            .unwrap();
+        let recs: Vec<Osa2Record> = iter_gnomad_osa2(
+            EXTRA_INFO_VCF.as_bytes(),
+            &chr1_map(),
+            Some(Rc::clone(&extra)),
+        )
+        .collect::<Result<_>>()
+        .unwrap();
         assert_eq!(recs[0].values.len(), builtin.len() + extra_fields.len());
 
         let at = builtin.len();
@@ -1859,13 +1678,14 @@ chr1\t10002\t.\tC\tT\t.\tPASS\tAF=0.002;AN=150000;AC=300;AC_nfe=2;fafmax_faf95_m
 
     #[test]
     fn test_without_extra_info_the_records_are_unchanged() {
-        let plain: Vec<Osa2Record> = iter_gnomad_osa2(EXTRA_INFO_VCF.as_bytes(), &chr1_map())
+        let plain: Vec<Osa2Record> = iter_gnomad_osa2(EXTRA_INFO_VCF.as_bytes(), &chr1_map(), None)
             .collect::<Result<_>>()
             .unwrap();
         assert_eq!(plain[0].values.len(), gnomad_osa2_fields().len());
-        let v1: Vec<AnnotationRecord> = iter_gnomad_vcf(EXTRA_INFO_VCF.as_bytes(), &chr1_map())
-            .collect::<Result<_>>()
-            .unwrap();
+        let v1: Vec<AnnotationRecord> =
+            iter_gnomad_vcf(EXTRA_INFO_VCF.as_bytes(), &chr1_map(), None)
+                .collect::<Result<_>>()
+                .unwrap();
         assert!(!v1[0].json.contains("AC_nfe"));
         assert!(!v1[0].json.contains("nfeAc"));
     }

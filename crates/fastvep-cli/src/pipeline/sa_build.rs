@@ -1,14 +1,16 @@
 //! `fastvep sa-build` / `sa-convert`: build supplementary annotation files.
 
+use super::can_be_read_again;
 use super::custom::{
     classify_custom_input, resolve_custom_name, run_custom_bed_build, run_custom_vcf_build,
     run_oga_build,
 };
 use anyhow::{Context, Result};
+use fastvep_sa::common::database_path;
 use flate2::read::MultiGzDecoder;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufWriter, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufWriter, Read};
 use std::path::Path;
 
 thread_local! {
@@ -60,6 +62,12 @@ fn extra_info_for(
             "--extra-info is supported for --source {}, not {source}. For another VCF, \
              --source custom_vcf --info-fields stores the INFO keys you name.",
             EXTRA_INFO_SOURCES.join(", ")
+        );
+    }
+    if !can_be_read_again(input) {
+        anyhow::bail!(
+            "--extra-info takes the types of its keys from the header before the build reads the \
+             file, and {input} can be read only once. Give it a file and not a pipe."
         );
     }
     let header =
@@ -157,6 +165,10 @@ pub(crate) fn refuse_empty_build(
 /// seven months old reads the same as one from this week. A release that dates itself is stamped
 /// with the date, and the server reports it.
 fn vcf_file_date(input: &str) -> Option<String> {
+    // What is read of a pipe here, the build would not have.
+    if !can_be_read_again(input) {
+        return None;
+    }
     let reader = io::BufReader::new(open_sa_input(input, None).ok()?);
     for line in reader.lines().take(5_000) {
         let line = line.ok()?;
@@ -221,31 +233,40 @@ pub(crate) fn standard_chrom_map(
 /// Detection is by the gzip magic bytes (`0x1f 0x8b`) first, falling back to the
 /// `.gz`/`.bgz` extension — mirroring `wrap_maybe_gzip_reader` on the annotate
 /// path so a bgzipped source with a non-standard name (e.g. `gnomad.sites.vcf`)
-/// still decodes instead of silently parsing to zero records. The file is
-/// seekable, so we sniff and rewind rather than chaining the peeked bytes.
+/// still decodes instead of silently parsing to zero records. The input can be a
+/// pipe (`-i <(zcat ...)`, `-i /dev/stdin`), which has no way back to its start,
+/// so what was peeked at is put in front of the rest.
 ///
 /// When `byte_counter` is supplied the raw (still-compressed) file is wrapped in
 /// a `CountingReader` *before* decompression, so progress reflects compressed
 /// bytes consumed against the on-disk file size.
-fn open_sa_input(
+pub(crate) fn open_sa_input(
     input: &str,
     byte_counter: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 ) -> Result<Box<dyn io::Read>> {
-    let mut file = File::open(input).with_context(|| format!("Opening input file: {}", input))?;
-    let mut magic = [0u8; 2];
-    let n = file.read(&mut magic)?;
-    file.seek(SeekFrom::Start(0))?;
-    let is_gzip =
-        (n == 2 && magic == [0x1f, 0x8b]) || input.ends_with(".gz") || input.ends_with(".bgz");
-
-    let raw: Box<dyn io::Read> = match byte_counter {
+    let file = File::open(input).with_context(|| format!("Opening input file: {}", input))?;
+    let mut raw: Box<dyn io::Read> = match byte_counter {
         Some(bytes) => Box::new(crate::progress::CountingReader { inner: file, bytes }),
         None => Box::new(file),
     };
+    let mut magic = Vec::with_capacity(2);
+    raw.by_ref().take(2).read_to_end(&mut magic)?;
+    let is_gzip = magic == [0x1f, 0x8b] || input.ends_with(".gz") || input.ends_with(".bgz");
+
+    let raw = io::Cursor::new(magic).chain(raw);
     if is_gzip {
         Ok(Box::new(MultiGzDecoder::new(raw)))
     } else {
-        Ok(raw)
+        Ok(Box::new(raw))
+    }
+}
+
+/// The bytes that an `sa-build` input has, for the progress of reading it, and 0 for a pipe: what it
+/// reports as its size is what it holds at the moment.
+fn input_size(input: &str) -> u64 {
+    match std::fs::metadata(input) {
+        Ok(file) if file.is_file() => file.len(),
+        _ => 0,
     }
 }
 
@@ -282,7 +303,7 @@ where
     let assembly_label = header.assembly.clone();
     let mut writer = fastvep_sa::writer::SaWriter::new(header);
 
-    let file_size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    let file_size = input_size(input);
     let byte_counter = Arc::new(AtomicU64::new(0));
     let reader = open_sa_input(input, Some(Arc::clone(&byte_counter)))?;
     let buf_reader = io::BufReader::new(reader);
@@ -306,8 +327,8 @@ where
     // on failure; preserve that contract by removing the partial artifacts
     // rather than leaving a corrupt half-built database on disk.
     if let Err(e) = writer.write_results_to_files(output_path, records, chrom_list) {
-        let _ = std::fs::remove_file(output_path.with_extension("osa"));
-        let _ = std::fs::remove_file(output_path.with_extension("osa.idx"));
+        let _ = std::fs::remove_file(database_path(output_path, "osa"));
+        let _ = std::fs::remove_file(database_path(output_path, "osa.idx"));
         return Err(e);
     }
     if writer.is_empty() {
@@ -316,8 +337,8 @@ where
             input,
             &assembly_label,
             &[
-                &output_path.with_extension("osa"),
-                &output_path.with_extension("osa.idx"),
+                &database_path(output_path, "osa"),
+                &database_path(output_path, "osa.idx"),
             ],
         )?;
     }
@@ -325,8 +346,8 @@ where
     meter.finish();
     eprintln!(
         "Wrote: {} and {}",
-        output_path.with_extension("osa").display(),
-        output_path.with_extension("osa.idx").display()
+        database_path(output_path, "osa").display(),
+        database_path(output_path, "osa.idx").display()
     );
 
     Ok(())
@@ -344,15 +365,16 @@ fn iter_phylop_auto<'a, R: BufRead + 'a>(
     mut reader: R,
     chrom_to_idx: &'a HashMap<String, u16>,
 ) -> Box<dyn Iterator<Item = Result<fastvep_sa::common::AnnotationRecord>> + 'a> {
-    let mut peek = [0u8; 16];
-    let n = match reader.read(&mut peek) {
-        Ok(n) => n,
-        Err(e) => return Box::new(std::iter::once(Err(e).context("Peeking phyloP input"))),
-    };
-    let prefix = std::str::from_utf8(&peek[..n]).unwrap_or("");
-    let chained = std::io::Cursor::new(peek[..n].to_vec()).chain(reader);
-    let buf = io::BufReader::new(chained);
-    if prefix.trim_start().starts_with("fixedStep") {
+    // Not one `read`, which can give less than it is asked for.
+    let mut peek = Vec::with_capacity(16);
+    if let Err(e) = reader.by_ref().take(16).read_to_end(&mut peek) {
+        return Box::new(std::iter::once(Err(e).context("Peeking phyloP input")));
+    }
+    let is_wigfix = String::from_utf8_lossy(&peek)
+        .trim_start()
+        .starts_with("fixedStep");
+    let buf = io::BufReader::new(io::Cursor::new(peek).chain(reader));
+    if is_wigfix {
         Box::new(fastvep_sa::sources::scores::iter_wigfix(buf, chrom_to_idx))
     } else {
         Box::new(fastvep_sa::sources::scores::iter_score_tsv(
@@ -569,7 +591,7 @@ pub fn run_sa_build(
         "Building {} .osa: {} -> {}",
         source,
         input,
-        Path::new(output).with_extension("osa").display()
+        database_path(Path::new(output), "osa").display()
     );
 
     // A release that dates itself is stamped with the date it gives, not `latest`.
@@ -592,7 +614,7 @@ pub fn run_sa_build(
                 &chrom_map,
                 &chrom_list,
                 show_progress,
-                |r, m| fastvep_sa::sources::spliceai::iter_spliceai_vcf(r, m),
+                fastvep_sa::sources::spliceai::iter_spliceai_vcf,
             );
         }
         "gnomad" => {
@@ -603,13 +625,7 @@ pub fn run_sa_build(
                 &chrom_map,
                 &chrom_list,
                 show_progress,
-                move |r, m| {
-                    let records = fastvep_sa::sources::gnomad::iter_gnomad_vcf(r, m);
-                    match extra {
-                        Some(extra) => records.with_extra_info(extra),
-                        None => records,
-                    }
-                },
+                move |r, m| fastvep_sa::sources::gnomad::iter_gnomad_vcf(r, m, extra),
             );
         }
         "dbsnp" => {
@@ -620,7 +636,7 @@ pub fn run_sa_build(
                 &chrom_map,
                 &chrom_list,
                 show_progress,
-                |r, m| fastvep_sa::sources::dbsnp::iter_dbsnp_vcf(r, m),
+                fastvep_sa::sources::dbsnp::iter_dbsnp_vcf,
             );
         }
         "topmed" => {
@@ -631,7 +647,7 @@ pub fn run_sa_build(
                 &chrom_map,
                 &chrom_list,
                 show_progress,
-                |r, m| fastvep_sa::sources::topmed::iter_topmed_vcf(r, m),
+                fastvep_sa::sources::topmed::iter_topmed_vcf,
             );
         }
         "alphamissense" => {
@@ -676,7 +692,7 @@ pub fn run_sa_build(
         "INFO  ProgressMeter - Parsing '{}': {} -> {}",
         source,
         input,
-        Path::new(output).with_extension("osa").display()
+        database_path(Path::new(output), "osa").display()
     );
     let t_parse = std::time::Instant::now();
 
@@ -718,8 +734,8 @@ pub fn run_sa_build(
     );
     eprintln!(
         "Wrote: {} and {}",
-        output_path.with_extension("osa").display(),
-        output_path.with_extension("osa.idx").display()
+        database_path(output_path, "osa").display(),
+        database_path(output_path, "osa.idx").display()
     );
 
     Ok(())
@@ -770,7 +786,7 @@ pub const OSA2_SUPPORTED_SOURCES: &[&str] = &[
 /// The distinction matters to `sa-convert`: a `.osa` retains no field schema, so
 /// a conversion can only ever produce the blob encoding. For a source in this
 /// list, rebuilding from upstream yields a materially smaller file and the tool
-/// says so; for the others, converting is equivalent to a rebuild.
+/// says so; for the others, a conversion has the layout of a rebuild.
 pub const OSA2_DECOMPOSED_SOURCES: &[&str] = &[
     "gnomad",
     "onekg",
@@ -906,7 +922,7 @@ pub fn run_sa_build_v2(
 
     let extra = extra_info_for(source, input)?;
     let (chrom_list, chrom_map) = standard_chrom_map(assembly);
-    let out_path = Path::new(output).with_extension("osa2");
+    let out_path = database_path(Path::new(output), "osa2");
 
     match source {
         // gnomAD has a dedicated streaming encoder that avoids the v1 JSON
@@ -916,11 +932,10 @@ pub fn run_sa_build_v2(
             let (buf_reader, meter) = open_sa_reader_with_meter(input, show_progress)?;
             let mut fields = gnomad::gnomad_osa2_fields();
             let extra_offset = fields.len();
-            let mut records = gnomad::iter_gnomad_osa2(buf_reader, &chrom_map);
             if let Some(extra) = &extra {
                 fields.extend(extra.fields());
-                records = records.with_extra_info(std::rc::Rc::clone(extra));
             }
+            let records = gnomad::iter_gnomad_osa2(buf_reader, &chrom_map, extra.clone());
             // A Type=String extra column learns its vocabulary while the records stream, so its
             // table is handed over after the last one.
             finish_osa2_build_deferred(
@@ -948,12 +963,7 @@ pub fn run_sa_build_v2(
             // writer takes ownership of it. Keep separate copies so both can
             // live through the streaming loop.
             let bridge_fields = fields.clone();
-            let mut v1 = onekg::parse_onekg_vcf(buf_reader, &chrom_map)?;
-            v1.sort_by(|a, b| {
-                a.chrom_idx
-                    .cmp(&b.chrom_idx)
-                    .then(a.position.cmp(&b.position))
-            });
+            let v1 = onekg::parse_onekg_vcf(buf_reader, &chrom_map)?;
             let records = bridge_v1_records(v1.into_iter().map(Ok), &chrom_list, &bridge_fields);
             finish_osa2_build(
                 &out_path,
@@ -1077,22 +1087,12 @@ pub fn run_sa_build_v2(
                 }
             );
             let (buf_reader, meter) = open_sa_reader_with_meter(input, show_progress)?;
-            let mut v1 = fastvep_sa::custom::parse_custom_vcf(
+            let v1 = fastvep_sa::custom::parse_custom_vcf(
                 buf_reader,
                 &chrom_map,
                 &resolved_name,
                 info_fields,
             )?;
-            // `parse_custom_vcf` already returns (chrom_idx, position) order, but
-            // the v2 streaming writer *hard-fails* on a reopened chunk rather
-            // than degrading, so re-establish the ordering at the boundary
-            // instead of depending on a cross-crate invariant. A no-op on
-            // already-sorted input; same belt-and-braces as the onekg arm above.
-            v1.sort_by(|a, b| {
-                a.chrom_idx
-                    .cmp(&b.chrom_idx)
-                    .then(a.position.cmp(&b.position))
-            });
             let records = bridge_v1_raw_blobs(v1.into_iter().map(Ok), &chrom_list);
             finish_osa2_build(
                 &out_path,
@@ -1331,7 +1331,7 @@ fn open_sa_reader_with_meter(
     use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
 
-    let file_size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    let file_size = input_size(input);
     let byte_counter = Arc::new(AtomicU64::new(0));
     let reader = open_sa_input(input, Some(Arc::clone(&byte_counter)))?;
     let buf_reader = io::BufReader::new(reader);
@@ -1521,7 +1521,7 @@ pub fn run_sa_convert(
         _ => anyhow::bail!("sa-convert expects a v1 '.osa' input; got '{}'.", input),
     }
 
-    let out_path = Path::new(output).with_extension("osa2");
+    let out_path = database_path(Path::new(output), "osa2");
     if out_path == in_path {
         anyhow::bail!("--output would overwrite the input ({})", in_path.display());
     }
@@ -1546,8 +1546,9 @@ pub fn run_sa_convert(
              which of the two is smaller depends on the data, so compare if size matters."
         ),
         Some(src) => eprintln!(
-            "note: '{src}' stores whole-record JSON blobs in v2 as well, so this conversion is \
-             equivalent to rebuilding from the upstream release."
+            "note: '{src}' stores whole-record JSON blobs in v2 as well, so this conversion has the \
+             layout of a build from the upstream release. Its records are those of the .osa: what \
+             sa-build reads better since that was built takes a new build."
         ),
         None => {}
     }

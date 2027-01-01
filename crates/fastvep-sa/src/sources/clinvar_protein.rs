@@ -20,6 +20,7 @@
 //! that existing databases and `--sa-dir` layouts keep working.
 
 use crate::common::{escape_json, GeneRecord};
+use crate::vcf::Info;
 use anyhow::{Context, Result};
 use fastvep_core::{is_canonical_dinucleotide_offset, parse_intronic_offset};
 use std::collections::HashMap;
@@ -266,10 +267,9 @@ where
             continue;
         }
 
-        let info = fields[7];
-        let info_map = parse_info(info);
+        let info = Info::of(fields[7]);
 
-        let clnsig = match info_map.get("CLNSIG") {
+        let clnsig = match info.get("CLNSIG") {
             Some(sig) => sig.to_lowercase(),
             None => continue,
         };
@@ -278,13 +278,13 @@ where
         };
 
         // Check molecular consequence for missense
-        let mc = info_map.get("MC").map(|s| s.as_str()).unwrap_or("");
+        let mc = info.get("MC").unwrap_or_default();
         if !mc.contains("missense_variant") {
             continue;
         }
 
         // Extract gene symbol from GENEINFO=GENE:ID
-        let gene_symbol = match info_map.get("GENEINFO") {
+        let gene_symbol = match info.get("GENEINFO") {
             Some(gi) => {
                 if let Some(colon_pos) = gi.find(':') {
                     gi[..colon_pos].to_string()
@@ -314,7 +314,7 @@ where
 
         // Also try parsing from CLNHGVS (may contain p. notation)
         if protein_variant.is_none() {
-            if let Some(hgvs) = info_map.get("CLNHGVS") {
+            if let Some(hgvs) = info.get("CLNHGVS") {
                 for part in hgvs.split(',') {
                     if let Some(prot) = parse_protein_hgvs(part) {
                         protein_variant = Some(prot);
@@ -661,18 +661,6 @@ fn parse_three_letter_protein(s: &str) -> Option<(u64, String, String)> {
     }
 
     Some((pos, ref_aa.to_string(), alt_aa.to_string()))
-}
-
-fn parse_info(info: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for part in info.split(';') {
-        if let Some(eq_pos) = part.find('=') {
-            let key = &part[..eq_pos];
-            let val = &part[eq_pos + 1..];
-            map.insert(key.to_string(), val.to_string());
-        }
-    }
-    map
 }
 
 #[cfg(test)]

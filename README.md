@@ -150,8 +150,8 @@ fastvep sa-build --source phylop --input hg38.phyloP100way.wigFix.gz --output ph
 fastvep sa-build --source spliceai --input spliceai_scores.vcf.gz --output spliceai
 
 # Upgrade a v1 database built before .osa2 became the default, without
-# re-downloading the upstream release (writes dbsnp.osa2 alongside it)
-fastvep sa-convert --input sa_databases/dbsnp.osa
+# re-downloading the upstream release (writes revel.osa2 alongside it)
+fastvep sa-convert --input sa_databases/revel.osa
 ```
 
 ### 5. Annotate with supplementary databases
@@ -614,7 +614,7 @@ for the parsing rules and the escaping table.
 |------|-------------|---------|
 | `--source` | Source type (clinvar, gnomad, dbsnp, cosmic, onekg, topmed, mitomap, phylop, gerp, dann, revel, spliceai, primateai, dbnsfp, alphamissense, omim, gnomad_genes, clinvar_protein, custom_vcf, custom_bed, custom) | *required* |
 | `-i, --input` | Input file (VCF/TSV/wigFix/BED, supports .gz) | *required* |
-| `-o, --output` | Output base path (creates .osa2 by default; .osa + .osa.idx under `--format osa`, .osi for BED, .oga for gene-level sources) | *required* |
+| `-o, --output` | Output base path, to which the extension is added (.osa2 by default; .osa + .osa.idx under `--format osa`, .osi for BED, .oga for gene-level sources): `-o sa/gnomad.v4.1.chr1` writes `sa/gnomad.v4.1.chr1.osa2` | *required* |
 | `--assembly` | Genome assembly | `GRCh38` |
 | `--name` | Display + JSON-key name for `custom_*` sources | derived from input filename |
 | `--info-fields` | Comma-separated INFO keys to extract for `custom_vcf` | all INFO keys |
@@ -634,7 +634,7 @@ for the one caveat about column-oriented sources.
 | Flag | Description | Default |
 |------|-------------|---------|
 | `-i, --input` | Input v1 `.osa` file (its `.osa.idx` must sit alongside it) | *required* |
-| `-o, --output` | Output base path (`.osa2` appended) | input path with the extension replaced |
+| `-o, --output` | Output base path, to which `.osa2` is added | input path with the extension replaced |
 | `--chunk-bits` | Genomic width of one chunk as a power of two (1 to 20). The default of 20 (1 Mb) suits sparse sources (dbSNP, ClinVar, COSMIC, REVEL); a source that scores nearly every base, SpliceAI above all, needs 16 (65 kb) | `20` |
 | `--no-progress` | Suppress periodic progress output | off |
 

@@ -291,11 +291,7 @@ pub fn parse_alphamissense<R: BufRead>(
 ) -> Result<Vec<AnnotationRecord>> {
     let mut records: Vec<_> =
         iter_alphamissense_tsv(reader, chrom_to_idx).collect::<Result<_>>()?;
-    records.sort_by(|a, b| {
-        a.chrom_idx
-            .cmp(&b.chrom_idx)
-            .then(a.position.cmp(&b.position))
-    });
+    crate::common::sort_by_place(&mut records);
     Ok(records)
 }
 

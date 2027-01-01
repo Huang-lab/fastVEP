@@ -6,11 +6,11 @@
 //! `iter_dbsnp_vcf` for streaming builds; `parse_dbsnp_vcf` is retained for
 //! tests and small inputs.
 
-use crate::common::{escape_json, AnnotationRecord};
+use crate::common::{escape_json, normalize_chrom, AnnotationRecord};
+use crate::vcf::{Info, Records, VcfLine, VcfRecords, VcfSource};
 use crate::writer_v2::Osa2Metadata;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::io::BufRead;
 
 /// Standard dbSNP `.osa2` metadata. dbSNP's payload (`id` RS string +
@@ -38,101 +38,51 @@ pub fn dbsnp_osa2_metadata(assembly: &str) -> Osa2Metadata {
 ///
 /// The input must already be sorted by chromosome and position (all standard
 /// NCBI dbSNP releases are).
-pub fn iter_dbsnp_vcf<'a, R: BufRead>(
+pub fn iter_dbsnp_vcf<'a, R: BufRead + 'a>(
     reader: R,
     chrom_to_idx: &'a HashMap<String, u16>,
-) -> DbsnpRecordIter<'a, R> {
-    DbsnpRecordIter {
-        lines: reader.lines(),
-        chrom_to_idx,
-        pending: VecDeque::new(),
-    }
+) -> impl Iterator<Item = Result<AnnotationRecord>> + 'a {
+    VcfRecords::new(reader, chrom_to_idx, Dbsnp)
 }
 
-pub struct DbsnpRecordIter<'a, R: BufRead> {
-    lines: std::io::Lines<R>,
-    chrom_to_idx: &'a HashMap<String, u16>,
-    pending: VecDeque<AnnotationRecord>,
-}
+struct Dbsnp;
 
-impl<R: BufRead> Iterator for DbsnpRecordIter<'_, R> {
-    type Item = Result<AnnotationRecord>;
+impl VcfSource for Dbsnp {
+    type Record = AnnotationRecord;
+    const NAME: &'static str = "dbSNP";
 
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(record) = self.pending.pop_front() {
-                return Some(Ok(record));
-            }
-
-            let line = match self.lines.next()? {
-                Ok(l) => l,
-                Err(e) => return Some(Err(e).context("Reading dbSNP VCF line")),
-            };
-
-            if line.starts_with('#') {
-                continue;
-            }
-
-            let fields: Vec<&str> = line.splitn(9, '\t').collect();
-            if fields.len() < 8 {
-                continue;
-            }
-
-            let chrom = normalize_chrom(fields[0]);
-            let chrom_idx = match self.chrom_to_idx.get(&chrom) {
-                Some(&idx) => idx,
-                None => continue,
-            };
-
-            let pos: u32 = match fields[1].parse() {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-
-            let id = fields[2];
-            let ref_allele = fields[3].to_string();
-            let alt_field = fields[4];
-            let info = fields[7];
-
-            let info_map = parse_info(info);
-
-            let rs_id = if id.starts_with("rs") {
-                id.to_string()
-            } else {
-                match info_map.get("RS") {
-                    Some(rs) => format!("rs{}", rs),
-                    None => continue,
-                }
-            };
-
-            // dbSNP's CAF is `ref_freq,alt1_freq,alt2_freq,...` in ALT order
-            // (i.e. index i+1 is the frequency for the i-th ALT); index it
-            // per-alt below rather than once, or every ALT past the first in
-            // a multi-allelic record gets the first ALT's frequency.
-            let caf_parts: Option<Vec<&str>> =
-                info_map.get("CAF").map(|caf| caf.split(',').collect());
-
-            for (i, alt) in alt_field.split(',').enumerate() {
-                if alt == "." || alt == "*" {
-                    continue;
-                }
-                let freq = caf_parts
-                    .as_ref()
-                    .and_then(|parts| parts.get(i + 1))
-                    .and_then(|s| s.parse::<f64>().ok());
-                let mut parts = vec![format!("\"id\":\"{}\"", escape_json(&rs_id))];
-                if let Some(f) = freq {
-                    parts.push(format!("\"globalMaf\":{:.6e}", f));
-                }
-                self.pending.push_back(AnnotationRecord {
-                    chrom_idx,
-                    position: pos,
-                    ref_allele: ref_allele.clone(),
-                    alt_allele: alt.to_string(),
-                    json: format!("{{{}}}", parts.join(",")),
-                });
-            }
+    /// NCBI's dbSNP VCF names contigs by RefSeq accession (`NC_000001.11`).
+    /// Leave those untouched so the lookup hits the accession keys the builder
+    /// seeds into the chromosome map; mangling them to `chrNC_000001.11` is what
+    /// produced "0 records parsed" (issue #51).
+    fn contig(&self, name: &str) -> String {
+        if fastvep_core::looks_like_refseq_accession(name) {
+            name.to_string()
+        } else {
+            normalize_chrom(name)
         }
+    }
+
+    fn read(&mut self, line: &VcfLine<'_>, out: &mut Records<AnnotationRecord>) -> Result<()> {
+        let info = Info::of(line.info);
+        let rs_id = match info.get("RS") {
+            _ if line.id.starts_with("rs") => escape_json(line.id),
+            Some(rs) => escape_json(&format!("rs{rs}")),
+            None => return Ok(()),
+        };
+        // dbSNP's CAF is `ref_freq,alt1_freq,alt2_freq,...` in ALT order
+        // (i.e. index i+1 is the frequency for the i-th ALT); index it
+        // per-alt below rather than once, or every ALT past the first in
+        // a multi-allelic record gets the first ALT's frequency.
+        let caf = info.values("CAF");
+        for (i, allele) in line.alleles() {
+            let json = match caf.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
+                Some(maf) => format!("{{\"id\":\"{rs_id}\",\"globalMaf\":{maf:.6e}}}"),
+                None => format!("{{\"id\":\"{rs_id}\"}}"),
+            };
+            out.push_json(line, allele, json);
+        }
+        Ok(())
     }
 }
 
@@ -145,35 +95,7 @@ pub fn parse_dbsnp_vcf<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,
 ) -> Result<Vec<AnnotationRecord>> {
-    let mut records: Vec<_> = iter_dbsnp_vcf(reader, chrom_to_idx).collect::<Result<_>>()?;
-    records.sort_by(|a, b| {
-        a.chrom_idx
-            .cmp(&b.chrom_idx)
-            .then(a.position.cmp(&b.position))
-    });
-    Ok(records)
-}
-
-fn parse_info(info: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for pair in info.split(';') {
-        if let Some((key, value)) = pair.split_once('=') {
-            map.insert(key.to_string(), value.to_string());
-        }
-    }
-    map
-}
-
-fn normalize_chrom(chrom: &str) -> String {
-    // NCBI's dbSNP VCF names contigs by RefSeq accession (`NC_000001.11`).
-    // Leave those untouched so the lookup hits the accession keys the builder
-    // seeds into the chromosome map; mangling them to `chrNC_000001.11` is what
-    // produced "0 records parsed" (issue #51).
-    if chrom.starts_with("chr") || fastvep_core::looks_like_refseq_accession(chrom) {
-        chrom.to_string()
-    } else {
-        format!("chr{}", chrom)
-    }
+    crate::vcf::collect(reader, chrom_to_idx, Dbsnp)
 }
 
 #[cfg(test)]

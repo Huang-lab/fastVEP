@@ -1,9 +1,10 @@
 //! 1000 Genomes population frequency parser.
 
-use crate::common::{normalize_chrom, AnnotationRecord};
+use crate::common::AnnotationRecord;
 use crate::fields::{Field, FieldType};
+use crate::vcf::{self, Info, Records, VcfLine, VcfSource};
 use crate::writer_v2::Osa2Metadata;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::collections::HashMap;
 use std::io::BufRead;
 
@@ -63,106 +64,74 @@ pub fn parse_onekg_vcf<R: BufRead>(
     reader: R,
     chrom_to_idx: &HashMap<String, u16>,
 ) -> Result<Vec<AnnotationRecord>> {
-    let mut records = Vec::new();
     // Phase 3 (GRCh37) names its per-population frequencies `EAS_AF`; the NYGC
     // high-coverage GRCh38 release names them `AF_EAS`. Reading only the first
     // spelling built a GRCh38 database whose population columns were all empty
     // (#133), which looks exactly like a population with no data.
-    let pop_keys: Vec<(String, String, String)> = POPS
+    let keys = POPS
         .iter()
-        .map(|pop| (format!("{pop}_AF"), format!("AF_{pop}"), pop.to_lowercase()))
+        .map(|pop| Population {
+            phase3_key: format!("{pop}_AF"),
+            nygc_key: format!("AF_{pop}"),
+            alias: format!("{}Af", pop.to_lowercase()),
+        })
         .collect();
+    vcf::collect(reader, chrom_to_idx, OneKg(keys))
+}
 
-    for line in reader.lines() {
-        let line = line.context("Reading 1000G VCF")?;
-        if line.starts_with('#') {
-            continue;
+struct Population {
+    phase3_key: String,
+    nygc_key: String,
+    alias: String,
+}
+
+struct OneKg(Vec<Population>);
+
+impl VcfSource for OneKg {
+    type Record = AnnotationRecord;
+    const NAME: &'static str = "1000 Genomes";
+
+    fn read(&mut self, line: &VcfLine<'_>, out: &mut Records<AnnotationRecord>) -> Result<()> {
+        let info = Info::of(line.info);
+        let mut frequencies = vec![("allAf", info.values("AF"))];
+        for population in &self.0 {
+            let key = if info.get(&population.phase3_key).is_some() {
+                &population.phase3_key
+            } else {
+                &population.nygc_key
+            };
+            frequencies.push((&population.alias, info.values(key)));
         }
-
-        let fields: Vec<&str> = line.splitn(9, '\t').collect();
-        if fields.len() < 8 {
-            continue;
+        for (i, allele) in line.alleles() {
+            let parts: Vec<String> = frequencies
+                .iter()
+                .filter_map(|(alias, values)| {
+                    let af = values.get(i)?.parse::<f64>().ok()?;
+                    Some(format!("\"{alias}\":{af:.6e}"))
+                })
+                .collect();
+            if !parts.is_empty() {
+                out.push_json(line, allele, format!("{{{}}}", parts.join(",")));
+            }
         }
-
-        let chrom = normalize_chrom(fields[0]);
-        let chrom_idx = match chrom_to_idx.get(&chrom) {
-            Some(&i) => i,
-            None => continue,
-        };
-        let pos: u32 = match fields[1].parse() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let ref_allele = fields[3].to_string();
-        let alt_field = fields[4];
-        let info = fields[7];
-        let info_map = parse_info(info);
-
-        let alts: Vec<&str> = alt_field.split(',').collect();
-        let all_afs = split_vals(info_map.get("AF").map(|s| s.as_str()));
-
-        for (i, alt) in alts.iter().enumerate() {
-            if *alt == "." || *alt == "*" {
-                continue;
-            }
-
-            let mut parts = Vec::new();
-            if let Some(af) = all_afs.get(i).and_then(|s| s.parse::<f64>().ok()) {
-                parts.push(format!("\"allAf\":{:.6e}", af));
-            }
-            for (phase3_key, nygc_key, lower) in &pop_keys {
-                if let Some(val) = info_map.get(phase3_key).or_else(|| info_map.get(nygc_key)) {
-                    let vals = split_vals(Some(val.as_str()));
-                    if let Some(f) = vals.get(i).and_then(|s| s.parse::<f64>().ok()) {
-                        parts.push(format!("\"{}Af\":{:.6e}", lower, f));
-                    }
-                }
-            }
-            if parts.is_empty() {
-                continue;
-            }
-            records.push(AnnotationRecord {
-                chrom_idx,
-                position: pos,
-                ref_allele: ref_allele.clone(),
-                alt_allele: alt.to_string(),
-                json: format!("{{{}}}", parts.join(",")),
-            });
-        }
+        Ok(())
     }
-    records.sort_by(|a, b| {
-        a.chrom_idx
-            .cmp(&b.chrom_idx)
-            .then(a.position.cmp(&b.position))
-    });
-    Ok(records)
 }
 
-fn parse_info(info: &str) -> HashMap<String, String> {
-    let mut m = HashMap::new();
-    for p in info.split(';') {
-        if let Some((k, v)) = p.split_once('=') {
-            m.insert(k.into(), v.into());
-        }
-    }
-    m
-}
-fn split_vals(v: Option<&str>) -> Vec<String> {
-    v.map(|s| s.split(',').map(|x| x.to_string()).collect())
-        .unwrap_or_default()
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn nygc_grch38_population_frequencies_are_read() {
         let vcf =
-            "#h\nchr1\t10001\t.\tA\tG\t.\t.\tAF=0.15;AF_AFR=0.20;AF_EUR=0.10;AF_EUR_unrel=0.5\n";
+            "#h\nchr1\t10001\t.\tA\tG\t.\t.\tAF=0.15;AF_AFR=0.20;AF_EUR=0.10;AF_EUR_unrel=0.5;EAS_AF;AF_EAS=0.3\n";
         let mut m = HashMap::new();
         m.insert("chr1".to_string(), 0u16);
         let recs = parse_onekg_vcf(vcf.as_bytes(), &m).unwrap();
         assert!(recs[0].json.contains("\"afrAf\":2.0"), "{}", recs[0].json);
         assert!(recs[0].json.contains("\"eurAf\":1.0"), "{}", recs[0].json);
+        // The other spelling without a value has nothing to read.
+        assert!(recs[0].json.contains("\"easAf\":3.0"), "{}", recs[0].json);
     }
 
     #[test]

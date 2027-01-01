@@ -39,29 +39,26 @@ pub struct Osa2Record {
     pub json_blob: Option<String>,
 }
 
-/// Builds an .osa2 file from sorted records.
+/// Writes records that are all in memory, as the tests and the benchmarks have them, through the
+/// [`Osa2StreamWriter`] that writes every database of `sa-build`.
 pub struct Osa2Writer {
     metadata: Osa2Metadata,
     fields: Vec<Field>,
-    /// Categorical string tables: field_idx -> list of unique strings.
-    string_tables: Vec<Vec<String>>,
+    string_tables: Vec<(usize, Vec<String>)>,
 }
 
 impl Osa2Writer {
     pub fn new(metadata: Osa2Metadata, fields: Vec<Field>) -> Self {
-        let string_tables = fields.iter().map(|_| Vec::new()).collect();
         Self {
             metadata,
             fields,
-            string_tables,
+            string_tables: Vec::new(),
         }
     }
 
     /// Set the string table for a categorical field.
     pub fn set_string_table(&mut self, field_idx: usize, strings: Vec<String>) {
-        if field_idx < self.string_tables.len() {
-            self.string_tables[field_idx] = strings;
-        }
+        self.string_tables.push((field_idx, strings));
     }
 
     /// Write all records to a .osa2 ZIP file.
@@ -69,52 +66,18 @@ impl Osa2Writer {
     /// Records MUST be sorted by (chrom, position) so that all records for a
     /// given (chrom, chunk) are contiguous.
     pub fn write_all<W: Write + Seek>(&self, writer: W, records: &[Osa2Record]) -> Result<()> {
-        let mut zip = zip::ZipWriter::new(writer);
-        let options = default_options();
-
-        write_prelude(&mut zip, options, &self.metadata, &self.fields)?;
-        write_string_tables(&mut zip, options, &self.fields, &self.string_tables)?;
-
-        // Walk contiguous (chrom, chunk_id) runs. Because `records` is sorted,
-        // every record for a chunk is adjacent, so a single pass slices them
-        // without an intermediate index map.
-        let chunk_bits = self.metadata.chunk_bits;
-        let mut start = 0;
-        while start < records.len() {
-            let chrom = records[start].chrom.as_str();
-            let cid = records[start].position >> chunk_bits;
-            let mut end = start + 1;
-            while end < records.len()
-                && records[end].chrom == chrom
-                && (records[end].position >> chunk_bits) == cid
-            {
-                end += 1;
-            }
-            write_chunk_entries(
-                &mut zip,
-                options,
-                &records[start..end],
-                &self.fields,
-                chrom,
-                cid,
-                chunk_bits,
-                self.metadata.is_positional,
-            )?;
-            start = end;
+        let mut stream = Osa2StreamWriter::new(writer, &self.metadata, self.fields.clone())?;
+        for (field_idx, strings) in &self.string_tables {
+            stream.set_string_table(*field_idx, strings.clone());
         }
-
-        // `ZipWriter::finish` returns the inner writer without flushing it.
-        // When that writer is a `BufWriter`, dropping it flushes but *discards*
-        // any IO error (e.g. a disk that fills on the final write), which would
-        // leave a truncated archive reported as success. Flush explicitly so
-        // the error propagates and the caller's cleanup removes the partial file.
-        let mut inner = zip.finish()?;
-        inner.flush()?;
-        Ok(())
+        for record in records {
+            stream.push(record.clone())?;
+        }
+        stream.finish()
     }
 }
 
-/// Default ZIP entry options (Deflate compression) shared by both writers.
+/// Default ZIP entry options (Deflate compression).
 fn default_options() -> zip::write::SimpleFileOptions {
     zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)
 }
@@ -134,9 +97,8 @@ fn write_prelude<W: Write + Seek>(
     Ok(())
 }
 
-/// Write categorical string tables. The reader looks these up by name, so
-/// their position within the archive is irrelevant — the streaming writer
-/// emits them last, the buffered writer emits them up front.
+/// Write categorical string tables. The reader looks these up by name, so they
+/// can be the last entries of the archive, when every string is known.
 fn write_string_tables<W: Write + Seek>(
     zip: &mut zip::ZipWriter<W>,
     options: zip::write::SimpleFileOptions,
@@ -459,7 +421,7 @@ impl<W: Write + Seek> Osa2StreamWriter<W> {
         )?;
         // Flush the inner writer explicitly — `ZipWriter::finish` hands it back
         // unflushed, and a `BufWriter`'s Drop swallows flush errors, which would
-        // silently leave a truncated `.osa2` on a full disk. See `write_all`.
+        // silently leave a truncated `.osa2` on a full disk.
         let mut inner = self.zip.finish()?;
         inner.flush()?;
         Ok(())

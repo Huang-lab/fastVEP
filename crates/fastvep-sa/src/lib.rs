@@ -28,6 +28,7 @@ pub mod reader;
 pub mod reader_v2;
 pub mod sources;
 pub mod var32;
+mod vcf;
 pub mod writer;
 pub mod writer_v2;
 pub mod zigzag;
