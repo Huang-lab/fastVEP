@@ -1,33 +1,31 @@
 //! What the supplementary-annotation lookup asks each database, and in what form.
 //!
-//! Every database of alleles (`.osa`, `.osa2`, the ClinVar indices) is keyed on the REF and ALT the
-//! VCF wrote, anchor base included, at the position the VCF gave. The parser trims an indel the way
-//! VEP does for the consequence step: an insertion `A>AT` at 100 becomes `->T` at 101. Asked with
-//! the trimmed form, a database has no record of an indel that it holds, which reads as "absent
-//! from gnomAD" and lets PM2 fire on a common variant: both web servers did so once. These tests
-//! hold what `supplementary_for_alleles` asks.
+//! Every database of alleles (`.osa`, `.osa2`, the ClinVar indices) is keyed on REF and ALT as a VCF
+//! writes them, anchor base included. The parser trims an indel the way VEP does for the consequence
+//! step: an insertion `A>AT` at 100 becomes `->T` at 101. Asked with the trimmed form, a database has
+//! no record of an indel that it holds, which reads as "absent from gnomAD" and lets PM2 fire on a
+//! common variant: both web servers did so once. Asked with the form of the record, it has none of an
+//! allele that a longer one beside it pads: `CTT>ATT` is the SNV C>A. These tests hold what
+//! `supplementary_for_alleles` asks.
 
 use anyhow::Result;
 use fastvep_annotate::{annotate_intergenic, sa_duplicate_answers, supplementary_for_alleles};
 use fastvep_cache::annotation::{AnnotationProvider, AnnotationValue, SaMetadata};
+use fastvep_cache::providers::SequenceProvider;
 use fastvep_io::variant::VariationFeature;
 use fastvep_io::vcf::VcfParser;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A database that holds the records it was given, keyed as the real ones are, and remembers every
 /// question it was asked.
 struct Keyed {
     metadata: SaMetadata,
-    holds: Vec<(&'static str, u64, &'static str, &'static str)>,
+    holds: Vec<(String, u64, String, String)>,
     asked: Mutex<Vec<(u64, String, String)>>,
 }
 
 impl Keyed {
-    fn new(
-        json_key: &str,
-        match_by_allele: bool,
-        holds: Vec<(&'static str, u64, &'static str, &'static str)>,
-    ) -> Self {
+    fn new(json_key: &str, match_by_allele: bool, holds: Vec<(&str, u64, &str, &str)>) -> Self {
         Self {
             metadata: SaMetadata {
                 name: json_key.into(),
@@ -39,7 +37,10 @@ impl Keyed {
                 is_array: false,
                 is_positional: !match_by_allele,
             },
-            holds,
+            holds: holds
+                .into_iter()
+                .map(|(c, p, r, a)| (c.into(), p, r.into(), a.into()))
+                .collect(),
             asked: Mutex::new(Vec::new()),
         }
     }
@@ -138,6 +139,30 @@ fn a_substitution_is_asked_as_it_always_was() {
     assert_eq!(results["G"].len(), 1);
 }
 
+/// A database that a test asks about after the run.
+struct Shared(Arc<Keyed>);
+
+impl AnnotationProvider for Shared {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn json_key(&self) -> &str {
+        self.0.json_key()
+    }
+    fn metadata(&self) -> &SaMetadata {
+        self.0.metadata()
+    }
+    fn annotate_position(
+        &self,
+        c: &str,
+        p: u64,
+        r: &str,
+        a: &str,
+    ) -> Result<Option<AnnotationValue>> {
+        self.0.annotate_position(c, p, r, a)
+    }
+}
+
 /// A site with a substitution and an insertion is not minimised by the parser as a single-ALT record
 /// is, and each of its alleles is asked as the VCF wrote it.
 #[test]
@@ -159,28 +184,7 @@ fn each_allele_of_a_multiallelic_site_is_looked_up_as_the_vcf_wrote_it() {
 #[test]
 fn a_source_not_keyed_by_allele_is_asked_by_position_alone() {
     let vf = variant("1", 100, "A", "AT");
-    let phylop = std::sync::Arc::new(Keyed::new("phylop", false, vec![("1", 101, "", "")]));
-    struct Shared(std::sync::Arc<Keyed>);
-    impl AnnotationProvider for Shared {
-        fn name(&self) -> &str {
-            self.0.name()
-        }
-        fn json_key(&self) -> &str {
-            self.0.json_key()
-        }
-        fn metadata(&self) -> &SaMetadata {
-            self.0.metadata()
-        }
-        fn annotate_position(
-            &self,
-            c: &str,
-            p: u64,
-            r: &str,
-            a: &str,
-        ) -> Result<Option<AnnotationValue>> {
-            self.0.annotate_position(c, p, r, a)
-        }
-    }
+    let phylop = Arc::new(Keyed::new("phylop", false, vec![("1", 101, "", "")]));
     let results = ask(&vf, vec![Box::new(Shared(phylop.clone()))]);
     assert_eq!(results["T"].len(), 1, "{results:?}");
     let asked = phylop.asked.lock().unwrap();
@@ -201,4 +205,124 @@ fn a_source_answered_twice_is_recorded_at_the_position_it_was_asked_at() {
         .find(|l| l.contains("`twice_for_the_test`"))
         .unwrap_or_else(|| panic!("the duplicate was not reported: {lines:?}"));
     assert!(line.contains("at 1:100)"), "{line}");
+}
+
+/// A source with several alleles in a record can have padded them as the VCF has, and is asked for
+/// them in that form before any other.
+#[test]
+fn a_database_that_pads_an_allele_as_the_vcf_does_is_found() {
+    let vf = variant("1", 100, "CTT", "C,CT");
+    let dbsnp = Arc::new(Keyed::new("dbsnp", true, vec![("1", 100, "CTT", "CT")]));
+    let results = ask(&vf, vec![Box::new(Shared(dbsnp.clone()))]);
+    assert_eq!(results["T"].len(), 1, "{results:?}");
+    assert_eq!(results["-"].len(), 0, "{results:?}");
+    let asked = dbsnp.asked.lock().unwrap();
+    assert_eq!(
+        *asked,
+        [
+            // minimal as it is written
+            (100, "CTT".into(), "C".into()),
+            (100, "CTT".into(), "CT".into()),
+        ]
+    );
+}
+
+/// The reference of the test below: runs of a base and repeats of two and three, which are where an
+/// indel can be written in several places.
+const REFERENCE: &str = "GATTTTTACACACAGCAGCAGCTTAGGGGCATCATCATCGTATATACCCCAGTCGGAAAAATGC";
+
+struct Reference;
+
+impl SequenceProvider for Reference {
+    fn fetch_sequence(&self, _: &str, start: u64, end: u64) -> Result<Vec<u8>> {
+        let bases = REFERENCE.get(start as usize - 1..end as usize);
+        bases
+            .map(|bases| bases.as_bytes().to_vec())
+            .ok_or_else(|| anyhow::anyhow!("not on the contig"))
+    }
+}
+
+/// An allele has the same answers whatever else is in its record: those that it has in a record of its
+/// own, with no more bases than it takes and at the leftmost of its places.
+///
+/// Every two of the changes of up to five bases that `changes_at` makes at a place of the reference are
+/// written as one record, whose REF spans both and whose ALTs are padded to it.
+#[test]
+fn an_allele_is_answered_as_it_is_in_a_record_of_its_own() {
+    // (REF, ALT) from `pos` on, as a caller writes the change by itself
+    let changes_at = |pos: usize| -> Vec<(String, String)> {
+        let here = |length: usize| REFERENCE[pos - 1..pos - 1 + length].to_string();
+        let mut changes = Vec::new();
+        for base in ["A", "C", "G", "T"] {
+            changes.push((here(1), base.to_string()));
+            for next in ["A", "C", "G", "T"] {
+                changes.push((here(2), format!("{base}{next}")));
+                changes.push((here(1), format!("{}{base}{next}", here(1))));
+            }
+            changes.push((here(1), format!("{}{base}", here(1))));
+        }
+        changes.extend((2..=6).map(|length| (here(length), here(1))));
+        changes.retain(|(reference, alternate)| reference != alternate);
+        changes
+    };
+    // what a VCF of one change to a record has for it
+    let alone = |pos: usize, reference: &str, alternate: &str| {
+        let n = fastvep_cache::normalize::normalize_variant(
+            Some(&Reference),
+            "1",
+            pos as u64,
+            reference,
+            alternate,
+        );
+        (n.pos, n.ref_allele, n.alt_allele)
+    };
+    // the answers for each ALT of a record: whether the database of alleles has it, and the base that
+    // the database of positions was asked for
+    let answers = |pos: usize, reference: &str, alts: &str, holds: &[(u64, String, String)]| {
+        let vf = variant("1", pos as u64, reference, alts);
+        let holds = holds
+            .iter()
+            .map(|(p, r, a)| ("1", *p, r.as_str(), a.as_str()))
+            .collect();
+        let positions = Arc::new(Keyed::new("phylop", false, vec![]));
+        let providers: Vec<Box<dyn AnnotationProvider>> = vec![
+            Box::new(Keyed::new("clinvar", true, holds)),
+            Box::new(Shared(positions.clone())),
+        ];
+        let by_allele = supplementary_for_alleles(&vf, &providers, Some(&Reference)).by_allele;
+        let found = |allele: usize| by_allele[&vf.alt_alleles[allele].to_string()].len();
+        let asked = positions.asked.lock().unwrap();
+        (0..vf.alt_alleles.len())
+            .map(|allele| (found(allele), asked[allele].0))
+            .collect::<Vec<_>>()
+    };
+
+    let mut padded = 0;
+    for pos in 3..REFERENCE.len() - 8 {
+        let changes = changes_at(pos);
+        for (i, one) in changes.iter().enumerate() {
+            for other in &changes[i + 1..] {
+                let longest = one.0.len().max(other.0.len());
+                let reference = &REFERENCE[pos - 1..pos - 1 + longest];
+                let pad = |(r, a): &(String, String)| format!("{a}{}", &reference[r.len()..]);
+                let (first, second) = (pad(one), pad(other));
+                if first == second {
+                    continue; // one change, written in two ways
+                }
+                let own = [alone(pos, &one.0, &one.1), alone(pos, &other.0, &other.1)];
+                let together = answers(pos, reference, &format!("{first},{second}"), &own);
+                let apart: Vec<_> = own
+                    .iter()
+                    .flat_map(|(p, r, a)| answers(*p as usize, r, a, &own))
+                    .collect();
+                assert_eq!(
+                    together, apart,
+                    "{pos} {reference}>{first},{second}, which are {own:?}"
+                );
+                assert_eq!((apart[0].0, apart[1].0), (1, 1), "{own:?}");
+                padded += usize::from(first.len() != one.1.len() || second.len() != other.1.len());
+            }
+        }
+    }
+    assert!(padded > 10_000, "{padded} records had a padded allele");
 }

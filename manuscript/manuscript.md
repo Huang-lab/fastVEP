@@ -275,10 +275,10 @@ fastVEP implements a filter engine compatible with Ensembl VEP's filter_vep tool
 The engine consists of three components: (1) a tokenizer that handles field names, comparison operators (is, !=, <, >, <=, >=, in, match), logical operators (and, or, not), and parenthesized grouping; (2) a recursive-descent parser producing a typed AST; and (3) an evaluator that resolves field values from annotation output and applies the filter logic.
 String comparisons are case-insensitive, numeric comparisons parse field values to f64, and the `in` operator supports ampersand-separated VEP consequence fields.
 
-### 2.12 Multi-Sample Parsing and Mitochondrial Variants
+### 2.12 Trio Genotypes and Mitochondrial Variants
 
-fastVEP parses VCF FORMAT and sample columns to extract per-sample genotype (GT), depth (DP), genotype quality (GQ), and allele depth (AD) information.
-Genotypes are classified as het, hom_ref, hom_alt, or missing, enabling trio-based filtering (e.g., de novo variant detection).
+For a run that names a proband and its parents among the samples of the VCF, fastVEP reads the genotype (GT), read depth (DP) and genotype quality (GQ) of each from the FORMAT and sample columns.
+The genotype is read for the allele that is assessed, and the ACMG-AMP criteria that depend on a family use it: PS2 and PM6 (de novo), and PM3 and BP2 (in trans or in cis with another variant of the gene).
 
 fastVEP does not annotate regulatory features in this release: `--regulatory` is refused, and the motif columns of the CSQ field are empty.
 Mitochondrial variants are handled with circular coordinate wrapping and the vertebrate mitochondrial codon table (NCBI translation table 2), which differs from the standard table at AGA/AGG (Stop instead of Arg), ATA (Met instead of Ile), and TGA (Trp instead of Stop).

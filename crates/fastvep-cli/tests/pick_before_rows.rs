@@ -768,13 +768,7 @@ fn rows_of(variants: &[Value]) -> BTreeMap<Key, Vec<Vec<Value>>> {
 fn the_library_keeps_the_rows_the_cli_keeps() {
     let (mut kept, mut with_clinvar) = (0usize, 0usize);
     for seed in 0..16 {
-        let mut w = world(seed);
-        w.vcf = w
-            .vcf
-            .lines()
-            .filter(|line| !line.contains("<DEL>"))
-            .map(|line| format!("{line}\n"))
-            .collect();
+        let w = world(seed);
         // with ClinVar, which is attached to the rows that are kept
         let files = files_with_clinvar(&w);
         for option in ["--pick", "--pick-allele", "--pick-allele-gene"] {

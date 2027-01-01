@@ -22,13 +22,12 @@ mod test_support;
 pub mod types;
 
 pub use config::{AcmgConfig, TrioConfig};
-pub use criteria::pathogenic_moderate::companion_rarity_in_result;
 pub use disease::{ClingenTag, DiseaseEntry, DisorderContext, Inheritance, ModeOfInheritance};
 pub use functional::{FunctionalCriterion, FunctionalEvidence, FunctionalEvidenceIndex};
 pub use sa_extract::{
-    clinvar_partner_class, extract_classification_input, is_pure_insertion, reads_exon_edge,
-    reads_hgvs_placement, same_splice_position_pathogenic, AnnotatedAllele, ClassificationInput,
-    CompanionVariant, GenotypeInfo,
+    extract_classification_input, gnomad_record, reads_exon_edge, reads_hgvs_placement,
+    same_splice_position_pathogenic, AnnotatedAllele, ClassificationInput, ClinvarData,
+    CompanionVariant, CompanionVariants, GenotypeInfo, GnomadData, Phase, PhaseEvidence,
 };
 pub use sources::{LoadedSources, Source, SourceInfo, SourceScope, REFERENCE_STACK};
 pub use types::{
@@ -124,7 +123,7 @@ fn classify_each_disorder(
 mod tests {
     use super::*;
     use crate::sa_extract::*;
-    use crate::test_support::minimal_input;
+    use crate::test_support::{companion, companions, genotype, minimal_input};
     use fastvep_core::{Consequence, Impact};
 
     /// Helper to build a ClassificationInput with common defaults.
@@ -573,7 +572,6 @@ mod tests {
     /// bars, is PM3's observation for the recessive disease and not for the gene read as both.
     #[test]
     fn test_pm3_frequency_takes_the_recessive_bar_in_the_recessive_context_only() {
-        use crate::sa_extract::GenotypeInfo;
         let mut input = dual_inheritance_input(GnomadData {
             all_ac: Some(70),
             all_af: Some(5e-5),
@@ -581,16 +579,7 @@ mod tests {
             all_hc: Some(0),
             ..Default::default()
         });
-        input.proband_genotype = Some(GenotypeInfo {
-            is_het: false,
-            is_hom_alt: true,
-            is_hom_ref: false,
-            is_missing: false,
-            is_phased: false,
-            depth: Some(30),
-            quality: Some(50),
-            alt_allele_index: Some(1),
-        });
+        input.proband_genotype = Some(genotype(2, 0));
         let result = classify(&input, &AcmgConfig::default());
         assert!(!met(&result, "PM2"), "the headline stays on the strict bar");
         assert!(
@@ -625,29 +614,12 @@ mod tests {
     /// takes the criterion that is its own.
     #[test]
     fn test_one_companion_in_trans_is_pm3_or_bp2_and_not_both_in_a_gene_with_both_modes() {
-        use crate::sa_extract::{CompanionVariant, GenotypeInfo};
         let mut input = dual_inheritance_input(GnomadData {
             all_af: Some(0.00001),
             ..Default::default()
         });
-        input.proband_genotype = Some(GenotypeInfo {
-            is_het: true,
-            is_hom_alt: false,
-            is_hom_ref: false,
-            is_missing: false,
-            is_phased: true,
-            depth: Some(30),
-            quality: Some(50),
-            alt_allele_index: Some(1),
-        });
-        input.companion_variants = vec![CompanionVariant {
-            is_clinvar_pathogenic: true,
-            is_clinvar_likely_pathogenic: false,
-            is_in_trans: Some(true),
-            proband_het: true,
-            hgvsc: None,
-            meets_pm2: Some(true),
-        }];
+        input.proband_genotype = Some(genotype(1, 1));
+        input.companion_variants = companions(vec![companion("Pathogenic", Some(true))]);
         let result = classify(&input, &AcmgConfig::default());
         assert!(met(&result, "PM3"), "the gene has a recessive disease");
         assert!(

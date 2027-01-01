@@ -73,7 +73,7 @@ fn gnomad_repeat_indel_matches_after_normalization() {
 
     // Normalize the raw query to gnomAD's minimal/left-aligned representation,
     // then query again — now it matches and we recover the real AF.
-    let n = normalize_variant(&StrRef, "chr2", 5, "CTAAC", "C");
+    let n = normalize_variant(Some(&StrRef), "chr2", 5, "CTAAC", "C");
     assert_eq!(
         (n.pos, n.ref_allele.as_str(), n.alt_allele.as_str()),
         (1, "GTAAC", "G")

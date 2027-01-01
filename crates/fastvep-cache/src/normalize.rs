@@ -4,14 +4,15 @@
 //! VCF convention used by the source: left-aligned and parsimonious (shared
 //! prefix/suffix bases trimmed down to a single anchor). The SA lookup matches
 //! by exact `(position, ref, alt)` string equality, so a query allele that is
-//! anchored differently — common for indels, and especially for indels inside
-//! tandem repeats where the same event can be written at several positions —
-//! silently fails to match even though the variant is present.
+//! written differently silently fails to match even though the variant is
+//! present. An indel inside a tandem repeat can be written at several positions,
+//! and any allele of a record with several is padded to the longest of them: an
+//! SNV beside a deletion is `CTT>ATT`.
 //!
 //! [`normalize_variant`] rewrites a query `(pos, ref, alt)` into the same
 //! minimal/left-aligned representation gnomAD uses, using the reference to
 //! left-shift indels to their leftmost position. It is a strict no-op for SNVs
-//! and degrades gracefully (returning the input after only the
+//! of one base and degrades gracefully (returning the input after only the
 //! reference-free trims) whenever the reference is unavailable, a fetch fails,
 //! or the variant reaches a contig boundary. It never panics.
 
@@ -37,12 +38,11 @@ fn is_acgtn(b: u8) -> bool {
 /// through to `seq` unchanged. The caller splits multi-allelic sites and calls
 /// this once per ALT.
 ///
-/// Returns the input unchanged (after only unconditionally-safe trims) for any
-/// case where reference-based normalization cannot proceed safely: SNVs / equal
-/// length ref&alt, empty / symbolic / non-ACGTN alleles, reference fetch
-/// failures, and contig-start boundaries. Never panics.
+/// Returns the input after only the trims where there is no reference to shift
+/// an indel by (`seq` is `None`, a fetch fails, or the contig starts), and
+/// unchanged where the alleles are empty, symbolic or not ACGTN. Never panics.
 pub fn normalize_variant(
-    seq: &dyn SequenceProvider,
+    seq: Option<&dyn SequenceProvider>,
     chrom: &str,
     pos: u64,
     ref_allele: &str,
@@ -62,11 +62,6 @@ pub fn normalize_variant(
     if alt_allele.starts_with('<') || alt_allele.contains(',') {
         return as_is();
     }
-    // SNV / MNV (equal length): no indel to left-shift; exact match already works.
-    if ref_allele.len() == alt_allele.len() {
-        return as_is();
-    }
-
     let mut r: Vec<u8> = ref_allele.to_ascii_uppercase().into_bytes();
     let mut a: Vec<u8> = alt_allele.to_ascii_uppercase().into_bytes();
     // Refuse to roll over ambiguous / non-nucleotide bases (e.g. '*', IUPAC).
@@ -85,10 +80,12 @@ pub fn normalize_variant(
 
     // ── Step 2: left-shift while the variant is a pure indel anchored on a
     // shared base. Roll one base at a time using the reference. ──
-    loop {
+    while let Some(seq) = seq {
         // Shiftable only when one side is reduced to the single anchor base and
-        // both share that leading base (canonical anchored indel).
-        let shiftable = (r.len() == 1 || a.len() == 1) && r.first() == a.first();
+        // both share that leading base (canonical anchored indel). As many bases
+        // for as many is no indel.
+        let shiftable =
+            r.len() != a.len() && (r.len() == 1 || a.len() == 1) && r.first() == a.first();
         if !shiftable || p <= 1 {
             break;
         }
@@ -175,7 +172,7 @@ mod tests {
             chrom: "chr1",
             seq: "ACGTACGT",
         };
-        let n = normalize_variant(&r, "chr1", 3, "G", "T");
+        let n = normalize_variant(Some(&r), "chr1", 3, "G", "T");
         assert_eq!(
             n,
             NormalizedVariant {
@@ -192,10 +189,44 @@ mod tests {
             chrom: "chr1",
             seq: "ACGTACGT",
         };
-        let n = normalize_variant(&r, "chr1", 2, "CG", "TT");
+        let n = normalize_variant(Some(&r), "chr1", 2, "CG", "TT");
         assert_eq!(n.pos, 2);
         assert_eq!(n.ref_allele, "CG");
         assert_eq!(n.alt_allele, "TT");
+    }
+
+    /// An allele of a record with several is padded to the longest of them.
+    #[test]
+    fn padded_substitution_is_trimmed_at_both_ends() {
+        let r = StrRef {
+            chrom: "chr1",
+            seq: "ACCTTACGT",
+        };
+        for (pos, reference, alternate, expected) in [
+            (3, "CTT", "ATT", (3, "C", "A")),
+            (3, "CTT", "CTG", (5, "T", "G")),
+            (2, "CCT", "CAT", (3, "C", "A")),
+            (2, "CCTT", "CAGT", (3, "CT", "AG")),
+        ] {
+            for seq in [Some(&r as &dyn SequenceProvider), None] {
+                let n = normalize_variant(seq, "chr1", pos, reference, alternate);
+                assert_eq!(
+                    (n.pos, n.ref_allele.as_str(), n.alt_allele.as_str()),
+                    expected,
+                    "{pos} {reference}>{alternate}"
+                );
+            }
+        }
+    }
+
+    /// Without a reference an indel stays where it is and is trimmed all the same.
+    #[test]
+    fn no_reference_is_the_trims_alone() {
+        let n = normalize_variant(None, "chr2", 5, "CTAACTAAC", "CTAAC");
+        assert_eq!(
+            (n.pos, n.ref_allele.as_str(), n.alt_allele.as_str()),
+            (5, "CTAAC", "C")
+        );
     }
 
     #[test]
@@ -206,7 +237,7 @@ mod tests {
             chrom: "chr1",
             seq: "NNNNNNNNNCATGGG",
         };
-        let n = normalize_variant(&r, "chr1", 10, "CAT", "CT");
+        let n = normalize_variant(Some(&r), "chr1", 10, "CAT", "CT");
         // Suffix-trim T → (CA, C) at pos 10. Anchor 'C' shared; left base is
         // 'N' (pos 9) which is ACGTN but rolling would just walk through Ns;
         // the deletion of 'A' is already at its leftmost real position.
@@ -225,7 +256,7 @@ mod tests {
         // A right-anchored 4-base (TAAC) contraction written at pos 6:
         // ref=CTAAC alt=C (delete one TAAC copy). Should left-align to pos 1
         // (anchor G) → ref=GTAAC, alt=G.
-        let n = normalize_variant(&r, "chr2", 5, "CTAAC", "C");
+        let n = normalize_variant(Some(&r), "chr2", 5, "CTAAC", "C");
         assert_eq!(
             n.pos, 1,
             "deletion should left-align to the leftmost repeat copy"
@@ -243,7 +274,7 @@ mod tests {
             seq: "CAAAAG",
         };
         // Insertion written at pos 4: ref=A alt=AA → left-align to pos1 C anchor.
-        let n = normalize_variant(&r, "chr3", 4, "A", "AA");
+        let n = normalize_variant(Some(&r), "chr3", 4, "A", "AA");
         assert_eq!(n.pos, 1);
         assert_eq!(n.ref_allele, "C");
         assert_eq!(n.alt_allele, "CA");
@@ -256,7 +287,7 @@ mod tests {
             chrom: "chr1",
             seq: "ATTTTG",
         };
-        let n = normalize_variant(&r, "chr1", 1, "AT", "A");
+        let n = normalize_variant(Some(&r), "chr1", 1, "AT", "A");
         assert_eq!(n.pos, 1);
         assert!(!n.ref_allele.is_empty() && !n.alt_allele.is_empty());
     }
@@ -264,7 +295,7 @@ mod tests {
     #[test]
     fn fetch_error_is_graceful() {
         // No usable reference → return the suffix/prefix-trimmed form, no panic.
-        let n = normalize_variant(&FailRef, "chrX", 100, "CAT", "CT");
+        let n = normalize_variant(Some(&FailRef), "chrX", 100, "CAT", "CT");
         assert!(!n.ref_allele.is_empty() && !n.alt_allele.is_empty());
         // Suffix-trim still applies (reference-free): CAT/CT → CA/C.
         assert_eq!(n.ref_allele, "CA");
@@ -277,7 +308,7 @@ mod tests {
             chrom: "chr1",
             seq: "ACGTACGT",
         };
-        let n = normalize_variant(&r, "chr1", 2, "C", "*");
+        let n = normalize_variant(Some(&r), "chr1", 2, "C", "*");
         assert_eq!(n.alt_allele, "*");
         assert_eq!(n.pos, 2);
     }
@@ -292,7 +323,7 @@ mod tests {
             seq: "ANNCATG",
         };
         // ref=CAT alt=CT at pos4 → suffix-trim to (CA,C); left base pos3='N' → stop.
-        let n = normalize_variant(&r, "chr1", 4, "CAT", "CT");
+        let n = normalize_variant(Some(&r), "chr1", 4, "CAT", "CT");
         assert_eq!(n.pos, 4);
         assert_eq!(n.ref_allele, "CA");
         assert_eq!(n.alt_allele, "C");
@@ -305,7 +336,7 @@ mod tests {
             chrom: "chr1",
             seq: "GGAGGG",
         };
-        let n = normalize_variant(&r, "chr1", 3, "A", "AT");
+        let n = normalize_variant(Some(&r), "chr1", 3, "A", "AT");
         assert_eq!(n.pos, 3);
         assert_eq!(n.ref_allele, "A");
         assert_eq!(n.alt_allele, "AT");

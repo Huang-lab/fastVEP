@@ -1,12 +1,12 @@
 //! `fastvep annotate`: the per-variant annotation pipeline.
 
 use super::cache_build::{load_one_gff3, parse_gff3_arg, Gff3Spec};
-use super::open_vcf_input_reader;
+use super::VcfInput;
 use anyhow::{Context, Result};
 use fastvep_annotate::pick::{parse_pick_order, PickFlags, DEFAULT_PICK_ORDER};
 use fastvep_annotate::{
     annotate_sa_only_scaffold, attach_supplementary, load_gene_providers_reporting,
-    load_sa_providers_reporting, Classifier, KnownVariants, VariantAnnotator,
+    load_sa_providers_reporting, Classifier, KnownVariants, Trio, VariantAnnotator,
 };
 use fastvep_cache::annotation::{AnnotationProvider, GeneAnnotationProvider};
 use fastvep_cache::fasta::ReferenceFasta;
@@ -655,6 +655,11 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
     }
     let config = config;
     let sa_only = config.sa_only;
+    if config.proband.is_none() && (config.mother.is_some() || config.father.is_some()) {
+        return Err(anyhow::anyhow!(
+            "--mother and --father name the parents of the sample that --proband names, and there is no --proband."
+        ));
+    }
     if sa_only {
         if config.sa_dir.is_none() {
             return Err(anyhow::anyhow!(
@@ -705,6 +710,10 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
              chromosome (the indexed cache VEP's own `--cache --offline` runs from).",
             config.columns.known.requested().join(", ")
         ));
+    }
+
+    if config.proband.is_some() && !config.acmg && !sa_only {
+        eprintln!("warning: --proband is read by --acmg, which is not set; ignoring it");
     }
 
     // JSON has no place for them: VEP's own JSON carries the known variants in a
@@ -970,15 +979,8 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
         } else {
             fastvep_classification::AcmgConfig::default()
         };
-        // Wire trio config from CLI flags
-        if let Some(ref proband) = config.proband {
-            cfg.trio = Some(fastvep_classification::TrioConfig {
-                proband: proband.clone(),
-                mother: config.mother.clone(),
-                father: config.father.clone(),
-                min_depth: cfg.trio.as_ref().map_or(10, |t| t.min_depth),
-                min_gq: cfg.trio.as_ref().map_or(20, |t| t.min_gq),
-            });
+        if let Some(proband) = config.proband.clone() {
+            cfg.name_trio(proband, config.mother.clone(), config.father.clone());
         }
         Some(cfg)
     } else {
@@ -1055,24 +1057,25 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
     let predictor = ConsequencePredictor::new(config.distance, config.distance);
 
     // Open input VCF (supports plain text or gzipped VCF)
-    let input_reader = open_vcf_input_reader(&config.input)?;
+    let trio_names = acmg_config.as_ref().and_then(|acmg| acmg.trio.as_ref());
+    let input = match trio_names {
+        Some(_) => VcfInput::that_can_be_read_again(&config.input)?,
+        None => VcfInput::Path(config.input.clone()),
+    };
     // A record that cannot be read is skipped with a message, as Ensembl VEP does, and counted at
     // the end: one malformed line of a whole-genome VCF is not a reason to lose the run.
-    let mut vcf_parser =
-        VcfParser::new(input_reader)?
-            .lenient()
-            .with_options(fastvep_io::vcf::ParseOptions {
-                max_sv_size: config.compat.max_sv_size(),
-                insertion_as_point: config.compat.sv_insertion_as_point,
-            });
-
-    // Extract sample names from VCF #CHROM header
-    let sample_names: Vec<String> = vcf_parser
-        .header_lines()
-        .last()
-        .filter(|l| l.starts_with("#CHROM"))
-        .map(|l| l.split('\t').skip(9).map(|s| s.to_string()).collect())
-        .unwrap_or_default();
+    let open_vcf = || -> Result<_> {
+        let options = fastvep_io::vcf::ParseOptions {
+            max_sv_size: config.compat.max_sv_size(),
+            insertion_as_point: config.compat.sv_insertion_as_point,
+        };
+        let parser = VcfParser::new(input.open()?)?;
+        Ok(parser.lenient().with_options(options))
+    };
+    let mut vcf_parser = open_vcf()?;
+    let mut trio = trio_names
+        .map(|names| Trio::new(names, &vcf_parser.sample_names()))
+        .transpose()?;
 
     // Open output
     let output_writer: Box<dyn io::Write + Send> = if config.output == "-" {
@@ -1301,7 +1304,7 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
         functional_evidence: functional_index.as_ref(),
         sources,
         coverage: &coverage,
-        sample_names: &sample_names,
+        trio: None,
     });
     let annotator = VariantAnnotator {
         transcripts: &transcript_provider,
@@ -1321,6 +1324,20 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
         total_length: config.compat.total_length,
         source: None,
     };
+    // PM3 and BP2 ask what else the proband has in the gene, which can be anywhere in the file. So a
+    // trio's is read for that first, and then from its top again for the variants.
+    if let Some(trio) = &mut trio {
+        let mut vcf = vcf_parser.quiet();
+        let records = std::iter::from_fn(|| vcf.next_variant().transpose());
+        trio.find_companions(&annotator, records)?;
+        if let Some(found) = trio.companions_found() {
+            eprintln!(
+                "The proband has {found} variant(s) beside another allele that ClinVar calls pathogenic or likely pathogenic: PM3 and BP2 assess the others of their genes against them"
+            );
+        }
+        vcf_parser = open_vcf()?;
+    }
+    let annotator = annotator.for_trio(trio.as_ref());
     let annotate = |vf: &mut VariationFeature, known: &KnownVariants| {
         if sa_only {
             // no transcript and no consequence: a row for each allele, for the databases to fill
@@ -1412,29 +1429,11 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
 
         // Phase 2: Annotate the batch (transcript lookup + consequence prediction + HGVS) and
         // render it into the bytes it writes, in one pass on every thread (see `render_batch`).
-        //
-        // A step that has to see every record annotated before any is rendered cannot share that
-        // pass, and that is the compound-het enrichment of a trio: its batch is annotated first, in
-        // a pass of its own, and `render_batch` then only renders.
-        let trio = classifier.filter(|c| c.config.trio.is_some());
-        if let Some(classifier) = trio {
-            batch
-                .par_iter_mut()
-                .for_each(|(vf, known)| annotate(vf, known));
-
-            // Phase 2.5: Compound-het enrichment pass (sequential, after parallel annotation)
-            let mut vfs: Vec<&mut VariationFeature> = batch.iter_mut().map(|(vf, _)| vf).collect();
-            classifier.enrich_compound_het(&mut vfs);
-        }
         let records = batch.len() as u64;
         let pieces = render_batch(
             batch,
             json,
-            |(vf, known)| {
-                if trio.is_none() {
-                    annotate(vf, known);
-                }
-            },
+            |(vf, known)| annotate(vf, known),
             |(vf, _), text| render_record(vf, text),
         );
 
@@ -1500,11 +1499,9 @@ pub fn run_annotate(mut config: AnnotateConfig) -> Result<()> {
 /// only less waiting, which looks like the cache: the record is rendered while what annotating it
 /// touched is still in it.
 ///
-/// `annotate` is for the caller that has not annotated the batch yet; a caller that has (a trio,
-/// whose compound-het enrichment has to see the whole batch annotated first) passes one that does
-/// nothing. Each piece is the text of a run of consecutive records, so the pieces in order are the
-/// file the records would have made written one by one. A record that fails to render fails its
-/// piece, which the writer reports in order, and the records after it are still annotated.
+/// Each piece is the text of a run of consecutive records, so the pieces in order are the file the
+/// records would have made written one by one. A record that fails to render fails its piece, which
+/// the writer reports in order, and the records after it are still annotated.
 fn render_batch<T, A, R>(batch: Vec<T>, json: bool, annotate: A, render: R) -> Vec<Result<Vec<u8>>>
 where
     T: Send,

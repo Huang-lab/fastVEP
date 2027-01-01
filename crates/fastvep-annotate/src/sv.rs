@@ -145,7 +145,6 @@ pub fn annotate_sv_intergenic(vf: &mut VariationFeature) {
                 sv_allele: AlleleNo::of(number),
                 consequences: vec![Consequence::IntergenicVariant],
                 impact: Impact::Modifier,
-                splice: Default::default(),
                 location: TranscriptLocation::default(),
                 protein_position: None,
                 amino_acids: None,

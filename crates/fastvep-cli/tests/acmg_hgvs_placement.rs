@@ -78,43 +78,21 @@ fn write(path: &Path, contents: &str) {
 
 /// Annotate `records` (`POS REF ALT` rows) and return the parsed JSON array.
 fn annotate(records: &[(u64, String, String)]) -> Vec<Value> {
-    annotate_over(
-        GFF3,
-        ACMG_CONFIG,
-        PickFlags::default(),
-        None,
-        &vcf_text(records, None),
-    )
+    annotate_over(GFF3, ACMG_CONFIG, PickFlags::default(), &vcf_text(records))
 }
 
-/// The VCF the fixture's tests send. With `proband_gt` the records carry a FORMAT
-/// column and one sample, `P`, holding that genotype.
-fn vcf_text(records: &[(u64, String, String)], proband_gt: Option<&str>) -> String {
+/// A VCF of `records`, with no samples.
+fn vcf_text(records: &[(u64, String, String)]) -> String {
     let mut vcf =
-        String::from("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO");
-    if proband_gt.is_some() {
-        vcf.push_str("\tFORMAT\tP");
-    }
-    vcf.push('\n');
+        String::from("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
     for (pos, r, a) in records {
-        vcf.push_str(&format!("1\t{pos}\t.\t{r}\t{a}\t.\tPASS\t."));
-        if let Some(gt) = proband_gt {
-            vcf.push_str(&format!("\tGT:DP:GQ\t{gt}:30:99"));
-        }
-        vcf.push('\n');
+        vcf.push_str(&format!("1\t{pos}\t.\t{r}\t{a}\t.\tPASS\t.\n"));
     }
     vcf
 }
 
-/// Annotate a VCF over `gff3` with the ACMG config `acmg_toml`, the pick `pick`
-/// and, when given, `proband` as the trio's proband.
-fn annotate_over(
-    gff3_text: &str,
-    acmg_toml: &str,
-    pick: PickFlags,
-    proband: Option<&str>,
-    vcf: &str,
-) -> Vec<Value> {
+/// Annotate a VCF over `gff3` with the ACMG config `acmg_toml` and the pick `pick`.
+fn annotate_over(gff3_text: &str, acmg_toml: &str, pick: PickFlags, vcf: &str) -> Vec<Value> {
     let tmp = tempfile::tempdir().unwrap();
     let gff3 = tmp.path().join("test.gff3");
     let fasta = tmp.path().join("test.fa");
@@ -143,7 +121,7 @@ fn annotate_over(
         acmg_config: Some(config.to_string_lossy().into()),
         pick_order: None,
         functional_evidence: None,
-        proband: proband.map(str::to_string),
+        proband: None,
         mother: None,
         father: None,
         gene_list: None,
@@ -509,8 +487,8 @@ fn cli_pick_keeping_the_second_model_places_the_change_against_that_model() {
         pick: true,
         ..Default::default()
     };
-    let vcf = vcf_text(&[repeat_insertion()], None);
-    let out = annotate_over(&two_model_gff3("B"), ACMG_CONFIG, pick, None, &vcf);
+    let vcf = vcf_text(&[repeat_insertion()]);
+    let out = annotate_over(&two_model_gff3("B"), ACMG_CONFIG, pick, &vcf);
     let rows = out[0]["transcript_consequences"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "--pick keeps one row: {}", out[0]);
     let kept = model(&out[0], "B");
@@ -536,8 +514,8 @@ fn cli_pick_keeping_the_first_model_places_the_change_against_that_model() {
         pick: true,
         ..Default::default()
     };
-    let vcf = vcf_text(&[repeat_insertion()], None);
-    let out = annotate_over(&two_model_gff3("A"), ACMG_CONFIG, pick, None, &vcf);
+    let vcf = vcf_text(&[repeat_insertion()]);
+    let out = annotate_over(&two_model_gff3("A"), ACMG_CONFIG, pick, &vcf);
     let rows = out[0]["transcript_consequences"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "--pick keeps one row: {}", out[0]);
     let pvs1 = criterion_of(model(&out[0], "A"), "PVS1");
@@ -556,8 +534,8 @@ fn cli_flag_pick_places_each_row_against_its_own_model() {
         flag_pick: true,
         ..Default::default()
     };
-    let vcf = vcf_text(&[repeat_insertion()], None);
-    let out = annotate_over(&two_model_gff3("B"), ACMG_CONFIG, pick, None, &vcf);
+    let vcf = vcf_text(&[repeat_insertion()]);
+    let out = annotate_over(&two_model_gff3("B"), ACMG_CONFIG, pick, &vcf);
     let rows = out[0]["transcript_consequences"].as_array().unwrap();
     assert_eq!(rows.len(), 2, "--flag-pick keeps both rows: {}", out[0]);
 
@@ -603,91 +581,4 @@ fn cli_pvs1_still_fires_for_a_deletion_that_removes_a_whole_exon() {
         "PVS1 stood down for a deletion that spans an exon: {pvs1}"
     );
     assert!(met(v, "PVS1"), "{pvs1}");
-}
-
-/// The compound-heterozygote pass classifies a variant a second time once its
-/// companions are known, from the splice context stored on the allele, in a loop
-/// of the CLI's own. A pass that rebuilt the input without it would hand the
-/// placed variant back its PVS1, so this runs two heterozygous variants of one
-/// gene and checks both that the second pass happened and that the placement
-/// survived it.
-#[test]
-fn cli_compound_het_second_pass_keeps_the_placement() {
-    let seq = reference();
-    // Exon 2 holds the second variant, a missense at its fifth codon.
-    let missense = (170u64, seq[169..170].to_string(), "A".to_string());
-    let vcf = vcf_text(&[repeat_insertion(), missense], Some("0/1"));
-    let out = annotate_over(GFF3, ACMG_CONFIG, PickFlags::default(), Some("P"), &vcf);
-
-    let dup = &out[0];
-    let bp2 = criterion(dup, "BP2");
-    assert!(
-        !bp2["summary"]
-            .as_str()
-            .unwrap()
-            .contains("No companion variants available"),
-        "the companion pass did not run for this variant: {bp2}"
-    );
-    let pvs1 = criterion(dup, "PVS1");
-    assert!(!met(dup, "PVS1"), "{pvs1}");
-    assert_eq!(
-        pvs1["details"]["hgvs_placement"],
-        serde_json::json!({"kind": "intronic", "offset": 8})
-    );
-}
-
-/// A run with a proband annotates a batch, enriches it with the compound-heterozygote pass, and
-/// only then renders it: two passes over the batch where a run without one makes one. Over several
-/// batches every record still has the consequence rows that it has without a proband, and has them
-/// once: a record annotated twice has its rows twice, and one that is never annotated has none.
-///
-/// 2,100 records are two batches of 1,024 and a part of one.
-#[test]
-fn a_run_with_a_proband_annotates_every_record_of_every_batch_once() {
-    let seq = reference();
-    let mut vcf = String::from(
-        "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP\n",
-    );
-    for i in 0..2_100u64 {
-        let pos = 1 + i / 6;
-        let reference = &seq[(pos - 1) as usize..pos as usize];
-        let alt = ["A", "C", "G", "T"]
-            .into_iter()
-            .filter(|base| *base != reference)
-            .nth((i % 3) as usize)
-            .unwrap();
-        // one record in fifty is heterozygous, so that the compound-het pass has variants of one
-        // gene to pair, in every batch
-        let gt = if i % 50 == 0 { "0/1" } else { "0/0" };
-        vcf.push_str(&format!(
-            "1\t{pos}\t.\t{reference}\t{alt}\t.\tPASS\t.\tGT:DP:GQ\t{gt}:30:99\n"
-        ));
-    }
-    let rows = |variants: &[Value]| -> Vec<Vec<Value>> {
-        variants
-            .iter()
-            .map(|v| {
-                v["transcript_consequences"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|row| {
-                        let mut row = row.clone();
-                        // what a proband changes is the classification
-                        row.as_object_mut().unwrap().remove("acmg");
-                        row
-                    })
-                    .collect()
-            })
-            .collect()
-    };
-
-    let without = annotate_over(GFF3, ACMG_CONFIG, PickFlags::default(), None, &vcf);
-    let with = annotate_over(GFF3, ACMG_CONFIG, PickFlags::default(), Some("P"), &vcf);
-    assert_eq!((without.len(), with.len()), (2_100, 2_100));
-    let (without, with) = (rows(&without), rows(&with));
-    for (i, (a, b)) in without.iter().zip(&with).enumerate() {
-        assert_eq!(a.len(), 1, "record {i} has the one transcript's row: {a:?}");
-        assert_eq!(a, b, "record {i}");
-    }
 }

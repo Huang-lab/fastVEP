@@ -11,6 +11,7 @@ use crate::acmg::Classifier;
 use crate::pick::{
     flag_winners, makes_row, pick_winners, row_alleles, PickMode, PickPlan, PredictedRow,
 };
+use crate::trio::Trio;
 use crate::{
     annotate_intergenic, attach_supplementary, hgvs_allele_on_transcript, hgvsc_shifted,
     hgvsg_per_alt, hgvsp_for_allele, is_shiftable_indel, known_cells, reference_for_hgvs, sv,
@@ -34,6 +35,7 @@ use std::collections::{HashMap, HashSet};
 
 /// What a run annotates each of its variants with. It is the same for all of them, and borrowed
 /// from what was loaded when the run began, so that one of it serves every thread.
+#[derive(Clone, Copy)]
 pub struct VariantAnnotator<'a> {
     pub transcripts: &'a IndexedTranscriptProvider,
     /// The reference genome, for the HGVS descriptions and the form gnomAD writes an indel in.
@@ -152,6 +154,15 @@ fn of_allele(per_alt: &[Option<String>], alts: &[Allele], allele: &Allele) -> Op
 }
 
 impl<'a> VariantAnnotator<'a> {
+    /// The same, classifying the variants for the samples of `trio`, which has looked for the
+    /// companions among them ([`Trio::find_companions`]).
+    pub fn for_trio(mut self, trio: Option<&'a Trio>) -> Self {
+        if let Some(classifier) = &mut self.classifier {
+            classifier.trio = trio;
+        }
+        self
+    }
+
     /// Annotate `vf`. `known` is what the variation cache holds at it, the default for a caller that
     /// has none.
     pub fn annotate(&self, vf: &mut VariationFeature, known: &KnownVariants) {
@@ -489,7 +500,6 @@ impl<'a> VariantAnnotator<'a> {
             amino_acids: ac.amino_acids,
             codons: ac.codons,
             exon: ac.exon,
-            splice: Default::default(),
             distance: ac.distance,
             protein_length: ac.protein_length,
             escapes_nmd: ac.escapes_nmd,

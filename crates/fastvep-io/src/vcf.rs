@@ -39,6 +39,7 @@ pub struct VcfParser<R: Read> {
     /// Lines read so far, for a message that says where.
     line_no: u64,
     lenient: bool,
+    quiet: bool,
     skipped: u64,
     /// Records Ensembl VEP skips too (a structural variant of a type it has no class for, a
     /// deletion with no extent, a variant beyond `--max_sv_size`), which are told of and counted
@@ -87,6 +88,7 @@ impl<R: Read> VcfParser<R> {
             line_buf,
             line_no,
             lenient: false,
+            quiet: false,
             skipped: 0,
             declined: 0,
             options: ParseOptions::default(),
@@ -110,6 +112,12 @@ impl<R: Read> VcfParser<R> {
         self
     }
 
+    /// Do not tell of the records that are skipped: for a reading of a file that is read again.
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
+    }
+
     /// How many records a lenient parser has skipped.
     pub fn skipped(&self) -> u64 {
         self.skipped
@@ -124,6 +132,16 @@ impl<R: Read> VcfParser<R> {
     /// Get all VCF header lines (including #CHROM line).
     pub fn header_lines(&self) -> &[String] {
         &self.header_lines
+    }
+
+    /// The names of the samples, in the order of their columns.
+    pub fn sample_names(&self) -> Vec<String> {
+        // `#CHROM POS ID REF ALT QUAL FILTER INFO FORMAT` and then a column for each
+        self.header_lines
+            .last()
+            .filter(|line| line.starts_with("#CHROM"))
+            .map(|line| line.split('\t').skip(9).map(str::to_string).collect())
+            .unwrap_or_default()
     }
 
     /// Parse the next variant(s) from the VCF.
@@ -158,13 +176,13 @@ impl<R: Read> VcfParser<R> {
                 Ok(vf) => return Ok(Some(vf)),
                 Err(e) if e.downcast_ref::<Skipped>().is_some() => {
                     self.declined += 1;
-                    if self.declined <= SKIPPED_REPORTED {
+                    if self.declined <= SKIPPED_REPORTED && !self.quiet {
                         eprintln!("warning: skipped line {} of the VCF: {e}", self.line_no);
                     }
                 }
                 Err(e) if self.lenient => {
                     self.skipped += 1;
-                    if self.skipped <= SKIPPED_REPORTED {
+                    if self.skipped <= SKIPPED_REPORTED && !self.quiet {
                         let message = format!("{e:#}");
                         let shown: String = message.chars().take(240).collect();
                         eprintln!(
@@ -849,6 +867,18 @@ mod tests {
     }
 
     /// A long run of blank lines and comments among the records is skipped with no depth to it.
+    #[test]
+    fn the_samples_are_the_columns_after_format() {
+        let samples = |header: &str| VcfParser::new(header.as_bytes()).unwrap().sample_names();
+        assert_eq!(
+            samples("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tchild\tmother\n"),
+            ["child", "mother"]
+        );
+        // no genotypes, and no header at all
+        assert!(samples("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n").is_empty());
+        assert!(samples("1\t100\t.\tA\tG\t.\t.\t.\n").is_empty());
+    }
+
     #[test]
     fn a_long_run_of_blank_lines_and_comments_is_skipped() {
         let mut text =

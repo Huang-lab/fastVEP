@@ -3,6 +3,7 @@ pub(crate) use frequency_gate::{FREQUENCY_BLOCKED_SITE_LEVEL, FREQUENCY_BLOCKED_
 pub mod benign_standalone;
 pub mod benign_strong;
 pub mod benign_supporting;
+mod de_novo;
 pub(crate) mod gene_disease;
 pub mod pathogenic_moderate;
 pub mod pathogenic_strong;

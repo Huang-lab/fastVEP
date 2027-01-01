@@ -2,19 +2,20 @@
 //! genotypes of a trio say, handed to [`fastvep_classification`].
 
 use crate::coverage::SourceCoverage;
+use crate::lookup::AlleleQuery;
+use crate::phase::CarriedAllele;
+use crate::trio::{genotype_of, Trio, TrioCalls};
 use crate::{clipped_span, hgvs_placement};
 use fastvep_cache::providers::SequenceProvider;
 use fastvep_classification::{
-    classify, clinvar_partner_class, companion_rarity_in_result, extract_classification_input,
-    is_pure_insertion, reads_exon_edge, reads_hgvs_placement, same_splice_position_pathogenic,
-    AcmgConfig, AnnotatedAllele, CompanionVariant, FunctionalEvidence, FunctionalEvidenceIndex,
-    GenotypeInfo, LoadedSources,
+    classify, extract_classification_input, reads_exon_edge, reads_hgvs_placement,
+    same_splice_position_pathogenic, AcmgConfig, AnnotatedAllele, FunctionalEvidenceIndex,
+    LoadedSources,
 };
 use fastvep_core::{Allele, Consequence, GeneAnnotation, SpliceContext};
 use fastvep_genome::Transcript;
+use fastvep_io::sample::GenotypeCall;
 use fastvep_io::variant::{AlleleAnnotation, TranscriptVariation, VariationFeature};
-use std::borrow::BorrowMut;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// What a run classifies its variants with.
@@ -30,21 +31,20 @@ pub struct Classifier<'a> {
     /// Which chromosomes the gnomAD databases hold, so that a variant on another is not called
     /// absent from the population: a database of some chromosomes says "no record" for the rest.
     pub coverage: &'a SourceCoverage,
-    /// The samples of the VCF, in the order of its columns: the trio is found in them by name.
-    pub sample_names: &'a [String],
+    /// The samples whose genotypes PS2, PM3, PM6 and BP2 read, for a run that names them.
+    pub trio: Option<&'a Trio>,
 }
 
 /// What the classification reads of a record, whichever allele and transcript it is about.
 struct Record<'v> {
     vf: &'v VariationFeature,
-    /// The alleles as the VCF wrote them: the ClinVar splice index is keyed by genomic coordinate.
-    query_alleles: Vec<(String, u64, String, String)>,
     /// One for each alternate allele.
-    functional: Vec<Option<FunctionalEvidence>>,
+    alleles: Vec<AlleleQuery<'v>>,
     sources: LoadedSources,
-    proband: Option<GenotypeInfo>,
-    mother: Option<GenotypeInfo>,
-    father: Option<GenotypeInfo>,
+    calls: TrioCalls,
+    /// One for each alternate allele, `None` for one that the proband does not have beside another.
+    /// There are none in a run without a trio.
+    carried: Vec<Option<CarriedAllele>>,
 }
 
 impl<'v> Record<'v> {
@@ -76,16 +76,18 @@ impl Classifier<'_> {
         if vf.sv.is_some() {
             return;
         }
-        // Taken out of the record, so that the rest of it can be read beside them.
+        // Taken out of the record, and the alleles out of their row, so that the rest of each can be
+        // read beside them.
         let mut rows = std::mem::take(&mut vf.transcript_variations);
-        let record = self.record(vf);
+        let record = self.record(vf, sequence);
         let mut row_transcripts = RowTranscripts::new(transcripts);
         for row in &mut rows {
+            let mut alleles = std::mem::take(&mut row.allele_annotations);
             let gene_annotations = record.gene_annotations(row);
             let transcript = row_transcripts.of(&row.transcript_id);
-            for aa in &mut row.allele_annotations {
-                if let Some(transcript) = transcript {
-                    aa.splice = splice_context(
+            for aa in &mut alleles {
+                let splice = transcript.map(|transcript| {
+                    splice_context(
                         sequence,
                         &record.vf.position.chromosome,
                         transcript,
@@ -94,351 +96,119 @@ impl Classifier<'_> {
                         &record.vf.ref_allele,
                         &aa.allele,
                         &aa.consequences,
-                    );
-                }
+                    )
+                });
                 aa.acmg_classification = self.classification(
                     &record,
-                    row.gene_symbol.as_deref(),
-                    row.canonical,
-                    &gene_annotations,
+                    row,
                     aa,
-                    // found in a second pass, once every record is annotated
-                    Vec::new(),
+                    splice.unwrap_or_default(),
+                    &gene_annotations,
                 );
             }
+            row.allele_annotations = alleles;
         }
         vf.transcript_variations = rows;
     }
 
-    fn record<'v>(&self, vf: &'v VariationFeature) -> Record<'v> {
-        let (proband, mother, father) = trio_genotypes(vf, self.config, self.sample_names);
+    fn record<'v>(
+        &self,
+        vf: &'v VariationFeature,
+        sequence: Option<&'v dyn SequenceProvider>,
+    ) -> Record<'v> {
+        let alleles: Vec<_> = (0..vf.alt_alleles.len())
+            .map(|alt| AlleleQuery::new(vf, alt, sequence))
+            .collect();
+        let calls = self.trio.map(|trio| trio.calls(vf)).unwrap_or_default();
+        let carried = |trio| {
+            let changes = alleles.iter().map(AlleleQuery::change);
+            changes
+                .zip(1..)
+                .map(|(change, number)| CarriedAllele::new(trio, vf, number, change, &calls))
+                .collect()
+        };
         Record {
             vf,
-            query_alleles: vf.query_alleles(),
-            functional: functional_by_alt(self.functional_evidence, vf),
+            carried: self.trio.map(carried).unwrap_or_default(),
+            alleles,
             sources: self.coverage.sources_for(self.sources, vf),
-            proband,
-            mother,
-            father,
+            calls,
         }
     }
 
-    /// The classification of one allele on one transcript, as the row carries it.
+    /// The classification of `aa`, an allele of `row`, as the row carries it.
     fn classification(
         &self,
         record: &Record<'_>,
-        gene_symbol: Option<&str>,
-        is_canonical: bool,
-        gene_annotations: &[&GeneAnnotation],
+        row: &TranscriptVariation,
         aa: &AlleleAnnotation,
-        companion_variants: Vec<CompanionVariant>,
+        splice: SpliceContext,
+        gene_annotations: &[&GeneAnnotation],
     ) -> Option<Box<serde_json::Value>> {
         let vf = record.vf;
+        let chromosome = &vf.position.chromosome;
         let alt = vf.alt_alleles.iter().position(|alt| *alt == aa.allele);
-        let written = alt.and_then(|i| record.query_alleles.get(i));
+        let allele = alt.map(|alt| &record.alleles[alt]);
+        // A genotype numbers the alternate alleles from 1, in the order of the record.
+        let genotype =
+            |call: &Option<GenotypeCall>| Some(genotype_of(call.as_ref()?, alt? as u32 + 1));
+        let companions = |trio: &Trio| {
+            let carried = record.carried[alt?].as_ref()?;
+            let gene = row.gene_symbol.as_deref()?;
+            Some(trio.companions(carried, chromosome, gene, &row.transcript_id))
+        };
         let input = extract_classification_input(AnnotatedAllele {
             consequences: &aa.consequences,
             impact: aa.impact,
-            gene_symbol,
-            is_canonical,
+            gene_symbol: row.gene_symbol.as_deref(),
+            is_canonical: row.canonical,
             amino_acids: aa.amino_acids.as_ref(),
             protein_position: aa.protein_position.map(|(first, _)| first),
             hgvs_c: aa.hgvsc.as_deref(),
-            splice: aa.splice,
+            splice,
             exon: aa.exon,
             protein_length: aa.protein_length,
             escapes_nmd: aa.escapes_nmd,
             sources: record.sources,
             // `None` for an allele with no coordinate to look up, which is the "cannot tell" that
             // the classifier returns for an index that is not loaded
-            same_splice_position_pathogenic: written.and_then(
-                |(_, pos, ref_allele, alt_allele)| {
-                    same_splice_position_pathogenic(
-                        &aa.consequences,
-                        gene_annotations,
-                        aa.splice.intron_offset,
-                        *pos,
-                        ref_allele,
-                        alt_allele,
-                    )
-                },
-            ),
-            variant_coordinates: written.map(|(_, pos, ref_allele, alt_allele)| {
-                (
-                    vf.position.chromosome.to_string(),
-                    *pos,
-                    ref_allele.clone(),
-                    alt_allele.clone(),
+            same_splice_position_pathogenic: allele.and_then(|allele| {
+                let (pos, reference, alternate) = allele.change();
+                same_splice_position_pathogenic(
+                    &aa.consequences,
+                    gene_annotations,
+                    splice.intron_offset,
+                    pos,
+                    reference,
+                    alternate,
                 )
             }),
-            is_pure_insertion: is_pure_insertion(&vf.ref_allele),
-            functional_evidence: alt.and_then(|i| record.functional[i].clone()),
+            variant_coordinates: allele.map(|allele| {
+                let (pos, reference, alternate) = allele.change();
+                (
+                    chromosome.to_string(),
+                    pos,
+                    reference.to_string(),
+                    alternate.to_string(),
+                )
+            }),
+            is_pure_insertion: allele.map(AlleleQuery::is_pure_insertion),
+            functional_evidence: allele.and_then(|allele| {
+                let curated = self.functional_evidence?;
+                allele.find(|pos, reference, alternate| {
+                    curated.get(chromosome, pos, reference, alternate).cloned()
+                })
+            }),
             allele_supplementary: &aa.supplementary,
             gene_annotations,
-            proband_genotype: record.proband.clone(),
-            mother_genotype: record.mother.clone(),
-            father_genotype: record.father.clone(),
-            companion_variants,
+            proband_genotype: genotype(&record.calls.proband),
+            mother_genotype: genotype(&record.calls.mother),
+            father_genotype: genotype(&record.calls.father),
+            companion_variants: self.trio.and_then(companions).unwrap_or_default(),
         });
         serde_json::to_value(classify(&input, self.config))
             .ok()
             .map(Box::new)
-    }
-
-    /// Compound-het enrichment pass: after all variants are annotated,
-    /// group by gene and identify companion variant relationships,
-    /// then re-evaluate PM3/BP2 with companion data.
-    ///
-    /// Takes a slice of records, or a slice of borrows into a batch that holds more than them.
-    pub fn enrich_compound_het<V: BorrowMut<VariationFeature>>(&self, variants: &mut [V]) {
-        let Self {
-            config: acmg_cfg,
-            sample_names,
-            ..
-        } = *self;
-        // Collect per-gene variant info: (variant_index, gene_symbol, ClinVar P/LP flags, proband_het, is_phased, hgvsc, allele_indices for phase)
-        struct VariantGeneInfo {
-            vf_idx: usize,
-            tv_idx: usize,
-            aa_idx: usize,
-            is_clinvar_pathogenic: bool,
-            is_clinvar_likely_pathogenic: bool,
-            /// Whether the variant meets PM2's frequency threshold (`CompanionVariant::meets_pm2`)
-            meets_pm2: Option<bool>,
-            proband_het: bool,
-            is_phased: bool,
-            /// Proband's allele indices for phase comparison
-            proband_alleles: Vec<Option<u32>>,
-            hgvsc: Option<String>,
-        }
-
-        let mut gene_variants: HashMap<String, Vec<VariantGeneInfo>> = HashMap::new();
-
-        for (vf_idx, record) in variants.iter().enumerate() {
-            let vf: &VariationFeature = record.borrow();
-            // a structural variant has no classification to enrich (see the pass above)
-            if vf.sv.is_some() {
-                continue;
-            }
-            let (proband_gt, _, _) = trio_genotypes(vf, acmg_cfg, sample_names);
-
-            for (tv_idx, tv) in vf.transcript_variations.iter().enumerate() {
-                let gene_sym = match tv.gene_symbol.as_deref() {
-                    Some(g) if !g.is_empty() && g != "-" => g.to_string(),
-                    _ => continue,
-                };
-
-                for (aa_idx, aa) in tv.allele_annotations.iter().enumerate() {
-                    // The class PM3 scores the partner by. It is read from the ClinVar record and not
-                    // from a met PP5 or PS4: those are off by default, and a met PP5 does not say
-                    // Pathogenic from Likely pathogenic.
-                    let (clinvar_p_from_sa, clinvar_lp_from_sa) =
-                        clinvar_partner_class(&aa.supplementary);
-
-                    // Whether it is rare enough to count as another variant's companion for PM3: the
-                    // verdict its own classification recorded (see `CompanionVariant::meets_pm2`).
-                    let meets_pm2 = companion_rarity_in_result(aa.acmg_classification.as_deref());
-
-                    let proband_het = proband_gt.as_ref().is_some_and(|g| g.is_het);
-                    let is_phased = proband_gt.as_ref().is_some_and(|g| g.is_phased);
-                    let proband_alleles = if let Some(ref vcf_fields) = vf.vcf_fields {
-                        if !vcf_fields.rest.is_empty() && !sample_names.is_empty() {
-                            let format_str = &vcf_fields.rest[0];
-                            let sample_strs: Vec<&str> =
-                                vcf_fields.rest[1..].iter().map(|s| s.as_str()).collect();
-                            let samples = fastvep_io::sample::parse_samples(
-                                format_str,
-                                &sample_strs,
-                                sample_names,
-                            );
-                            if let Some(trio) = &acmg_cfg.trio {
-                                samples
-                                    .iter()
-                                    .find(|s| s.name == trio.proband)
-                                    .and_then(|s| s.genotype.as_ref())
-                                    .map(|g| g.alleles.clone())
-                                    .unwrap_or_default()
-                            } else {
-                                vec![]
-                            }
-                        } else {
-                            vec![]
-                        }
-                    } else {
-                        vec![]
-                    };
-
-                    gene_variants
-                        .entry(gene_sym.clone())
-                        .or_default()
-                        .push(VariantGeneInfo {
-                            vf_idx,
-                            tv_idx,
-                            aa_idx,
-                            is_clinvar_pathogenic: clinvar_p_from_sa,
-                            is_clinvar_likely_pathogenic: clinvar_lp_from_sa,
-                            meets_pm2,
-                            proband_het,
-                            is_phased,
-                            proband_alleles,
-                            hgvsc: aa.hgvsc.clone(),
-                        });
-                }
-            }
-        }
-
-        // For each gene with multiple het variants, build companion relationships and re-classify
-        for gene_infos in gene_variants.values() {
-            let het_variants: Vec<&VariantGeneInfo> =
-                gene_infos.iter().filter(|v| v.proband_het).collect();
-            if het_variants.len() < 2 {
-                continue;
-            }
-
-            // For each het variant, build companion list from other het variants in the gene
-            for info in &het_variants {
-                let companions: Vec<CompanionVariant> = het_variants
-                    .iter()
-                    .filter(|other| {
-                        other.vf_idx != info.vf_idx
-                            || other.tv_idx != info.tv_idx
-                            || other.aa_idx != info.aa_idx
-                    })
-                    .map(|other| {
-                        // Determine trans/cis from phase information
-                        let is_in_trans = if info.is_phased && other.is_phased {
-                            // Both phased: check if they're on different haplotypes
-                            // In a phased genotype like 0|1 vs 1|0, alleles at same index
-                            // come from the same parent. So het 0|1 and 1|0 means they're
-                            // on different haplotypes (trans).
-                            if info.proband_alleles.len() >= 2 && other.proband_alleles.len() >= 2 {
-                                let info_alt_on_first = info
-                                    .proband_alleles
-                                    .first()
-                                    .is_some_and(|a| a.is_some_and(|v| v > 0));
-                                let other_alt_on_first = other
-                                    .proband_alleles
-                                    .first()
-                                    .is_some_and(|a| a.is_some_and(|v| v > 0));
-                                // If alt alleles are on different haplotypes, they're in trans
-                                Some(info_alt_on_first != other_alt_on_first)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-
-                        CompanionVariant {
-                            is_clinvar_pathogenic: other.is_clinvar_pathogenic,
-                            is_clinvar_likely_pathogenic: other.is_clinvar_likely_pathogenic,
-                            is_in_trans,
-                            proband_het: other.proband_het,
-                            hgvsc: other.hgvsc.clone(),
-                            meets_pm2: other.meets_pm2,
-                        }
-                    })
-                    .collect();
-
-                if companions.is_empty() {
-                    continue;
-                }
-
-                // Classify the allele again, with its companions
-                let vf: &VariationFeature = variants[info.vf_idx].borrow();
-                let row = &vf.transcript_variations[info.tv_idx];
-                let record = self.record(vf);
-                let classification = self.classification(
-                    &record,
-                    row.gene_symbol.as_deref(),
-                    row.canonical,
-                    &record.gene_annotations(row),
-                    &row.allele_annotations[info.aa_idx],
-                    companions,
-                );
-                variants[info.vf_idx].borrow_mut().transcript_variations[info.tv_idx]
-                    .allele_annotations[info.aa_idx]
-                    .acmg_classification = classification;
-            }
-        }
-    }
-}
-
-/// Extract trio genotype information from a VariationFeature's VCF sample columns.
-///
-/// Returns (proband, mother, father) GenotypeInfo tuples.
-fn trio_genotypes(
-    vf: &VariationFeature,
-    acmg_cfg: &AcmgConfig,
-    sample_names: &[String],
-) -> (
-    Option<GenotypeInfo>,
-    Option<GenotypeInfo>,
-    Option<GenotypeInfo>,
-) {
-    let trio = match &acmg_cfg.trio {
-        Some(t) => t,
-        None => return (None, None, None),
-    };
-
-    let vcf_fields = match &vf.vcf_fields {
-        Some(f) => f,
-        None => return (None, None, None),
-    };
-
-    // rest[0] is FORMAT, rest[1..] are sample columns
-    if vcf_fields.rest.is_empty() {
-        return (None, None, None);
-    }
-
-    let format_str = &vcf_fields.rest[0];
-    let sample_strs: Vec<&str> = vcf_fields.rest[1..].iter().map(|s| s.as_str()).collect();
-
-    let samples = fastvep_io::sample::parse_samples(format_str, &sample_strs, sample_names);
-
-    let proband_gt = samples
-        .iter()
-        .find(|s| s.name == trio.proband)
-        .map(sample_data_to_genotype_info);
-
-    let mother_gt = trio.mother.as_ref().and_then(|name| {
-        samples
-            .iter()
-            .find(|s| &s.name == name)
-            .map(sample_data_to_genotype_info)
-    });
-
-    let father_gt = trio.father.as_ref().and_then(|name| {
-        samples
-            .iter()
-            .find(|s| &s.name == name)
-            .map(sample_data_to_genotype_info)
-    });
-
-    (proband_gt, mother_gt, father_gt)
-}
-
-/// Convert a SampleData to GenotypeInfo.
-fn sample_data_to_genotype_info(sample: &fastvep_io::sample::SampleData) -> GenotypeInfo {
-    let gt = sample.genotype.as_ref();
-    let is_het = gt.is_some_and(|g| g.is_het());
-    let is_hom_ref = gt.is_some_and(|g| g.is_hom_ref());
-    let is_hom_alt = gt.is_some_and(|g| g.is_hom_alt());
-    let is_missing = gt.is_none_or(|g| g.is_missing());
-    let is_phased = gt.is_some_and(|g| g.phased);
-
-    // Determine which alt allele index is carried
-    let alt_allele_index = gt.and_then(|g| g.alleles.iter().filter_map(|a| *a).find(|&a| a > 0));
-
-    GenotypeInfo {
-        is_het,
-        is_hom_ref,
-        is_hom_alt,
-        is_missing,
-        is_phased,
-        depth: sample.depth,
-        quality: sample.quality,
-        alt_allele_index,
     }
 }
 
@@ -543,32 +313,4 @@ pub fn splice_context(
         at_exon_edge: reads_exon_edge(consequences)
             .then(|| transcript.touches_splice_exon_edge(start, end)),
     }
-}
-
-/// Curated functional evidence for each ALT allele of a record, if the run was
-/// given a `--functional-evidence` file that names them.
-///
-/// Resolved for the whole record at once, before the mutable walk over
-/// `transcript_variations` begins, because that walk borrows the record and a
-/// per-allele lookup inside it would need the record again.
-///
-/// Keyed on the record's original VCF coordinates rather than fastVEP's
-/// normalised alleles: the curated file is written by a human reading a VCF, so
-/// that is the form the entry will be in. The result is positional, one slot
-/// per ALT, so one allele's curated result is never applied to its neighbours.
-fn functional_by_alt(
-    index: Option<&FunctionalEvidenceIndex>,
-    vf: &VariationFeature,
-) -> Vec<Option<FunctionalEvidence>> {
-    let empty = || vec![None; vf.alt_alleles.len()];
-    let (Some(index), Some(vcf)) = (index, vf.vcf_fields.as_ref()) else {
-        return empty();
-    };
-    (0..vf.alt_alleles.len())
-        .map(|i| {
-            index
-                .for_vcf_allele(&vcf.chrom, vcf.pos, &vcf.ref_allele, &vcf.alt, i)
-                .cloned()
-        })
-        .collect()
 }

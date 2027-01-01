@@ -331,15 +331,16 @@ enum Commands {
         #[arg(long)]
         functional_evidence: Option<String>,
 
-        /// Proband sample name for trio analysis (enables de novo / compound-het detection)
+        /// The sample of the VCF whose variants --acmg assesses (enables PM3 and BP2, and with
+        /// both parents PS2 or PM6)
         #[arg(long)]
         proband: Option<String>,
 
-        /// Mother sample name for trio analysis
+        /// The sample of the proband's mother
         #[arg(long)]
         mother: Option<String>,
 
-        /// Father sample name for trio analysis
+        /// The sample of the proband's father
         #[arg(long)]
         father: Option<String>,
 

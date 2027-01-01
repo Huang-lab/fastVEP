@@ -3445,7 +3445,6 @@ mod tests {
                     amino_acids: None,
                     codons: None,
                     exon: None,
-                    splice: Default::default(),
                     distance: None,
                     protein_length: None,
                     escapes_nmd: None,

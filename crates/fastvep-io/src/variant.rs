@@ -1,7 +1,7 @@
 use crate::known::{AlleleKnown, KnownCells};
 use fastvep_core::{
-    Allele, Consequence, GeneAnnotation, GenomicPosition, Impact, SpliceContext, Strand,
-    StructuralVariant, TranscriptLocation, VariantType,
+    Allele, Consequence, GeneAnnotation, GenomicPosition, Impact, Strand, StructuralVariant,
+    TranscriptLocation, VariantType,
 };
 use std::sync::Arc;
 
@@ -133,15 +133,6 @@ pub struct AlleleAnnotation {
     /// The exon the change starts in, as `(rank, total)`, for the ACMG last-exon
     /// test. The `EXON` cell is `location.exon`.
     pub exon: Option<(u32, u32)>,
-    /// Where this allele sits against the transcript's exons and introns, for
-    /// the ACMG criteria and for nothing else.
-    ///
-    /// Filled in by the classification pass, for the rows `--pick` kept, the way
-    /// `hgvsc` is filled in only under `--hgvs`: finding it walks the
-    /// transcript's exons and, for an indel, the reference. It is stored here and
-    /// not recomputed because the compound-heterozygote pass classifies a row a
-    /// second time, long after the transcript models are out of reach.
-    pub splice: SpliceContext,
     pub distance: Option<i64>,
     /// Full-length peptide of the transcript, in residues. `None` for
     /// non-coding transcripts.
@@ -211,51 +202,6 @@ impl VariationFeature {
                 .alt_alleles
                 .iter()
                 .any(|a| a.len() != self.ref_allele.len())
-    }
-
-    /// One `(allele_key, pos, ref, alt)` tuple per alternate allele, in
-    /// `alt_alleles` order, for looking the variant up in coordinate-keyed
-    /// databases.
-    ///
-    /// The last three are as they appeared in the uploaded VCF, not as
-    /// normalised: `.osa`, `.osa2` and the ClinVar indices are all built from
-    /// VCF-form REF/ALT, so a query has to be in the same form to match. When
-    /// the variant did not come from a VCF, the normalised alleles and the
-    /// feature's own start position stand in.
-    pub fn query_alleles(&self) -> Vec<(String, u64, String, String)> {
-        if let Some(vcf) = &self.vcf_fields {
-            let uploaded_alts: Vec<&str> = vcf.alt.split(',').collect();
-            return self
-                .alt_alleles
-                .iter()
-                .enumerate()
-                .map(|(idx, allele)| {
-                    let allele_string = allele.to_string();
-                    (
-                        allele_string.clone(),
-                        vcf.pos,
-                        vcf.ref_allele.clone(),
-                        uploaded_alts
-                            .get(idx)
-                            .copied()
-                            .unwrap_or(&allele_string)
-                            .to_string(),
-                    )
-                })
-                .collect();
-        }
-
-        self.alt_alleles
-            .iter()
-            .map(|allele| {
-                (
-                    allele.to_string(),
-                    self.position.start,
-                    self.ref_allele.to_string(),
-                    allele.to_string(),
-                )
-            })
-            .collect()
     }
 }
 

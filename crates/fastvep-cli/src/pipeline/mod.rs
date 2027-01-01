@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use std::fs::File;
-use std::io;
+use std::io::{self, Seek};
 use std::path::Path;
 
 pub mod annotate;
@@ -40,6 +40,51 @@ pub(crate) fn open_vcf_input_reader(input: &str) -> Result<Box<dyn io::Read>> {
     };
 
     wrap_maybe_gzip_reader(reader, input)
+}
+
+/// The VCF of a run that reads it from its top more than once.
+pub(crate) enum VcfInput {
+    Path(String),
+    /// A copy of what came through a pipe, in a file without a name: it is gone with the process,
+    /// however that ends.
+    Copy(File),
+}
+
+impl VcfInput {
+    /// The VCF at `path`, copied if it can only be read once.
+    pub(crate) fn that_can_be_read_again(path: &str) -> Result<Self> {
+        if can_be_read_again(path) {
+            return Ok(Self::Path(path.to_string()));
+        }
+        let kept = || {
+            format!(
+                "Keeping a copy of the VCF in {}",
+                std::env::temp_dir().display()
+            )
+        };
+        eprintln!("{}, because a trio reads it twice", kept());
+        let mut copy = tempfile::tempfile().with_context(kept)?;
+        let mut pipe: Box<dyn io::Read> = if path == "-" {
+            Box::new(io::stdin())
+        } else {
+            Box::new(File::open(path).with_context(|| format!("Opening input file: {path}"))?)
+        };
+        io::copy(&mut pipe, &mut copy).with_context(kept)?;
+        Ok(Self::Copy(copy))
+    }
+
+    /// A reader from the top. The readers of a copy share its position, so one is done with before the
+    /// next is opened.
+    pub(crate) fn open(&self) -> Result<Box<dyn io::Read>> {
+        match self {
+            Self::Path(path) => open_vcf_input_reader(path),
+            Self::Copy(file) => {
+                let mut file = file.try_clone()?;
+                file.rewind()?;
+                wrap_maybe_gzip_reader(Box::new(file), "-")
+            }
+        }
+    }
 }
 
 /// Whether opening `input` again starts it again. A pipe can be read once, by whatever name it has:

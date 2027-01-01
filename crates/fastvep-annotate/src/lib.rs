@@ -8,11 +8,15 @@
 
 mod acmg;
 mod colocated;
+mod companions;
 pub mod coverage;
 mod hgvs_normalize;
 mod hgvsp;
+mod lookup;
+mod phase;
 pub mod pick;
 pub mod sv;
+mod trio;
 mod variant;
 
 pub use acmg::{splice_context, Classifier, RowTranscripts};
@@ -27,6 +31,8 @@ pub use hgvs_normalize::{
     three_prime_shift_genomic, HgvsAllele, Unwritten,
 };
 pub use hgvsp::{hgvsp_for_allele, HgvspRequest};
+pub use lookup::AlleleQuery;
+pub use trio::Trio;
 pub use variant::{KnownVariants, VariantAnnotator};
 
 use anyhow::{Context, Result};
@@ -449,13 +455,10 @@ impl AnnotationContext {
                 ..Default::default()
             });
 
-        // Extract sample names from VCF #CHROM header
-        let sample_names: Vec<String> = vcf_parser
-            .header_lines()
-            .last()
-            .filter(|l| l.starts_with("#CHROM"))
-            .map(|l| l.split('\t').skip(9).map(|s| s.to_string()).collect())
-            .unwrap_or_default();
+        let mut trio = acmg_config
+            .and_then(|config| config.trio.as_ref())
+            .map(|names| Trio::new(names, &vcf_parser.sample_names()))
+            .transpose()?;
 
         let mut variants = vcf_parser.read_all()?;
 
@@ -465,7 +468,7 @@ impl AnnotationContext {
             functional_evidence: self.functional_evidence.as_ref(),
             sources: self.loaded_sources(),
             coverage: &coverage,
-            sample_names: &sample_names,
+            trio: None,
         });
         let annotator = VariantAnnotator {
             transcripts: &self.transcript_provider,
@@ -486,13 +489,12 @@ impl AnnotationContext {
             total_length: false,
             source: self.gff3_source.as_deref(),
         };
+        if let Some(trio) = &mut trio {
+            trio.find_companions(&annotator, variants.iter().map(Ok))?;
+        }
+        let annotator = annotator.for_trio(trio.as_ref());
         for vf in &mut variants {
             annotator.annotate(vf, &KnownVariants::default());
-        }
-
-        // The compound-het pass sees the variants of the text together, once each is annotated.
-        if let Some(classifier) = classifier.filter(|c| c.config.trio.is_some()) {
-            classifier.enrich_compound_het(&mut variants);
         }
 
         Ok(variants
@@ -517,7 +519,6 @@ pub fn annotate_sa_only_scaffold(vf: &mut VariationFeature) {
                 sv_allele: None,
                 consequences: vec![],
                 impact: fastvep_core::Impact::Modifier,
-                splice: Default::default(),
                 location: TranscriptLocation::default(),
                 protein_position: None,
                 amino_acids: None,
@@ -567,7 +568,6 @@ pub fn annotate_intergenic(vf: &mut VariationFeature) {
                 sv_allele: None,
                 consequences: vec![Consequence::IntergenicVariant],
                 impact: fastvep_core::Impact::Modifier,
-                splice: Default::default(),
                 location: TranscriptLocation::default(),
                 protein_position: None,
                 amino_acids: None,
@@ -811,19 +811,14 @@ pub fn attach_supplementary(
 ///
 /// Asked once per unique allele and not once per (transcript, allele) slot: the
 /// answer does not depend on the transcript, which would otherwise multiply the
-/// lookups by the number of transcripts that overlap the variant.
-///
-/// Asked with the alleles as the VCF wrote them ([`VariationFeature::query_alleles`]), which is what
-/// every database of alleles is keyed on, and not as the parser trims them for the consequence step
-/// (`-` for an empty allele, the position moved past the anchor): asked that way, an insertion or a
-/// deletion is missed, and a miss reads as "absent from gnomAD" and lets PM2 fire on a common variant.
+/// lookups by the number of transcripts that overlap the variant. [`AlleleQuery`]
+/// has what each allele is asked for by.
 pub fn supplementary_for_alleles(
     vf: &VariationFeature,
     sa_providers: &[Box<dyn AnnotationProvider>],
     seq_provider: Option<&dyn SequenceProvider>,
 ) -> SupplementaryAnswers {
     let chrom = &vf.position.chromosome;
-    let sa_queries = vf.query_alleles();
     let mut answers = SupplementaryAnswers::default();
     // The alleles already asked about, compared as alleles: a record has one to a few, and a window
     // of `--distance 500000` puts hundreds of transcript rows under them, so printing each row's
@@ -841,48 +836,14 @@ pub fn supplementary_for_alleles(
             if answers.by_allele.contains_key(&allele_key) {
                 continue;
             }
-            let (query_pos, ref_str, alt_str) = sa_queries
-                .iter()
-                .find(|(allele, _, _, _)| allele == &allele_key)
-                .map(|(_, pos, ref_allele, alt_allele)| {
-                    (*pos, ref_allele.clone(), alt_allele.clone())
-                })
-                .unwrap_or_else(|| {
-                    (
-                        vf.position.start,
-                        vf.ref_allele.to_string(),
-                        allele_key.clone(),
-                    )
-                });
-            // gnomAD stores left-aligned, parsimonious alleles; the representation in
-            // the input can differ for an indel, especially in a repeat, and the lookup
-            // would silently miss, which makes PM2 fire on a common variant. The query is
-            // normalized to gnomAD's minimal representation, where there is a reference to
-            // read, and only for the gnomAD lookup: every other source keeps the form the VCF
-            // wrote. Once for the allele, by the first gnomAD database that is asked.
-            let gnomad_norm = std::cell::OnceCell::new();
+            let query = match vf.alt_alleles.iter().position(|alt| *alt == aa.allele) {
+                Some(alt) => AlleleQuery::new(vf, alt, seq_provider),
+                None => AlleleQuery::parsed(vf, &aa.allele, seq_provider),
+            };
             let mut results: Vec<(String, String)> = Vec::new();
             for sa in sa_providers {
-                let (sa_pos, sa_ref, sa_alt) = if !sa.metadata().match_by_allele {
-                    // A source that is not keyed by allele is asked by position alone.
-                    (vf.position.start, "", "")
-                } else if sa.json_key() == "gnomad" {
-                    let normalized = gnomad_norm.get_or_init(|| {
-                        seq_provider.map(|sp| {
-                            fastvep_cache::normalize::normalize_variant(
-                                sp, chrom, query_pos, &ref_str, &alt_str,
-                            )
-                        })
-                    });
-                    match normalized {
-                        Some(n) => (n.pos, n.ref_allele.as_str(), n.alt_allele.as_str()),
-                        None => (query_pos, ref_str.as_str(), alt_str.as_str()),
-                    }
-                } else {
-                    (query_pos, ref_str.as_str(), alt_str.as_str())
-                };
                 // A failed lookup is not a miss: see `SaLookupErrors`.
-                match sa.annotate_position(chrom, sa_pos, sa_ref, sa_alt) {
+                match query.ask(sa.as_ref()) {
                     Ok(Some(ann)) => {
                         let json_str = match ann {
                             AnnotationValue::Json(j) => j,
@@ -892,7 +853,7 @@ pub fn supplementary_for_alleles(
                             }
                         };
                         if results.iter().any(|(key, _)| key == sa.json_key()) {
-                            sa_duplicate_answers().record(sa.json_key(), chrom, query_pos);
+                            sa_duplicate_answers().record(sa.json_key(), chrom, query.position());
                         }
                         results.push((sa.json_key().to_string(), json_str));
                     }

@@ -78,7 +78,6 @@ fn annotation(allele: &str) -> AlleleAnnotation {
         amino_acids: None,
         codons: None,
         exon: Some((2, 6)),
-        splice: Default::default(),
         distance: None,
         protein_length: Some(300),
         escapes_nmd: None,
