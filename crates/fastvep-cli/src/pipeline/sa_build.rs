@@ -6,6 +6,7 @@ use super::custom::{
     run_oga_build,
 };
 use anyhow::{Context, Result};
+use fastvep_sa::common::database_path;
 use flate2::read::MultiGzDecoder;
 use std::collections::HashMap;
 use std::fs::File;
@@ -326,8 +327,8 @@ where
     // on failure; preserve that contract by removing the partial artifacts
     // rather than leaving a corrupt half-built database on disk.
     if let Err(e) = writer.write_results_to_files(output_path, records, chrom_list) {
-        let _ = std::fs::remove_file(output_path.with_extension("osa"));
-        let _ = std::fs::remove_file(output_path.with_extension("osa.idx"));
+        let _ = std::fs::remove_file(database_path(output_path, "osa"));
+        let _ = std::fs::remove_file(database_path(output_path, "osa.idx"));
         return Err(e);
     }
     if writer.is_empty() {
@@ -336,8 +337,8 @@ where
             input,
             &assembly_label,
             &[
-                &output_path.with_extension("osa"),
-                &output_path.with_extension("osa.idx"),
+                &database_path(output_path, "osa"),
+                &database_path(output_path, "osa.idx"),
             ],
         )?;
     }
@@ -345,8 +346,8 @@ where
     meter.finish();
     eprintln!(
         "Wrote: {} and {}",
-        output_path.with_extension("osa").display(),
-        output_path.with_extension("osa.idx").display()
+        database_path(output_path, "osa").display(),
+        database_path(output_path, "osa.idx").display()
     );
 
     Ok(())
@@ -590,7 +591,7 @@ pub fn run_sa_build(
         "Building {} .osa: {} -> {}",
         source,
         input,
-        Path::new(output).with_extension("osa").display()
+        database_path(Path::new(output), "osa").display()
     );
 
     // A release that dates itself is stamped with the date it gives, not `latest`.
@@ -691,7 +692,7 @@ pub fn run_sa_build(
         "INFO  ProgressMeter - Parsing '{}': {} -> {}",
         source,
         input,
-        Path::new(output).with_extension("osa").display()
+        database_path(Path::new(output), "osa").display()
     );
     let t_parse = std::time::Instant::now();
 
@@ -733,8 +734,8 @@ pub fn run_sa_build(
     );
     eprintln!(
         "Wrote: {} and {}",
-        output_path.with_extension("osa").display(),
-        output_path.with_extension("osa.idx").display()
+        database_path(output_path, "osa").display(),
+        database_path(output_path, "osa.idx").display()
     );
 
     Ok(())
@@ -921,7 +922,7 @@ pub fn run_sa_build_v2(
 
     let extra = extra_info_for(source, input)?;
     let (chrom_list, chrom_map) = standard_chrom_map(assembly);
-    let out_path = Path::new(output).with_extension("osa2");
+    let out_path = database_path(Path::new(output), "osa2");
 
     match source {
         // gnomAD has a dedicated streaming encoder that avoids the v1 JSON
@@ -1520,7 +1521,7 @@ pub fn run_sa_convert(
         _ => anyhow::bail!("sa-convert expects a v1 '.osa' input; got '{}'.", input),
     }
 
-    let out_path = Path::new(output).with_extension("osa2");
+    let out_path = database_path(Path::new(output), "osa2");
     if out_path == in_path {
         anyhow::bail!("--output would overwrite the input ({})", in_path.display());
     }

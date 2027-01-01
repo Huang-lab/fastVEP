@@ -434,7 +434,9 @@ enum Commands {
         #[arg(short, long)]
         input: String,
 
-        /// Output base path (will create .osa and .osa.idx, or .osi for BED)
+        /// Output base path. The extension of the database is added to it: `.osa2`,
+        /// `.osa` and `.osa.idx` under `--format osa`, `.osi` for a BED, `.oga`
+        /// for a gene-level source.
         #[arg(short, long)]
         output: String,
 
@@ -511,7 +513,7 @@ enum Commands {
         #[arg(short, long)]
         input: String,
 
-        /// Output base path (`.osa2` is appended). Defaults to the input path
+        /// Output base path, to which `.osa2` is added. Defaults to the input path
         /// with its extension replaced, i.e. `foo.osa` -> `foo.osa2`.
         #[arg(short, long)]
         output: Option<String>,
@@ -815,13 +817,7 @@ fn main() -> Result<()> {
             no_progress,
         } => {
             // Default the output alongside the input: `foo.osa` -> `foo.osa2`.
-            // `run_sa_convert` appends the extension, so hand it the stem.
-            let output = output.unwrap_or_else(|| {
-                std::path::Path::new(&input)
-                    .with_extension("")
-                    .to_string_lossy()
-                    .into_owned()
-            });
+            let output = output.unwrap_or_else(|| input.clone());
             pipeline::with_allow_empty(allow_empty, || {
                 pipeline::run_sa_convert(&input, &output, chunk_bits, !no_progress)
             })?
