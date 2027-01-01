@@ -81,6 +81,44 @@ fn a_build_for_each_chromosome_is_a_database_for_each() {
     }
 }
 
+/// The databases of two chromosomes are one source: each variant has the value of its own chromosome,
+/// and has it once.
+#[test]
+fn the_databases_of_all_chromosomes_answer_as_one_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    fs::create_dir(path("sa")).unwrap();
+    for chromosome in [1, 2] {
+        let record = format!("{chromosome}\t100\t.\tA\tG\t.\t.\tAF=0.{chromosome}\n");
+        fs::write(path("in.vcf"), format!("{HEADER}{record}")).unwrap();
+        let to = path(&format!("sa/panel.v1.chr{chromosome}"));
+        let build = ["sa-build", "--source", "custom_vcf", "--name", "panel"];
+        fastvep(&[&build[..], &["-i", &path("in.vcf"), "-o", &to]].concat());
+    }
+    let records = "1\t100\t.\tA\tG\t.\t.\t.\n2\t100\t.\tA\tG\t.\t.\t.\n";
+    fs::write(path("query.vcf"), format!("{HEADER}{records}")).unwrap();
+    let gene = "##gff-version 3\n\
+                1\tt\tgene\t500\t600\t.\t+\t.\tID=gene:G;gene_id=G;biotype=lncRNA\n\
+                1\tt\tlnc_RNA\t500\t600\t.\t+\t.\tID=transcript:T;Parent=gene:G;transcript_id=T;biotype=lncRNA\n\
+                1\tt\texon\t500\t600\t.\t+\t.\tParent=transcript:T\n";
+    fs::write(path("genes.gff3"), gene).unwrap();
+    let output = path("out.vcf");
+    let (query, genes, databases) = (path("query.vcf"), path("genes.gff3"), path("sa"));
+    let files = ["-i", &query, "--gff3", &genes, "--sa-dir", &databases];
+    let annotate = ["annotate", "--output-format", "vcf", "-o", &output];
+    fastvep(&[&annotate[..], &files[..]].concat());
+
+    let vcf = fs::read_to_string(&output).unwrap();
+    let of_the_panel: Vec<&str> = vcf
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .flat_map(|line| line.split('\t').nth(7).unwrap().split(';'))
+        .filter(|field| field.starts_with("FV_PANEL"))
+        .collect();
+    assert_eq!(of_the_panel, ["FV_PANEL=G|AF=0.1", "FV_PANEL=G|AF=0.2"]);
+    assert_eq!(vcf.matches("##INFO=<ID=FV_PANEL").count(), 1, "{vcf}");
+}
+
 /// A build of nothing takes away what it began to write, and that is not the database whose name is
 /// the same up to the last dot.
 #[test]

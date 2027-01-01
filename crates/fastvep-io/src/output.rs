@@ -1167,6 +1167,14 @@ impl LoadedSupplementarySpecs {
             .into_iter()
             .chain(described(gene_keys, true))
         {
+            // A source that is split by chromosome has a database for each, all with one key and one
+            // value for a variant. They had a column each, all with that value in it.
+            let is_it = |known: &CustomProjection| {
+                known.json_key == json_key && known.gene_keyed == gene_keyed
+            };
+            if custom.iter().any(is_it) {
+                continue;
+            }
             let base = custom_info_id(&json_key);
             let mut info_id = base.clone();
             let mut n = 2;
@@ -3714,6 +3722,26 @@ mod tests {
         // The built-in keeps its ID; the custom source that wanted it yields.
         assert!(ids.contains(&"FV_GNOMAD_GENE"));
         assert!(ids.contains(&"FV_GNOMAD_GENE_2"));
+    }
+
+    #[test]
+    fn a_source_with_a_database_for_each_chromosome_has_one_column() {
+        let keys = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let specs = LoadedSupplementarySpecs::new(
+            &keys(&["panel", "other", "panel", "panel"]),
+            &keys(&["panel", "panel"]),
+        );
+        // what it says of an allele and what it says of a gene are two things
+        let ids: Vec<_> = vcf_owned_info_ids(&specs)
+            .into_iter()
+            .filter(|id| id.starts_with("FV_"))
+            .collect();
+        assert_eq!(ids, ["FV_PANEL", "FV_OTHER", "FV_PANEL_2"]);
     }
 
     #[test]
