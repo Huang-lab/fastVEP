@@ -259,7 +259,7 @@ fn archives_without_non_acgt_alleles_carry_no_extra_entry() {
         let f = std::fs::File::open(p).unwrap();
         let mut zip = zip::ZipArchive::new(f).unwrap();
         (0..zip.len())
-            .map(|i| zip.by_index(i).unwrap().name().to_string())
+            .map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned())
             .collect()
     };
 

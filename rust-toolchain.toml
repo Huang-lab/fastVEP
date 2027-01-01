@@ -10,8 +10,12 @@
 # `stable` rather than a fixed version on purpose. Pinning an exact release
 # makes the gate reproducible and then stale, and the failure mode is a
 # toolchain bump nobody does until it is a large one. Tracking stable means the
-# lint set moves in small steps, and it moves for CI and for the developer at
-# the same time.
+# lint set moves in small steps.
+#
+# It moves for CI on the day of a release, and for a developer only with
+# `rustup update stable`: nothing says that the installed one is old. So update
+# before a check that is meant to say what CI will. (Three branches passed on
+# 1.98 and failed CI on 1.101, over code that none of them had touched.)
 [toolchain]
 channel = "stable"
 components = ["clippy", "rustfmt"]
