@@ -2480,6 +2480,130 @@ fn release_in_background<T: Send + 'static>(value: T) {
         .spawn(move || drop(value));
 }
 
+/// Say so when the cache has none of the columns a flag asks for.
+///
+/// VEP answers with empty columns and says nothing, and so does this, because
+/// that is what a script that works against VEP expects; but an empty `gnomADg_AF`
+/// column over a cache that never had the data reads as "no variant is in gnomAD",
+/// so the run says it once, here, where the cache is opened.
+fn warn_about_missing_columns(known: fastvep_io::known::KnownFlags, variation_cols: &[String]) {
+    let has = |name: &str| variation_cols.iter().any(|c| c == name);
+    for group in &fastvep_io::known::FREQUENCY_GROUPS {
+        if known.group(group.flag) && !group.keys.iter().any(|k| has(k.key)) {
+            eprintln!(
+                "warning: --{} asks for {} frequencies, and this cache's variation_cols has none \
+                 of their columns ({}): they will be empty for every variant, as VEP writes them.",
+                group.flag.replace('_', "-"),
+                group.description,
+                group
+                    .keys
+                    .iter()
+                    .map(|k| k.key)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+    if known.pubmed && !has("pubmed") {
+        eprintln!(
+            "warning: --pubmed asks for PUBMED, and this cache's variation_cols has no `pubmed` \
+             column: it will be empty for every variant, as VEP writes it."
+        );
+    }
+}
+
+/// What the variation cache attached to one input record.
+#[derive(Default)]
+struct KnownLookup {
+    /// The alt alleles the lookup was made with, symbolic ones and `*` left out:
+    /// `AlleleMatch::alt_index` of the site counts into this list.
+    alleles: Vec<Allele>,
+    /// The known variants of each alt allele as the rows write it, in the order
+    /// VEP prints `Existing_variation`.
+    by_allele: HashMap<String, Vec<MatchedVariant>>,
+    /// Every known variant attached to the record, in cache order, with the
+    /// alleles each matched: what VEP's frequency columns are computed from.
+    site: KnownSite,
+}
+
+/// The known variants VEP's `--check_existing` reports for one input record.
+///
+/// VEP leaves structural variants out of the check
+/// (`VariationTabix::annotate_InputBuffer` keeps only plain
+/// `VariationFeature`s), and a symbolic or missing allele has no sequence to
+/// compare, so neither is looked up. Without the first rule a large `END=` would
+/// read every cache record under the span.
+fn known_variants(provider: &impl VariationProvider, vf: &VariationFeature) -> Result<KnownLookup> {
+    if vf.variant_type.is_structural() {
+        return Ok(KnownLookup::default());
+    }
+    let alleles: Vec<Allele> = vf
+        .alt_alleles
+        .iter()
+        .filter(|a| !matches!(a, Allele::Missing | Allele::Symbolic(_)))
+        .cloned()
+        .collect();
+    if alleles.is_empty() {
+        return Ok(KnownLookup::default());
+    }
+    let alts: Vec<String> = alleles.iter().map(ToString::to_string).collect();
+    let site = provider.known_site(
+        &vf.position.chromosome,
+        vf.position.start,
+        vf.position.end,
+        &vf.ref_allele.to_string(),
+        &alts,
+    )?;
+    let by_allele = alts
+        .into_iter()
+        .zip(site.per_alt(alleles.len()))
+        .filter(|(_, matches)| !matches.is_empty())
+        .collect();
+    Ok(KnownLookup {
+        alleles,
+        by_allele,
+        site,
+    })
+}
+
+fn write_vcf_line(
+    writer: &mut impl Write,
+    vf: &VariationFeature,
+    sa_only: bool,
+    specs: &output::LoadedSupplementarySpecs,
+    csq_fields: &[&str],
+    csq_options: output::CsqOptions,
+) -> Result<()> {
+    if let Some(ref fields) = vf.vcf_fields {
+        let csq = if sa_only {
+            String::new()
+        } else {
+            output::format_csq_with(vf, csq_fields, csq_options)
+        };
+        let info = output::format_vcf_info_fields(&fields.info, vf, &csq, specs);
+
+        write!(
+            writer,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            fields.chrom,
+            fields.pos,
+            fields.id,
+            fields.ref_allele,
+            fields.alt,
+            fields.qual,
+            fields.filter,
+            info
+        )?;
+
+        for rest_field in &fields.rest {
+            write!(writer, "\t{}", rest_field)?;
+        }
+        writeln!(writer)?;
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{release_in_background, render_batch, write_while};
@@ -2889,128 +3013,4 @@ mod tests {
         assert_eq!(count("annotated"), 1_000);
         assert_eq!(count("dropped"), 1_000);
     }
-}
-
-/// Say so when the cache has none of the columns a flag asks for.
-///
-/// VEP answers with empty columns and says nothing, and so does this, because
-/// that is what a script that works against VEP expects; but an empty `gnomADg_AF`
-/// column over a cache that never had the data reads as "no variant is in gnomAD",
-/// so the run says it once, here, where the cache is opened.
-fn warn_about_missing_columns(known: fastvep_io::known::KnownFlags, variation_cols: &[String]) {
-    let has = |name: &str| variation_cols.iter().any(|c| c == name);
-    for group in &fastvep_io::known::FREQUENCY_GROUPS {
-        if known.group(group.flag) && !group.keys.iter().any(|k| has(k.key)) {
-            eprintln!(
-                "warning: --{} asks for {} frequencies, and this cache's variation_cols has none \
-                 of their columns ({}): they will be empty for every variant, as VEP writes them.",
-                group.flag.replace('_', "-"),
-                group.description,
-                group
-                    .keys
-                    .iter()
-                    .map(|k| k.key)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
-    }
-    if known.pubmed && !has("pubmed") {
-        eprintln!(
-            "warning: --pubmed asks for PUBMED, and this cache's variation_cols has no `pubmed` \
-             column: it will be empty for every variant, as VEP writes it."
-        );
-    }
-}
-
-/// What the variation cache attached to one input record.
-#[derive(Default)]
-struct KnownLookup {
-    /// The alt alleles the lookup was made with, symbolic ones and `*` left out:
-    /// `AlleleMatch::alt_index` of the site counts into this list.
-    alleles: Vec<Allele>,
-    /// The known variants of each alt allele as the rows write it, in the order
-    /// VEP prints `Existing_variation`.
-    by_allele: HashMap<String, Vec<MatchedVariant>>,
-    /// Every known variant attached to the record, in cache order, with the
-    /// alleles each matched: what VEP's frequency columns are computed from.
-    site: KnownSite,
-}
-
-/// The known variants VEP's `--check_existing` reports for one input record.
-///
-/// VEP leaves structural variants out of the check
-/// (`VariationTabix::annotate_InputBuffer` keeps only plain
-/// `VariationFeature`s), and a symbolic or missing allele has no sequence to
-/// compare, so neither is looked up. Without the first rule a large `END=` would
-/// read every cache record under the span.
-fn known_variants(provider: &impl VariationProvider, vf: &VariationFeature) -> Result<KnownLookup> {
-    if vf.variant_type.is_structural() {
-        return Ok(KnownLookup::default());
-    }
-    let alleles: Vec<Allele> = vf
-        .alt_alleles
-        .iter()
-        .filter(|a| !matches!(a, Allele::Missing | Allele::Symbolic(_)))
-        .cloned()
-        .collect();
-    if alleles.is_empty() {
-        return Ok(KnownLookup::default());
-    }
-    let alts: Vec<String> = alleles.iter().map(ToString::to_string).collect();
-    let site = provider.known_site(
-        &vf.position.chromosome,
-        vf.position.start,
-        vf.position.end,
-        &vf.ref_allele.to_string(),
-        &alts,
-    )?;
-    let by_allele = alts
-        .into_iter()
-        .zip(site.per_alt(alleles.len()))
-        .filter(|(_, matches)| !matches.is_empty())
-        .collect();
-    Ok(KnownLookup {
-        alleles,
-        by_allele,
-        site,
-    })
-}
-
-fn write_vcf_line(
-    writer: &mut impl Write,
-    vf: &VariationFeature,
-    sa_only: bool,
-    specs: &output::LoadedSupplementarySpecs,
-    csq_fields: &[&str],
-    csq_options: output::CsqOptions,
-) -> Result<()> {
-    if let Some(ref fields) = vf.vcf_fields {
-        let csq = if sa_only {
-            String::new()
-        } else {
-            output::format_csq_with(vf, csq_fields, csq_options)
-        };
-        let info = output::format_vcf_info_fields(&fields.info, vf, &csq, specs);
-
-        write!(
-            writer,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            fields.chrom,
-            fields.pos,
-            fields.id,
-            fields.ref_allele,
-            fields.alt,
-            fields.qual,
-            fields.filter,
-            info
-        )?;
-
-        for rest_field in &fields.rest {
-            write!(writer, "\t{}", rest_field)?;
-        }
-        writeln!(writer)?;
-    }
-
-    Ok(())
 }
